@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"time"
 
+	"microflow/internal/tenant"
 	"microflow/internal/vault"
 )
 
@@ -54,6 +55,9 @@ func (s *Server) registerGoogleRoutes() {
 	s.mux.HandleFunc("GET /api/services/{msvc}/google/connect/{service}", s.handleGoogleConnectStart)
 	s.mux.HandleFunc("GET /api/oauth/google/callback", s.handleGoogleOAuthCallback)
 	s.mux.HandleFunc("POST /api/services/{msvc}/google/disconnect/{service}", s.handleGoogleDisconnect)
+	s.mux.HandleFunc("GET /api/services/{msvc}/google/youtube/channels", s.handleYouTubeChannels)
+	s.mux.HandleFunc("POST /api/services/{msvc}/google/youtube/channel", s.handleYouTubeChannelSelect)
+	s.registerGoogleGlobalRoutes()
 }
 
 // oauthAppFor returns the Google OAuth client to use for msvc: the
@@ -78,6 +82,9 @@ type googleConnectionView struct {
 	Email          string `json:"email,omitempty"`
 	UpdatedAt      string `json:"updatedAt,omitempty"`
 	NeedsReconnect bool   `json:"needsReconnect,omitempty"`
+	// YouTube only: this Service's selected channel (never secret).
+	ChannelID    string `json:"channelId,omitempty"`
+	ChannelTitle string `json:"channelTitle,omitempty"`
 }
 
 // handleGoogleConnections lists the connect status of every service,
@@ -104,6 +111,9 @@ func (s *Server) handleGoogleConnections(w http.ResponseWriter, r *http.Request)
 		if connected {
 			view.Email = email
 			view.UpdatedAt = updatedAt.Format(time.RFC3339)
+			if svc == "youtube" {
+				view.ChannelID, view.ChannelTitle = s.googleAccounts.SelectedYouTubeChannel(r.Context(), msvc)
+			}
 		}
 		out = append(out, view)
 	}
@@ -155,7 +165,8 @@ func (s *Server) handleGoogleOAuthCallback(w http.ResponseWriter, r *http.Reques
 		if msvc == "" {
 			return "/#/credentials"
 		}
-		return "/#/services/" + url.PathEscape(msvc) + "/credentials"
+		back, _ := globalCallbackBack(msvc)
+		return back
 	}
 
 	if s.googleAccounts == nil || (s.googleOAuthResolver == nil && s.googleOAuth == nil) {
@@ -182,7 +193,11 @@ func (s *Server) handleGoogleOAuthCallback(w http.ResponseWriter, r *http.Reques
 	// that lookup -- Exchange fully verifies the state (HMAC + TTL) against
 	// the resolved client before anything is trusted or saved.
 	stateMsvc, _ := vault.PeekStateServiceID(state)
-	app, err := s.oauthAppFor(r.Context(), stateMsvc)
+	appMsvc := stateMsvc
+	if _, isGlobal := globalCallbackBack(stateMsvc); isGlobal {
+		appMsvc = tenant.DefaultID // Global pages use the default Service's merged Environment
+	}
+	app, err := s.oauthAppFor(r.Context(), appMsvc)
 	if err != nil {
 		log.Printf("google oauth callback: %v", err)
 		http.Redirect(w, r, backTo(stateMsvc)+"?googleError="+urlMsg(err.Error()), http.StatusFound)
@@ -195,10 +210,40 @@ func (s *Server) handleGoogleOAuthCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if msvc == vault.GooglePoolID {
+		// Global YouTube channel pool: store every channel this login reaches,
+		// then give each Service without YouTube one free channel.
+		chans, cerr := vault.ListYouTubeChannels(r.Context(), secrets["accessToken"])
+		if cerr == nil {
+			cerr = s.googleAccounts.PoolAdd(r.Context(), secrets, chans)
+		}
+		if cerr != nil {
+			log.Printf("google pool add failed: %v", cerr)
+			http.Redirect(w, r, backTo(msvc)+"?googleError="+urlMsg("Could not add the YouTube channel: "+cerr.Error()), http.StatusFound)
+			return
+		}
+		if ids, lerr := s.allServiceIDs(r); lerr == nil {
+			if _, aerr := s.googleAccounts.PoolAutoAssign(r.Context(), ids); aerr != nil {
+				log.Printf("google pool auto-assign failed: %v", aerr)
+			}
+		}
+		http.Redirect(w, r, backTo(msvc)+"?googleConnected=youtube", http.StatusFound)
+		return
+	}
+
 	if err := s.googleAccounts.Put(r.Context(), msvc, service, secrets); err != nil {
 		log.Printf("google oauth: failed to save connected account for service=%q google=%q: %v", msvc, service, err)
 		http.Redirect(w, r, backTo(msvc)+"?googleError="+urlMsg("Connected to Google but failed to save the connection. Please try again."), http.StatusFound)
 		return
+	}
+
+	if service == "youtube" {
+		// A (re)connect replaced this Service's row, so any old selection is
+		// gone. Best effort: if Google reports exactly one channel for the
+		// new token, select it; otherwise the UI asks the person to choose.
+		if _, _, err := s.youtubeChannelsFor(r, msvc); err != nil {
+			log.Printf("youtube channel auto-select after connect failed for service=%q: %v", msvc, err)
+		}
 	}
 
 	http.Redirect(w, r, backTo(msvc)+"?googleConnected="+service, http.StatusFound)

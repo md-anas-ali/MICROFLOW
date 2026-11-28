@@ -116,6 +116,12 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, errors.New("failed to create service"))
 		return
 	}
+	if s.googleAccounts != nil {
+		// A new Service picks up a free pooled YouTube channel, if any.
+		if _, err := s.googleAccounts.PoolAutoAssign(r.Context(), []string{id}); err != nil {
+			log.Printf("youtube pool auto-assign for new service %q: %v", id, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, svc)
 }
 
