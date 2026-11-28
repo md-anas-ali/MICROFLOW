@@ -240,6 +240,9 @@
       } else if (p0 === "global-env") {
         setPageNav("#/dashboard", "Home");
         await renderEnvPage("global");
+      } else if (p0 === "global-google") {
+        setPageNav("#/dashboard", "Home");
+        await renderGlobalGooglePage();
       } else if (p0 === "global-workflow") {
         setPageNav("#/dashboard", "Home");
         renderGlobalWorkflow();
@@ -719,6 +722,73 @@
   }
 
 
+  // ---------------- Global Google ----------------
+  // One Gmail/Sheets account for every Service, plus a YouTube channel pool:
+  // each channel is added once (Google's chooser), then auto-assigned one per
+  // Service. A token reaches only the channel picked in the chooser, so the
+  // channels themselves cannot be discovered from a single login.
+  async function renderGlobalGooglePage() {
+    viewEl.innerHTML =
+      '<div class="page-head"><div><h1>\uD83D\uDD11 Global Google</h1>' +
+      '<div class="sub">Gmail &amp; Sheets for every Service, and a YouTube channel pool assigned one channel per Service.</div></div></div>' +
+      '<div id="ggBody">' + loadingRow("Loading\u2026") + "</div>";
+    handleGoogleCallbackQueryParams();
+    await refreshGlobalGoogle();
+  }
+
+  async function refreshGlobalGoogle() {
+    const body = document.getElementById("ggBody");
+    if (!body) return;
+    let v;
+    try { v = await apiJSON("/api/google-global"); } catch (e) {
+      body.innerHTML = '<div class="field-error">' + escapeHtml(e.message) + "</div>";
+      return;
+    }
+    const acct = (x, label) =>
+      '<div class="google-conn-card"><h3>' + label + "</h3><div class=\"google-conn-status\">" +
+      (x.connected && x.needsReconnect ? '<span class="badge badge-inactive">connection expired</span>'
+        : x.connected ? '<span class="badge badge-active">connected</span>' + (x.email ? '<div class="google-conn-email">Connected as: ' + escapeHtml(x.email) + "</div>" : "")
+        : '<span class="badge badge-inactive">not connected</span>') +
+      '</div><div class="google-conn-actions"><a class="btn ' + (x.connected ? "" : "btn-primary ") + 'btn-sm" href="/api/google-global/connect/' + x.service + '">' +
+      (x.connected ? "Reconnect" : "Connect Google") + "</a>" +
+      (x.connected ? ' <button class="btn btn-danger btn-sm gg-disc" data-s="' + x.service + '">Disconnect</button>' : "") +
+      "</div></div>";
+    const pool = v.pool || [];
+    const poolRows = pool.length ? pool.map((p) =>
+      "<tr><td>" + escapeHtml(p.title || p.channelId) + '</td><td class="cred-status-time">' + escapeHtml(p.email || "") + "</td><td>" +
+      (p.assignedService ? '<span class="badge badge-active">' + escapeHtml((v.services.find((x) => x.id === p.assignedService) || {}).name || p.assignedService) + "</span>" : '<span class="badge badge-inactive">free</span>') +
+      '</td><td><button class="btn btn-danger btn-sm gg-rm" data-c="' + escapeHtml(p.channelId) + '">Remove</button></td></tr>').join("")
+      : '<tr><td colspan="4" class="cred-status-time">No channels yet. Add each YouTube channel once.</td></tr>';
+    const svcRows = v.services.map((x) =>
+      "<tr><td>" + escapeHtml(x.name) + "</td><td>" + (x.channelId ? "<b>" + escapeHtml(x.channelTitle || x.channelId) + "</b>" : '<span class="cred-status-time">no channel</span>') + "</td></tr>").join("");
+    body.innerHTML =
+      '<div class="google-conn-cards">' + acct(v.gmail, "Gmail (all Services)") + acct(v.sheets, "Google Sheets (all Services)") + "</div>" +
+      '<div class="cred-section-note">A Service that has its own Gmail/Sheets connection keeps using it; others use this one.</div>' +
+      '<h2 class="cred-h2" style="margin:22px 0 8px;font-size:15px;">YouTube channel pool</h2>' +
+      '<div class="cred-section-note">Click <b>Add YouTube channel</b>, pick a channel in Google\'s chooser, and repeat for every channel. Each channel then goes to one Service automatically; extra channels stay free, extra Services stay empty.</div>' +
+      '<table class="table"><thead><tr><th>Channel</th><th>Login</th><th>Service</th><th></th></tr></thead><tbody>' + poolRows + "</tbody></table>" +
+      '<div style="margin:10px 0 18px;"><a class="btn btn-primary btn-sm" href="/api/google-global/pool/connect">Add YouTube channel</a> ' +
+      '<button class="btn btn-sm" id="ggAuto">Auto-assign channels to Services</button></div>' +
+      '<h2 class="cred-h2" style="margin:0 0 8px;font-size:15px;">Services</h2>' +
+      '<table class="table"><thead><tr><th>Service</th><th>YouTube channel</th></tr></thead><tbody>' + svcRows + "</tbody></table>";
+    body.querySelectorAll(".gg-disc").forEach((b) => b.addEventListener("click", async () => {
+      if (!confirm("Disconnect the Global " + (GOOGLE_SERVICE_LABELS[b.dataset.s] || b.dataset.s) + " account?")) return;
+      try { await apiJSON("/api/google-global/disconnect/" + b.dataset.s, { method: "POST" }); refreshGlobalGoogle(); } catch (e) { toast(e.message, "error"); }
+    }));
+    body.querySelectorAll(".gg-rm").forEach((b) => b.addEventListener("click", async () => {
+      if (!confirm("Remove this channel from the pool? A Service already using it keeps its own connection until disconnected.")) return;
+      try { await apiJSON("/api/google-global/pool/" + encodeURIComponent(b.dataset.c), { method: "DELETE" }); refreshGlobalGoogle(); } catch (e) { toast(e.message, "error"); }
+    }));
+    document.getElementById("ggAuto").addEventListener("click", async () => {
+      try {
+        const r = await apiJSON("/api/google-global/pool/auto-assign", { method: "POST" });
+        const n = Object.keys((r && r.assigned) || {}).length;
+        toast(n ? n + " Service(s) got a channel" : "Nothing to assign", "success");
+        refreshGlobalGoogle();
+      } catch (e) { toast(e.message, "error"); }
+    });
+  }
+
   // ---------------- Global Workflow ----------------
   // One upload replaces the workflow of EVERY Service (POST /api/global-workflow).
   function renderGlobalWorkflow() {
@@ -1159,6 +1229,10 @@
       '<div class="google-conn-card">' +
       "<h3>" + escapeHtml(label) + "</h3>" +
       '<div class="google-conn-status">' + statusHTML + "</div>" +
+      (view.service === "youtube" && view.connected && !view.needsReconnect
+        ? '<div class="google-conn-email" id="ytChannelBox">' +
+          (view.channelId ? "Channel: " + escapeHtml(view.channelTitle || view.channelId) : "Loading channels…") + "</div>"
+        : "") +
       '<div class="google-conn-actions">' + actionsHTML + "</div>" +
       "</div>"
     );
@@ -1177,6 +1251,7 @@
         .map(googleServiceCardHTML)
         .join("");
       wireGoogleDisconnectButtons();
+      loadYouTubeChannelBox();
       notConfiguredEl.style.display = "none";
     } catch (e) {
       // Server has no GOOGLE_OAUTH_CLIENT_ID/SECRET/REDIRECT_URL set --
@@ -1187,6 +1262,50 @@
       notConfiguredEl.textContent =
         "\"Connect with Google\" isn't set up on this server yet (missing GOOGLE_OAUTH_CLIENT_ID/SECRET/REDIRECT_URL). " +
         "Use the Advanced section below, or ask an operator to configure it.";
+    }
+  }
+
+  // Per-Service YouTube channel picker. Google only lists the channel(s) this
+  // Service's own connection can upload to; to use another channel for another
+  // Service, connect YouTube there and pick that channel in Google's chooser.
+  async function loadYouTubeChannelBox() {
+    const box = document.getElementById("ytChannelBox");
+    if (!box) return;
+    try {
+      const v = await apiJSON(svcPath("/google/youtube/channels"));
+      const chans = v.channels || [];
+      if (!chans.length) {
+        box.textContent = "No YouTube channel is accessible with this connection.";
+        return;
+      }
+      const opts = chans.map((c) =>
+        '<option value="' + escapeHtml(c.id) + '"' + (c.id === v.selectedId ? " selected" : "") + ">" +
+        escapeHtml(c.title || c.id) + " (" + escapeHtml(c.id) + ")</option>").join("");
+      box.innerHTML =
+        "Upload channel: " +
+        (v.selectedId ? "<b>" + escapeHtml(v.selectedTitle || v.selectedId) + "</b>" : "<b>not selected</b>") +
+        '<div><select id="ytChannelSelect">' + (v.selectedId ? "" : '<option value="">Select a channel…</option>') + opts +
+        '</select> <button class="btn btn-sm" id="ytChannelSave">Save channel</button></div>' +
+        '<div class="cred-status-time">To use a different channel in another Service, connect YouTube in that Service and choose that channel in Google\'s account chooser.</div>';
+      document.getElementById("ytChannelSave").addEventListener("click", async (ev) => {
+        const id = document.getElementById("ytChannelSelect").value;
+        if (!id) { toast("Select a channel first", "error"); return; }
+        ev.target.disabled = true;
+        try {
+          await apiJSON(svcPath("/google/youtube/channel"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ channelId: id }),
+          });
+          toast("YouTube channel saved", "success");
+          refreshGoogleConnections();
+        } catch (e) {
+          toast("Could not save channel: " + e.message, "error");
+          ev.target.disabled = false;
+        }
+      });
+    } catch (e) {
+      box.textContent = "Could not load channels: " + e.message;
     }
   }
 
