@@ -251,6 +251,15 @@ func (e *YouTubeExecutor) Execute(ctx context.Context, rc *engine.RunContext, no
 	if err != nil {
 		return nil, fmt.Errorf("youTube %q: credential error: %w", node.Name, err)
 	}
+	// This Service's selected channel (stored with its own YouTube token):
+	// verify the token still reaches it BEFORE any upload/API write.
+	if verr := vault.VerifyYouTubeChannel(ctx, creds); verr != nil {
+		var apiErr *vault.YouTubeAPIError
+		if errors.Is(verr, vault.ErrYouTubeChannelMismatch) || (errors.As(verr, &apiErr) && (apiErr.Status == 401 || apiErr.Status == 403)) {
+			return nil, engine.Permanent(fmt.Errorf("youTube %q: channel check failed: %w", node.Name, verr))
+		}
+		return nil, fmt.Errorf("youTube %q: channel check failed: %w", node.Name, verr)
+	}
 	token := creds["accessToken"]
 	resource, _ := node.Parameters["resource"].(string) // "video" | "thumbnail" | "analytics"
 	operation, _ := node.Parameters["operation"].(string)
