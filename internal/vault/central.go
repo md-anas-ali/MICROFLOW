@@ -228,6 +228,7 @@ type GoogleServiceAccounts struct {
 	accounts *AccountVault
 
 	mu        sync.Mutex
+	poolMu    sync.Mutex                  // serialises Global YouTube channel pool changes (youtubepool.go)
 	resolvers map[string]*AccountResolver // key: tenantServiceAccountKey(msvcID, service)
 
 	// legacyResolvers/legacyPerService back tenant.DefaultID's fallback
@@ -303,6 +304,14 @@ func (g *GoogleServiceAccounts) Resolve(ctx context.Context, msvcID, service str
 	secrets, err := g.resolverFor(msvcID, service).Resolve(ctx)
 	if err == nil {
 		return secrets, nil
+	}
+	// Gmail/Sheets: the Global account (Global Google page) serves every
+	// Service that has no connection of its own. YouTube never falls back:
+	// each Service gets its own channel (own connection or pool assignment).
+	if service != "youtube" {
+		if gs, gerr := g.resolverFor(GlobalGoogleID, service).Resolve(ctx); gerr == nil {
+			return gs, nil
+		}
 	}
 	if msvcID != tenant.DefaultID {
 		return nil, err
