@@ -92,6 +92,14 @@ RUN apk add --no-cache ffmpeg python3 ca-certificates bash fontconfig ttf-dejavu
 # best-effort: the build continues without it and the TTS node reports
 # TTS_ESPEAK_INSTALLED_False in its output.
 RUN apk add --no-cache espeak-ng 2>/dev/null || apk add --no-cache espeak 2>/dev/null || echo "NOTE: no offline voice package on this Alpine release - continuing without it"
+# Workflow add-ons (Bangla_2D / AI_Music):
+#  - py3-pillow + libraqm/harfbuzz/fribidi: the Bangla_2D workflow draws Bengali captions with Pillow's RAQM layout
+#    engine (libass cannot shape Bengali conjuncts/vowel signs). Without RAQM it silently falls back to ASS captions.
+#  - py3-pip: the AI_Music workflow runtime-installs `gradio_client` (pip --break-system-packages), and the Bangla_2D
+#    workflow tries `pip install --user pillow` as a fallback. The runtime image had no pip, so both always failed.
+RUN apk add --no-cache py3-pip py3-pillow libraqm harfbuzz fribidi
+# Fail the build (not the 3 AM run) if Pillow has no RAQM support.
+RUN /usr/bin/python3 -c 'from PIL import features; assert features.check("raqm"), "Pillow built without RAQM"; print("pillow raqm OK")'
 COPY --from=pytts /pytts-deps /opt/microflow/pytts-deps
 
 # Verify the vendored Edge TTS runtime at image build time.
