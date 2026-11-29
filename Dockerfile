@@ -75,7 +75,7 @@ RUN go build -ldflags="-s -w" -o /out/microflow-server ./cmd/server
 # -- no pip/setuptools/wheel need to exist in the runtime image at all.
 FROM python:3.12-alpine3.23 AS pytts
 RUN pip install --no-cache-dir --no-compile --only-binary=:all: \
-      --target=/pytts-deps "edge-tts==7.3.1" "aiohttp==3.14.3" \
+      --target=/pytts-deps "edge-tts==7.3.1" "aiohttp==3.14.3" "pillow==11.3.0" \
  && find /pytts-deps -name "*.dist-info" -type d -exec rm -rf {} + \
  && find /pytts-deps -name "__pycache__" -type d -exec rm -rf {} + \
  && find /pytts-deps -name "*.egg-info" -type d -exec rm -rf {} + \
@@ -97,10 +97,13 @@ RUN apk add --no-cache espeak-ng 2>/dev/null || apk add --no-cache espeak 2>/dev
 #    engine (libass cannot shape Bengali conjuncts/vowel signs). Without RAQM it silently falls back to ASS captions.
 #  - py3-pip: the AI_Music workflow runtime-installs `gradio_client` (pip --break-system-packages), and the Bangla_2D
 #    workflow tries `pip install --user pillow` as a fallback. The runtime image had no pip, so both always failed.
-RUN apk add --no-cache py3-pip py3-pillow libraqm harfbuzz fribidi
-# Fail the build (not the 3 AM run) if Pillow has no RAQM support.
-RUN /usr/bin/python3 -c 'from PIL import features; assert features.check("raqm"), "Pillow built without RAQM"; print("pillow raqm OK")'
+RUN apk add --no-cache py3-pip harfbuzz fribidi
+# NOTE: Alpine's py3-pillow is built WITHOUT RAQM (libraqm only entered the repos in 3.23
+# and the py3-pillow package does not link it), so Pillow comes from the official musllinux
+# wheel instead (installed in the pytts stage; it bundles RAQM and dlopens the fribidi above).
 COPY --from=pytts /pytts-deps /opt/microflow/pytts-deps
+# Fail the build (not the 3 AM run) if Pillow has no RAQM support.
+RUN PYTHONPATH=/opt/microflow/pytts-deps /usr/bin/python3 -c 'from PIL import features, __version__; assert features.check("raqm"), "Pillow built without RAQM"; assert features.check("fribidi"), "fribidi not loadable"; print("pillow", __version__, "raqm OK")'
 
 # Verify the vendored Edge TTS runtime at image build time.
 RUN PYTHONPATH=/opt/microflow/pytts-deps /usr/bin/python3 -c 'import edge_tts; print("edge-tts", getattr(edge_tts, "__version__", "unknown"))'
