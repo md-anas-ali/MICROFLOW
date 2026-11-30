@@ -57,6 +57,19 @@ For the container build (which also installs the `edge-tts` wrapper
 script on `PATH` as `edge-tts`, plus `ffmpeg`/`python3` which this
 workflow's `executeCommand` nodes shell out to), see `Dockerfile`.
 
+## 2D vector / SVG engine (on-demand)
+
+`scripts/vector_director/` renders Claude-style 2D vector scenes
+(1080×1920 @ 30 FPS, cairosvg + Pillow/RAQM Bangla + ffmpeg) as a **one-shot
+process per scene** — no daemon, no headless browser, nothing running when
+idle. Enable/tune with `MICROFLOW_ANIM=1`, `MICROFLOW_HD=1`,
+`MICROFLOW_SCENE_COUNT=7`, `MICROFLOW_TARGET_SECONDS=48`.
+Full docs: [VECTOR_ENGINE.md](VECTOR_ENGINE.md).
+
+```sh
+python3 /app/scripts/vector_director/renderer.py --idx 0 --scene-json scene.json   # -> /tmp/scene_0_anim.mp4
+```
+
 ## Low-RAM tuning
 
 This build is tuned as tightly as this workflow's own node graph

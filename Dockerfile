@@ -57,6 +57,26 @@
 # aiohttp cover glibc too, so this swap doesn't reintroduce a compiler
 # requirement).
 
+# 2D VECTOR / SVG ENGINE (scripts/vector_director/, see README "Vector engine"):
+# adds ONLY three things on top of the base above --
+#   * `cairo` apk (= Debian's libcairo2; Alpine names it `cairo`) so cairosvg
+#     can rasterise SVG (gradients, Beziers, layered shapes) into video frames;
+#   * pip wheels cairosvg + numpy (Pillow was already here), installed with
+#     --no-cache-dir/--no-compile into the same vendored /opt/microflow/pytts-deps;
+#   * 3 fonts baked into /usr/share/fonts/custom/ at BUILD time (never fetched
+#     at render time): NotoSansBengali-Bold, HindSiliguri-Bold, DejaVuSans-Bold.
+# Deliberately NOT installed: chromium, playwright, puppeteer, manim,
+# opencv-python. Nothing here starts at boot: the renderer is a one-shot
+# process the workflow spawns per scene, which cleans /tmp and exits.
+# (libraqm/harfbuzz/fribidi: unchanged -- runtime libs + Pillow's bundled RAQM;
+# the *-dev headers are not needed because no C code is compiled here.)
+
+# Font stage: throwaway (curl + ca-certs never reach the final image).
+FROM alpine:3.23 AS fonts
+RUN apk add --no-cache curl ca-certificates ttf-dejavu
+COPY scripts/vector_director/fetch_fonts.sh /fetch_fonts.sh
+RUN sh /fetch_fonts.sh /out/fonts
+
 FROM golang:1.24-alpine AS build
 WORKDIR /src
 COPY . .
@@ -76,6 +96,9 @@ RUN go build -ldflags="-s -w" -o /out/microflow-server ./cmd/server
 FROM python:3.12-alpine3.23 AS pytts
 RUN pip install --no-cache-dir --no-compile --only-binary=:all: \
       --target=/pytts-deps "edge-tts==7.3.1" "aiohttp==3.14.3" "pillow==11.3.0" \
+      "cairosvg==2.7.1" "cairocffi==1.7.1" "numpy==2.2.6" \
+ && find /pytts-deps -type d -name tests -prune -exec rm -rf {} + \
+ && find /pytts-deps -name "*.pyi" -delete \
  && find /pytts-deps -name "*.dist-info" -type d -exec rm -rf {} + \
  && find /pytts-deps -name "__pycache__" -type d -exec rm -rf {} + \
  && find /pytts-deps -name "*.egg-info" -type d -exec rm -rf {} + \
@@ -98,13 +121,27 @@ RUN apk add --no-cache espeak-ng 2>/dev/null || apk add --no-cache espeak 2>/dev
 #  - harfbuzz/fribidi: runtime libs for Pillow's RAQM layout engine.
 #  - (py3-pip removed: none of the shipped workflows need it. Pillow is already vendored in /opt/microflow/pytts-deps,
 #    so the Bangla_2D `ensure_pkg('PIL', 'pillow')` check passes and never reaches its pip fallback.)
-RUN apk add --no-cache harfbuzz fribidi
+RUN apk add --no-cache harfbuzz fribidi cairo
 # NOTE: Alpine's py3-pillow is built WITHOUT RAQM (libraqm only entered the repos in 3.23
 # and the py3-pillow package does not link it), so Pillow comes from the official musllinux
 # wheel instead (installed in the pytts stage; it bundles RAQM and dlopens the fribidi above).
 COPY --from=pytts /pytts-deps /opt/microflow/pytts-deps
 # Fail the build (not the 3 AM run) if Pillow has no RAQM support.
 RUN PYTHONPATH=/opt/microflow/pytts-deps /usr/bin/python3 -c 'from PIL import features, __version__; assert features.check("raqm"), "Pillow built without RAQM"; assert features.check("fribidi"), "fribidi not loadable"; print("pillow", __version__, "raqm OK")'
+
+# Bangla + Latin fonts, permanently, so renders never wait on the network.
+COPY --from=fonts /out/fonts/ /usr/share/fonts/custom/
+RUN fc-cache -f -v \
+ && fc-list | grep -q "NotoSansBengali-Bold" \
+ && fc-list | grep -q "HindSiliguri-Bold" \
+ && fc-list | grep -q "DejaVuSans-Bold.ttf"
+
+# Vector engine code (on-demand CLI; nothing runs until a workflow node calls it).
+COPY scripts/vector_director /app/scripts/vector_director
+# Fail the build (not the 3 AM run) if cairo/cairosvg/numpy/RAQM/fonts/libx264
+# are not all working together: renders a 1-second demo scene, then deletes it.
+RUN PYTHONDONTWRITEBYTECODE=1 MICROFLOW_HD=0 PYTHONPATH=/opt/microflow/pytts-deps /usr/bin/python3 /app/scripts/vector_director/renderer.py --selftest \
+ && rm -f /tmp/vector_selftest.mp4 && rm -rf /tmp/mf_vec_*
 
 # Verify the vendored Edge TTS runtime at image build time.
 RUN PYTHONPATH=/opt/microflow/pytts-deps /usr/bin/python3 -c 'import edge_tts; print("edge-tts", getattr(edge_tts, "__version__", "unknown"))'
@@ -142,7 +179,12 @@ ENV MICROFLOW_HEAP_CEILING_MB=40 \
     MICROFLOW_TTS_LOCK_WAIT_SECONDS=25 \
     MICROFLOW_TTS_TIMEOUT_SECONDS=45 \
     MICROFLOW_TTS_MAX_ATTEMPTS=2 \
-    MICROFLOW_SCHEDULER_TIMEZONE=Asia/Dhaka
+    MICROFLOW_SCHEDULER_TIMEZONE=Asia/Dhaka \
+    MICROFLOW_ANIM=1 \
+    MICROFLOW_HD=1 \
+    MICROFLOW_SCENE_COUNT=7 \
+    MICROFLOW_TARGET_SECONDS=48 \
+    MICROFLOW_FONT_DIR=/usr/share/fonts/custom
 
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/microflow-server"]

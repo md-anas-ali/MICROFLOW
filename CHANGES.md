@@ -1,3 +1,14 @@
+# MicroFlow — 2D Vector / SVG engine
+
+New: `scripts/vector_director/` (svg_engine, illustrators, captions, renderer, fetch_fonts.sh), `VECTOR_ENGINE.md`.
+Changed: `Dockerfile` (+`cairo`, cairosvg/cairocffi/numpy wheels, 3 fonts in /usr/share/fonts/custom, build-time self-test,
+MICROFLOW_ANIM/HD/SCENE_COUNT/TARGET_SECONDS defaults), `.github/workflows/{render-video,ci}.yml`,
+`renderer/render.py` + `requirements.txt` (Playwright/Chromium removed), `README.md`, `SETUP.md`.
+Removed: `renderer/template.html` (HTML/Chromium template, replaced by Pillow/SVG).
+On-demand only: one process per scene, scratch in /tmp/mf_vec_* removed on exit; nothing runs while idle.
+
+---
+
 # MicroFlow — Local Qwen3 1.7B model (Settings → Model)
 
 New optional local model manager; see LOCALMODEL.md. New: internal/localmodel/, internal/api/localmodel.go,

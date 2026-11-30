@@ -228,3 +228,25 @@ SCHEDULE ✓
 DONE ✓
 
 MacroFlow Setup Complete
+
+---
+
+OPTIONAL: 2D VECTOR / SVG ENGINE
+
+Docker image-এ আগে থেকেই আছে (cairo + cairosvg + numpy + ৩টি বাংলা/ল্যাটিন ফন্ট)। আলাদা কিছু install করতে হবে না।
+কোনো background process চলে না; প্রতিটি scene-এর জন্য script একবার চলে, /tmp পরিষ্কার করে, বন্ধ হয়।
+
+Global Environment-এ চাইলে দিন (সবগুলো optional):
+
+Name| Default| কাজ
+"MICROFLOW_ANIM"| "1"| "0" দিলে renderer কিছুই করে না
+"MICROFLOW_HD"| "1"| "1" = 1080x1920, "0" = 720x1280 (কম RAM/CPU)
+"MICROFLOW_SCENE_COUNT"| "7"| মোট scene সংখ্যা
+"MICROFLOW_TARGET_SECONDS"| "48"| ভিডিওর মোট সময়
+
+Workflow-এর Code/Command node থেকে:
+
+"python3 /app/scripts/vector_director/renderer.py --idx 0 --scene-json scene.json"
+→ "/tmp/scene_0_anim.mp4"
+
+বিস্তারিত: VECTOR_ENGINE.md
