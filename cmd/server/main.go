@@ -314,6 +314,8 @@ func main() {
 		"ffmpeg":   envOr("MICROFLOW_FFMPEG_PATH", "/usr/bin/ffmpeg"),
 		"edge-tts": envOr("MICROFLOW_EDGE_TTS_PATH", "/usr/local/bin/edge-tts"),
 		"python3":  envOr("MICROFLOW_PYTHON_PATH", "/usr/bin/python3"),
+		// Offloads video rendering to GitHub Actions (scripts/gh_render).
+		"gh-render": envOr("MICROFLOW_GH_RENDER_PATH", "/usr/local/bin/gh-render"),
 	}
 
 	// Code nodes may read ALL environment variables via $env (no hardcoded
