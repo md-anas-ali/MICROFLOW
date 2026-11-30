@@ -1,0 +1,43 @@
+name: Render Premium Motion Video
+
+on:
+  repository_dispatch:
+    types: [render_short]
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python & FFmpeg
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core
+          pip install playwright edge-tts requests
+          playwright install chromium
+
+      - name: Prepare Payload & Render Video
+        env:
+          PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
+        run: |
+          python renderer/render.py
+
+      - name: Upload Video to Temp Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: render-${{ github.event.client_payload.job_id }}
+          name: Render ${{ github.event.client_payload.job_id }}
+          files: |
+            output/final.mp4
+            output/thumb.jpg
+          prerelease: true
