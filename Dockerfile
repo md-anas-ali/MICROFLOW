@@ -95,9 +95,10 @@ RUN apk add --no-cache espeak-ng 2>/dev/null || apk add --no-cache espeak 2>/dev
 # Workflow add-ons (Bangla_2D / AI_Music):
 #  - py3-pillow + libraqm/harfbuzz/fribidi: the Bangla_2D workflow draws Bengali captions with Pillow's RAQM layout
 #    engine (libass cannot shape Bengali conjuncts/vowel signs). Without RAQM it silently falls back to ASS captions.
-#  - py3-pip: the AI_Music workflow runtime-installs `gradio_client` (pip --break-system-packages), and the Bangla_2D
-#    workflow tries `pip install --user pillow` as a fallback. The runtime image had no pip, so both always failed.
-RUN apk add --no-cache py3-pip harfbuzz fribidi
+#  - harfbuzz/fribidi: runtime libs for Pillow's RAQM layout engine.
+#  - (py3-pip removed: none of the shipped workflows need it. Pillow is already vendored in /opt/microflow/pytts-deps,
+#    so the Bangla_2D `ensure_pkg('PIL', 'pillow')` check passes and never reaches its pip fallback.)
+RUN apk add --no-cache harfbuzz fribidi
 # NOTE: Alpine's py3-pillow is built WITHOUT RAQM (libraqm only entered the repos in 3.23
 # and the py3-pillow package does not link it), so Pillow comes from the official musllinux
 # wheel instead (installed in the pytts stage; it bundles RAQM and dlopens the fribidi above).
