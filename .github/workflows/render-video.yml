@@ -1,54 +1,53 @@
-name: Render Premium Motion Video
+name: Render Video Job
 
+# Triggered only by gh-render (scripts/gh_render/gh_render.py) on the Render side.
+# No repository secrets are used: the job reads its scripts, inputs and manifest from a temporary
+# release tagged render-<job_id>, runs them, and uploads the outputs back to that release.
 on:
   repository_dispatch:
     types: [render_short]
 
-# run-name lets scripts/gh_render find this exact run (and detect failures)
 run-name: render ${{ github.event.client_payload.job_id }}
 
-# one render at a time keeps the free-tier minutes predictable
+# one job at a time keeps the free runner predictable
 concurrency:
   group: render-video
   cancel-in-progress: false
 
+permissions:
+  contents: write   # read the job release and upload outputs to it; nothing else
+
 jobs:
-  render:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      JOB_TAG: render-${{ github.event.client_payload.job_id }}
     steps:
-      - name: Checkout Repo
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
-          cache-dependency-path: renderer/requirements.txt
 
-      - name: Install Dependencies
+      - name: Install ffmpeg, Bengali shaping libraries, Pillow
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core
-          pip install -r renderer/requirements.txt
-          playwright install --with-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core libfribidi0 libharfbuzz0b
+          python3 -m pip install -q "pillow==11.3.0" "numpy==2.2.6"
+          python3 -c "from PIL import features; assert features.check('raqm'), 'Pillow built without RAQM'; print('raqm ok')"
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264 && echo "libx264 ok"
 
-      - name: Prepare Payload & Render Video
-        env:
-          PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
-          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
-          ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
+      - name: Bengali fonts
         run: |
-          python renderer/render.py
+          sh scripts/vector_director/fetch_fonts.sh /tmp/fonts
+          sudo mkdir -p /usr/share/fonts/custom
+          sudo cp -f /tmp/fonts/*.ttf /usr/share/fonts/custom/
+          fc-list | grep -q NotoSansBengali || echo "WARNING: NotoSansBengali not registered"
 
-      - name: Upload Video to Temp Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: render-${{ github.event.client_payload.job_id }}
-          name: Render ${{ github.event.client_payload.job_id }}
-          files: |
-            output/final.mp4
-            output/thumb.jpg
-          prerelease: true
+      - name: Run job (live output below)
+        run: python3 -u scripts/gh_render/worker.py --tag "$JOB_TAG"
