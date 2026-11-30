@@ -112,6 +112,8 @@ COPY scripts/edge_tts/edge_tts_min.py /usr/local/bin/edge-tts
 RUN chmod +x /usr/local/bin/edge-tts
 COPY scripts/edge_tts/tts-selftest.sh /usr/local/bin/tts-selftest.sh
 RUN chmod +x /usr/local/bin/tts-selftest.sh
+COPY scripts/gh_render/gh_render.py /usr/local/bin/gh-render
+RUN chmod +x /usr/local/bin/gh-render
 COPY --from=build /out/microflow-server /usr/local/bin/microflow-server
 COPY internal/store/schema.sql /app/internal/store/schema.sql
 WORKDIR /app
