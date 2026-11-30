@@ -8,6 +8,8 @@ os.makedirs("work", exist_ok=True)
 
 payload = json.loads(os.environ.get("PAYLOAD_JSON", "{}"))
 scenes = payload.get("scenes", [])
+if not scenes:
+    raise SystemExit("payload has no scenes - nothing to render")
 el_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
 el_voice = os.environ.get("ELEVENLABS_VOICE_ID", "").strip()
 
@@ -16,7 +18,7 @@ async def synth_voice(text, out_mp3):
     if el_key and el_voice:
         try:
             req = urllib.request.Request(
-                f"https://elevenlabs.io{el_voice}?output_format=mp3_44100_128",
+                f"https://api.elevenlabs.io/v1/text-to-speech/{el_voice}?output_format=mp3_44100_128",
                 data=json.dumps({"text": clean, "model_id": "eleven_flash_v2_5"}).encode(),
                 headers={"xi-api-key": el_key, "Content-Type": "application/json"},
                 method="POST"
