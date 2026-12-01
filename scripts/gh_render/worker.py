@@ -71,9 +71,19 @@ def main():
 
     steps, ok, outputs = [], False, []
     try:
+        # Node-first: try the Remotion video_engine on this runner before the Pillow vector engine.
+        # node_scene.py always exits 0 and leaves /tmp/node_render_ok only when Remotion produced the scene.
+        pre = os.path.join(os.path.dirname(os.path.abspath(__file__)), "node_scene.py")
+        if os.path.isfile(pre):
+            progress(a.tag, repo, "step", "node_scene (Remotion video_engine) running")
+            subprocess.run(["python3", "-u", pre], cwd="/tmp", env=env)
         n = len(scripts)
         for i, sp in enumerate(scripts):
             name = os.path.basename(sp)
+            if name == "render_scene.py" and os.path.exists("/tmp/node_render_ok"):
+                steps.append({"name": name, "rc": 0, "seconds": 0, "skipped": "Remotion render used"})
+                progress(a.tag, repo, "step", f"{i + 1}/{n} {name} skipped (Remotion render used)")
+                continue
             progress(a.tag, repo, "step", f"{i + 1}/{n} {name} running")
             t0 = time.time()
             rc = subprocess.run(["python3", "-u", sp], cwd="/tmp", env=env).returncode
