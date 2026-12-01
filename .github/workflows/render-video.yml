@@ -49,5 +49,31 @@ jobs:
           sudo cp -f /tmp/fonts/*.ttf /usr/share/fonts/custom/
           fc-list | grep -q NotoSansBengali || echo "WARNING: NotoSansBengali not registered"
 
+      - name: Setup Node 20 (video engine)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: video_engine/package-lock.json
+
+      - name: Install video engine (pinned Remotion stack)
+        working-directory: video_engine
+        run: npm ci --no-audit --no-fund --loglevel=error
+
+      - name: Typecheck video engine
+        working-directory: video_engine
+        run: npx tsc --noEmit
+
+      - name: Engine logic tests
+        working-directory: video_engine
+        run: npm test
+
+      - name: Smoke render (Remotion, one scene)
+        working-directory: video_engine
+        run: |
+          printf '%s' '{"idx":0,"durationSec":2,"aspect":"9:16","mode":"2d_story","background":"#101828","image":null,"lines":[{"text":"MICROFLOW","at":0}],"caption":"MICROFLOW","glow":["MICROFLOW"],"fontFamily":"Noto Sans Bengali"}' > /tmp/smoke.json
+          node render_cli.mjs --payload /tmp/smoke.json --out /tmp/smoke.mp4 --draft
+          ffprobe -v error -show_entries format=duration -of csv=p=0 /tmp/smoke.mp4
+
       - name: Run job (live output below)
         run: python3 -u scripts/gh_render/worker.py --tag "$JOB_TAG"
