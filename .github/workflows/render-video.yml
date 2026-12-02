@@ -1,35 +1,58 @@
 name: MicroFlow Render
+
+# Triggered by scripts/gh_render/gh_render.py (repository_dispatch "render_short").
+# client_payload.tag names the release that holds this job's scripts, inputs and manifest.json.
+# worker.py downloads them, runs the scripts, and uploads outputs + done.json to the same release.
+run-name: render ${{ github.event.client_payload.tag || 'manual' }}
+
 on:
   repository_dispatch:
     types: [render_short]
   workflow_dispatch:
 
+permissions:
+  contents: write   # gh release upload/download on the job's own release
+
+concurrency:
+  group: render-${{ github.event.client_payload.tag || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   render:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
+      PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: '20' }
+
       - uses: actions/setup-python@v5
-        with: { python-version: '3.11' }
-      - name: Install dependencies
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: scripts/requirements-pipeline.txt
+
+      - name: System packages (ffmpeg, Cairo, Raqm/HarfBuzz/FriBidi, fonts)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg libraqm-dev libfreetype6-dev libharfbuzz-dev libcairo2-dev fontconfig
-          pip install --quiet pillow numpy matplotlib cairosvg
-      - name: Install JS & Fonts
+          sudo apt-get install -y -qq ffmpeg libcairo2 libcairo2-dev libraqm0 libraqm-dev \
+            libharfbuzz0b libharfbuzz-dev libfribidi0 libfribidi-dev fontconfig \
+            fonts-dejavu-core fonts-noto-core
+
+      - name: Python packages
+        run: pip install --quiet -r scripts/requirements-pipeline.txt
+
+      - name: Bangla fonts
+        run: sh scripts/vector_director/fetch_fonts.sh "$GITHUB_WORKSPACE/.fonts"
+
+      - name: Verify Raqm (Bengali shaping) is active
         run: |
-          sudo mkdir -p /usr/share/fonts/custom
-          sudo curl -sL "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Bold.ttf" -o /usr/share/fonts/custom/NotoSansBengali-Bold.ttf
-          sudo fc-cache -fv
-          cd video_engine && npm install --no-audit --no-fund && npx remotion browser ensure || true
-      - name: Render Video
-        run: |
-          python scripts/gh_render/node_scene.py --payload video_engine/payloads/scene.json --out video_engine/out/scene.mp4 || echo "Fallback used"
-      - name: Upload Result
-        uses: actions/upload-artifact@v4
-        with:
-          name: rendered-scene
-          path: video_engine/out/scene.mp4
+          python3 -c "from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 1)" \
+            || { echo '::error::Pillow has no RAQM support; Bangla conjuncts would break'; exit 1; }
+
+      - name: Run render worker
+        if: github.event_name == 'repository_dispatch'
+        run: python3 -u scripts/gh_render/worker.py --tag "${{ github.event.client_payload.tag }}"
