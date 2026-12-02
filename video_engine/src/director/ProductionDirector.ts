@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import type { ScenePayload } from "../types/studio";
 
 export interface SceneLayout {
@@ -39,13 +38,6 @@ export function validateContinuityAndGeometry(p: ScenePayload): { ok: boolean; e
     if (!seen.has(d.character_id)) errors.push("dialogue for unknown character " + d.character_id);
   }
   return { ok: errors.length === 0, errors };
-}
-
-export function writeQaReport(sceneIdx: number | string, outDir: string, report: Record<string, unknown>) {
-  try {
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(outDir + "/qa_report_scene_" + sceneIdx + ".json", JSON.stringify(report, null, 2));
-  } catch {}
 }
 
 export function adaptiveQualityOptimizer(q: string): { crf: number; concurrency: number } {
