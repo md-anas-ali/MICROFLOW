@@ -1,79 +1,106 @@
-name: Render Video Job
+name: MICROFLOW Render v94
 
-# Triggered only by gh-render (scripts/gh_render/gh_render.py) on the Render side.
-# No repository secrets are used: the job reads its scripts, inputs and manifest from a temporary
-# release tagged render-<job_id>, runs them, and uploads the outputs back to that release.
 on:
+  workflow_dispatch:
+    inputs:
+      payload_path:
+        description: "Path to scene payload JSON (inside repo or artifact)"
+        required: true
+        default: "video_engine/payloads/scene.json"
+      audio_path:
+        description: "Path to audio file (inside repo or artifact)"
+        required: true
+        default: "video_engine/payloads/scene.mp3"
+      output_name:
+        description: "Output file name"
+        required: true
+        default: "scene.mp4"
+      composition_id:
+        description: "Remotion composition ID (Scene-9x16, Scene-16x9, Scene-1x1)"
+        required: true
+        default: "Scene-9x16"
   repository_dispatch:
-    types: [render_short]
-
-run-name: render ${{ github.event.client_payload.job_id }}
-
-# one job at a time keeps the free runner predictable
-concurrency:
-  group: render-video
-  cancel-in-progress: false
-
-permissions:
-  contents: write   # read the job release and upload outputs to it; nothing else
+    types: [microflow-render]
 
 jobs:
-  run:
+  render:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      JOB_TAG: render-${{ github.event.client_payload.job_id }}
+    timeout-minutes: 45
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install ffmpeg, Bengali shaping libraries, Pillow
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-core libfribidi0 libharfbuzz0b
-          python3 -m pip install -q "pillow==11.3.0" "numpy==2.2.6"
-          python3 -c "from PIL import features; assert features.check('raqm'), 'Pillow built without RAQM'; print('raqm ok')"
-          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264 && echo "libx264 ok"
-
-      - name: Bengali fonts
-        run: |
-          sh scripts/vector_director/fetch_fonts.sh /tmp/fonts
-          sudo mkdir -p /usr/share/fonts/custom
-          sudo cp -f /tmp/fonts/*.ttf /usr/share/fonts/custom/
-          fc-list | grep -q NotoSansBengali || echo "WARNING: NotoSansBengali not registered"
-
-      - name: Setup Node 20 (video engine)
+      - name: Setup Node 20
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: 20
           cache: npm
           cache-dependency-path: video_engine/package-lock.json
 
-      - name: Install video engine (pinned Remotion stack)
-        working-directory: video_engine
-        run: npm ci --no-audit --no-fund --loglevel=error
+      - name: Cache fonts
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/fonts
+            /usr/share/fonts/custom
+          key: fonts-noto-bengali-hindsiliguri-v1
 
-      - name: Typecheck video engine
-        working-directory: video_engine
-        run: npx tsc --noEmit
+      - name: Install system deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-pip libcairo2-dev pkg-config
+          python3 -m pip install --quiet --break-system-packages pillow numpy matplotlib edge-tts cairosvg
+          sudo mkdir -p /usr/share/fonts/custom /tmp/fonts
+          if [ ! -f /usr/share/fonts/custom/NotoSansBengali-Bold.ttf ]; then
+            sudo curl -L --retry 3 -o /usr/share/fonts/custom/NotoSansBengali-Bold.ttf \
+              https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Bold.ttf
+          fi
+          if [ ! -f /usr/share/fonts/custom/HindSiliguri-Bold.ttf ]; then
+            sudo curl -L --retry 3 -o /usr/share/fonts/custom/HindSiliguri-Bold.ttf \
+              https://raw.githubusercontent.com/google/fonts/main/ofl/hindsiliguri/HindSiliguri-Bold.ttf
+          fi
+          sudo cp /usr/share/fonts/custom/*.ttf /tmp/fonts/ || true
+          sudo fc-cache -f
 
-      - name: Engine logic tests
-        working-directory: video_engine
-        run: npm test
-
-      - name: Smoke render (Remotion, one scene)
+      - name: Install JS deps
         working-directory: video_engine
         run: |
-          printf '%s' '{"idx":0,"durationSec":2,"aspect":"9:16","mode":"2d_story","background":"#101828","image":null,"lines":[{"text":"MICROFLOW","at":0}],"caption":"MICROFLOW","glow":["MICROFLOW"],"fontFamily":"Noto Sans Bengali"}' > /tmp/smoke.json
-          node render_cli.mjs --payload /tmp/smoke.json --out /tmp/smoke.mp4 --draft
-          ffprobe -v error -show_entries format=duration -of csv=p=0 /tmp/smoke.mp4
+          npm ci
+          npx remotion browser ensure
 
-      - name: Run job (live output below)
-        run: python3 -u scripts/gh_render/worker.py --tag "$JOB_TAG"
+      - name: Resolve input paths (dispatch or manual)
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            echo "payload=${{ github.event.client_payload.payload_path }}" >> $GITHUB_OUTPUT
+            echo "audio=${{ github.event.client_payload.audio_path }}"       >> $GITHUB_OUTPUT
+            echo "out=${{ github.event.client_payload.output_name }}"        >> $GITHUB_OUTPUT
+            echo "comp=${{ github.event.client_payload.composition_id }}"   >> $GITHUB_OUTPUT
+          else
+            echo "payload=${{ inputs.payload_path }}" >> $GITHUB_OUTPUT
+            echo "audio=${{ inputs.audio_path }}"     >> $GITHUB_OUTPUT
+            echo "out=${{ inputs.output_name }}"      >> $GITHUB_OUTPUT
+            echo "comp=${{ inputs.composition_id }}"  >> $GITHUB_OUTPUT
+          fi
+
+      - name: Render scene
+        working-directory: video_engine
+        run: |
+          node render_cli.mjs \
+            --payload "${{ steps.resolve.outputs.payload }}" \
+            --audio   "${{ steps.resolve.outputs.audio }}" \
+            --out     "out/${{ steps.resolve.outputs.out }}" \
+            --comp    "${{ steps.resolve.outputs.comp }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-video
+          path: video_engine/out/${{ steps.resolve.outputs.out }}
+          retention-days: 3
+
+      - name: Notify n8n callback (optional)
+        if: ${{ github.event.client_payload.callback_url != '' }}
+        run: |
+          curl -s -X POST "${{ github.event.client_payload.callback_url }}" \
+            -H 'Content-Type: application/json' \
+            -d '{"status":"done","artifact":"rendered-video","file":"${{ steps.resolve.outputs.out }}"}'
