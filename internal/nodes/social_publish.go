@@ -407,6 +407,17 @@ func (e *SocialPublishExecutor) facebookReels(ctx context.Context, pageID, token
 		"video_state":  {state},
 		"description":  {p("description", "")},
 	}
+	// Optional scheduledPublishTime (RFC3339 or unix seconds): the Reel goes public at that time.
+	// Facebook accepts 10 minutes to 30 days ahead; a missing, invalid or out-of-range time publishes immediately as before.
+	if state == "PUBLISHED" {
+		if ts := parseScheduleTime(p("scheduledPublishTime", "")); ts > 0 {
+			if d := time.Until(time.Unix(ts, 0)); d >= 11*time.Minute && d <= 29*24*time.Hour {
+				finish.Set("video_state", "SCHEDULED")
+				finish.Set("scheduled_publish_time", strconv.FormatInt(ts, 10))
+				state = "SCHEDULED"
+			}
+		}
+	}
 	var fin map[string]any
 	if err := e.doJSON(ctx, "POST", fmt.Sprintf("%s/%s/video_reels", graphBase, url.PathEscape(pageID)), auth, finish, &fin); err != nil {
 		return nil, fmt.Errorf("finish: %w", err)
@@ -831,4 +842,19 @@ func manualPack(platform string, p func(string, string) string, ref model.Binary
 		res["warnings"] = warn
 	}
 	return res, nil
+}
+
+// parseScheduleTime reads an RFC3339 time or unix seconds; 0 = not set / not valid.
+func parseScheduleTime(v string) int64 {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 1e9 {
+		return n
+	}
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return t.Unix()
+	}
+	return 0
 }
