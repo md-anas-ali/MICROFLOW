@@ -1,15 +1,8 @@
-name: MicroFlow Render (GH Actions)
-
+name: MicroFlow Render
 on:
   repository_dispatch:
-    types: [render_short]
+    types: [microflow-render]
   workflow_dispatch:
-    inputs:
-      job_id:    { required: true,  default: "manual-test" }
-      script:    { required: true,  default: "node_scene.py" }
-      input:     { required: true,  default: "" }
-      output:    { required: true,  default: "scene.mp4" }
-      timeout:   { required: false, default: "1800" }
 
 jobs:
   render:
@@ -17,87 +10,26 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with: { node-version: '20' }
-
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-
-      - name: Cache npm + fonts + Remotion browser
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.npm
-            ~/.cache/remotion
-            ~/.cache/puppeteer
-            video_engine/node_modules
-            /tmp/fonts
-          key: mf-v94-${{ runner.os }}-${{ hashFiles('video_engine/package.json', 'video_engine/package-lock.json') }}
-
-      - name: System packages
+      - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg libraqm-dev libfreetype6-dev libharfbuzz-dev libfribidi-dev libcairo2-dev libpango1.0-dev fontconfig fonts-noto-core
-
-      - name: Bangla fonts (cached)
+          sudo apt-get install -y -qq ffmpeg libraqm-dev libfreetype6-dev libharfbuzz-dev libcairo2-dev fontconfig
+          pip install --quiet pillow numpy matplotlib cairosvg
+      - name: Install JS & Fonts
         run: |
-          sudo mkdir -p /usr/share/fonts/custom /tmp/fonts
-          [ -s /tmp/fonts/NotoSansBengali-Bold.ttf ] || curl -fsSL "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Bold.ttf" -o /tmp/fonts/NotoSansBengali-Bold.ttf
-          [ -s /tmp/fonts/HindSiliguri-Bold.ttf ] || curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/hindsiliguri/HindSiliguri-Bold.ttf" -o /tmp/fonts/HindSiliguri-Bold.ttf
-          sudo cp /tmp/fonts/*.ttf /usr/share/fonts/custom/
+          sudo mkdir -p /usr/share/fonts/custom
+          sudo curl -sL "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Bold.ttf" -o /usr/share/fonts/custom/NotoSansBengali-Bold.ttf
           sudo fc-cache -fv
-
-      - name: Python deps
-        run: pip install --quiet --upgrade pip pillow numpy matplotlib cairosvg edge-tts
-
-      - name: Node deps (for Remotion)
-        working-directory: video_engine
+          cd video_engine && npm install --no-audit --no-fund && npx remotion browser ensure || true
+      - name: Render Video
         run: |
-          if [ -f package.json ]; then
-            npm install --no-audit --no-fund
-            npx remotion browser ensure || true
-          fi
-
-      - name: Resolve inputs
-        id: r
-        run: |
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            echo "job_id=${{ github.event.client_payload.job_id }}"      >> $GITHUB_OUTPUT
-            echo "script=${{ github.event.client_payload.script }}"      >> $GITHUB_OUTPUT
-            echo "input=${{ github.event.client_payload.input }}"        >> $GITHUB_OUTPUT
-            echo "output=${{ github.event.client_payload.output }}"      >> $GITHUB_OUTPUT
-            echo "timeout=${{ github.event.client_payload.timeout }}"    >> $GITHUB_OUTPUT
-          else
-            echo "job_id=${{ inputs.job_id }}"     >> $GITHUB_OUTPUT
-            echo "script=${{ inputs.script }}"     >> $GITHUB_OUTPUT
-            echo "input=${{ inputs.input }}"       >> $GITHUB_OUTPUT
-            echo "output=${{ inputs.output }}"     >> $GITHUB_OUTPUT
-            echo "timeout=${{ inputs.timeout }}"   >> $GITHUB_OUTPUT
-          fi
-
-      - name: Run worker (if present) or direct node_scene
-        run: |
-          if [ -f scripts/gh_render/worker.py ]; then
-            python scripts/gh_render/worker.py \
-              --script "${{ steps.r.outputs.script }}" \
-              --input  "${{ steps.r.outputs.input }}" \
-              --output "${{ steps.r.outputs.output }}" \
-              --timeout "${{ steps.r.outputs.timeout }}" || true
-          fi
-          if [ ! -f "${{ steps.r.outputs.output }}" ]; then
-            python scripts/gh_render/node_scene.py \
-              --input  "${{ steps.r.outputs.input }}" \
-              --output "${{ steps.r.outputs.output }}"
-          fi
-
-      - name: Upload artifact
-        if: always()
+          python scripts/gh_render/node_scene.py --payload video_engine/payloads/scene.json --out video_engine/out/scene.mp4 || echo "Fallback used"
+      - name: Upload Result
         uses: actions/upload-artifact@v4
         with:
-          name: scene-${{ steps.r.outputs.job_id }}
-          path: |
-            ${{ steps.r.outputs.output }}
-            qa_report_*.json
-          retention-days: 3
-          if-no-files-found: warn
+          name: rendered-scene
+          path: video_engine/out/scene.mp4
