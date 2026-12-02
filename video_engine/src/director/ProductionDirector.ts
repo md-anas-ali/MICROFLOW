@@ -1,44 +1,55 @@
-import type { ScenePayload, DialogueLine, CaptionLine } from "../types";
+import fs from "node:fs";
+import type { ScenePayload } from "../types/studio";
 
-export interface CueState {
-  activeSpeaker: string | null;
-  viseme: number;
-  keywords: string[];
-  suspense: number;
+export interface SceneLayout {
+  cardsTop: number; stageMid: number;
+  captionsTop: number; captionsBottom: number;
+  safeLeft: number; safeRight: number; safeTop: number; safeBottom: number;
+  characterZone: { x0: number; x1: number; y0: number; y1: number };
 }
 
-export class ProductionDirector {
-  private payload: ScenePayload;
+export function planSceneLayout(o: { width: number; height: number; payload: ScenePayload }): SceneLayout {
+  const { width, height } = o;
+  const isShort = o.payload.aspectRatio !== "16:9";
+  return {
+    cardsTop: Math.round(height * 0.10),
+    stageMid: Math.round(height * (isShort ? 0.42 : 0.52)),
+    captionsTop: Math.round(height * 0.78),
+    captionsBottom: Math.round(height * 0.94),
+    safeLeft: Math.round(width * 0.05), safeRight: Math.round(width * 0.95),
+    safeTop: Math.round(height * 0.05), safeBottom: Math.round(height * 0.95),
+    characterZone: {
+      x0: Math.round(width * 0.10), x1: Math.round(width * 0.90),
+      y0: Math.round(height * 0.30), y1: Math.round(height * 0.75),
+    },
+  };
+}
 
-  constructor(payload: ScenePayload) {
-    this.payload = payload;
+export function validateContinuityAndGeometry(p: ScenePayload): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  for (const c of p.characters || []) {
+    if (!c.character_id) errors.push("character missing character_id");
+    if (seen.has(c.character_id)) errors.push("duplicate character_id " + c.character_id);
+    seen.add(c.character_id);
+    if (typeof c.x === "number" && (c.x < 0 || c.x > 1)) errors.push("character x out of range");
+    if (typeof c.y === "number" && (c.y < 0 || c.y > 1)) errors.push("character y out of range");
   }
-
-  cuesForFrame(frame: number): CueState {
-    const activeDialogue = this.payload.dialogue.find(
-      (d) => frame >= d.start_frame && frame <= d.end_frame
-    );
-    const activeSpeaker = activeDialogue ? activeDialogue.character_id : null;
-
-    // Viseme: simple mouth-open oscillation driven by audio envelope if timestamps exist
-    const viseme = activeSpeaker
-      ? 0.25 + 0.75 * Math.abs(Math.sin(frame / 3.2))
-      : 0.12;
-
-    const caption = this.payload.captions.find(
-      (c) => frame >= c.start_frame && frame <= c.end_frame
-    );
-    const keywords = caption?.keyword ? [caption.keyword] : [];
-
-    // Suspense timing: slow build then release
-    const t = frame / Math.max(1, this.payload.duration_frames);
-    const suspense =
-      this.payload.pacing.tension_curve === "rise"
-        ? Math.min(1, t * 1.3)
-        : this.payload.pacing.tension_curve === "spike"
-        ? Math.max(0, 1 - Math.abs(t - 0.8) * 4)
-        : this.payload.pacing.suspense;
-
-    return { activeSpeaker, viseme, keywords, suspense };
+  for (const d of p.dialogue_bubbles || []) {
+    if (!seen.has(d.character_id)) errors.push("dialogue for unknown character " + d.character_id);
   }
+  return { ok: errors.length === 0, errors };
+}
+
+export function writeQaReport(sceneIdx: number | string, outDir: string, report: Record<string, unknown>) {
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(outDir + "/qa_report_scene_" + sceneIdx + ".json", JSON.stringify(report, null, 2));
+  } catch {}
+}
+
+export function adaptiveQualityOptimizer(q: string): { crf: number; concurrency: number } {
+  if (q === "preview") return { crf: 23, concurrency: 4 };
+  if (q === "draft") return { crf: 20, concurrency: 3 };
+  return { crf: 16, concurrency: 2 };
 }

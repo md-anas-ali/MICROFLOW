@@ -1,111 +1,40 @@
 import React from "react";
-import { interpolate, spring, useVideoConfig } from "remotion";
-import { interpolatePath, parsePath } from "@remotion/paths";
-import { interpolate as flubberInterpolate } from "flubber";
-import type { ScenePayload } from "../types";
 
-/* ---------- Two-bone IK ---------- */
-export function solveTwoBoneIK(
-  root: { x: number; y: number },
-  target: { x: number; y: number },
-  l1: number,
-  l2: number,
-  bendDir: 1 | -1 = 1
-) {
-  const dx = target.x - root.x;
-  const dy = target.y - root.y;
-  const dist = Math.min(Math.max(Math.hypot(dx, dy), Math.abs(l1 - l2) + 0.01), l1 + l2 - 0.01);
-  const a = Math.acos((l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist));
+export interface IKResult { jointX: number; jointY: number; angle1: number; angle2: number }
+
+export function solveTwoBoneIK(rootX: number, rootY: number, targetX: number, targetY: number, len1: number, len2: number, bendDir: 1 | -1 = 1): IKResult {
+  const dx = targetX - rootX, dy = targetY - rootY;
+  const dist = Math.min(Math.max(Math.hypot(dx, dy), Math.abs(len1 - len2) + 0.001), len1 + len2 - 0.001);
+  const cosA = Math.max(-1, Math.min(1, (len1 * len1 + dist * dist - len2 * len2) / (2 * len1 * dist)));
+  const cosB = Math.max(-1, Math.min(1, (len1 * len1 + len2 * len2 - dist * dist) / (2 * len1 * len2)));
   const base = Math.atan2(dy, dx);
-  const jointAngle = base + bendDir * a;
-  const joint = { x: root.x + Math.cos(jointAngle) * l1, y: root.y + Math.sin(jointAngle) * l1 };
-  const endAngle = Math.atan2(target.y - joint.y, target.x - joint.x);
-  const end = { x: joint.x + Math.cos(endAngle) * l2, y: joint.y + Math.sin(endAngle) * l2 };
-  return { joint, end };
+  const a = Math.acos(cosA);
+  const theta1 = base + bendDir * a;
+  const theta2 = theta1 + bendDir * (Math.PI - Math.acos(cosB));
+  return { jointX: rootX + Math.cos(theta1) * len1, jointY: rootY + Math.sin(theta1) * len1, angle1: theta1, angle2: theta2 };
 }
 
-/* ---------- Forward kinematics chain ---------- */
-export function solveFK(
-  root: { x: number; y: number },
-  angles: number[],
-  lengths: number[]
-) {
-  let x = root.x;
-  let y = root.y;
-  const joints = [{ x, y }];
-  for (let i = 0; i < angles.length; i++) {
-    x += Math.cos(angles[i]) * lengths[i];
-    y += Math.sin(angles[i]) * lengths[i];
-    joints.push({ x, y });
-  }
-  return joints;
+export function computeGaitCycle(frame: number, fps: number, mode: string, speed = 1) {
+  const t = (frame / fps) * speed, p = t * Math.PI * 2, amp = mode === "run" ? 1.6 : 1;
+  return { hipBob: Math.sin(p * 2) * 4 * amp, torsoLean: mode === "run" ? 0.15 : 0.05, kneeL: Math.max(0, Math.sin(p)) * 40 * amp, kneeR: Math.max(0, Math.sin(p + Math.PI)) * 40 * amp, armL: Math.sin(p + Math.PI) * 22 * amp, armR: Math.sin(p) * 22 * amp, mode };
 }
 
-/* ---------- Procedural walk cycle ---------- */
-export function walkCycle(t: number, stride = 1) {
-  const phase = t * Math.PI * 2;
-  return {
-    hip: Math.sin(phase) * 8 * stride,
-    knee: Math.max(0, Math.sin(phase + Math.PI / 2)) * 35 * stride,
-    ankle: Math.sin(phase + Math.PI) * 10 * stride,
-    arm: Math.sin(phase + Math.PI) * 22 * stride,
-  };
+export function cubicBezier(t: number, p1x: number, p1y: number, p2x: number, p2y: number): number {
+  const c = (tt: number, a: number, b: number) => 3 * a * (1 - tt) * (1 - tt) * tt + 3 * b * (1 - tt) * tt * tt + tt * tt * tt;
+  return c(t, p1y, p2y) / Math.max(0.0001, c(t, p1x, p2x));
 }
 
-/* ---------- Shape morphing with flubber ---------- */
-export function morphPaths(from: string, to: string, t: number): string {
-  const interpolator = flubberInterpolate(from, to, { maxSegmentLength: 2 });
-  return interpolator(t);
-}
-
-/* ---------- Motion path drawing ---------- */
-export function motionPathProgress(path: string, t: number) {
-  const parsed = parsePath(path);
-  const point = interpolatePath(parsed, t);
-  return point;
-}
-
-export const KinematicsLayer: React.FC<{ payload: ScenePayload; frame: number; fps: number }> = ({ payload, frame, fps }) => {
-  const t = frame / fps;
-  const walk = walkCycle(t);
-  const show = payload.style !== "documentary" && payload.style !== "infographic";
-
-  if (!show) return null;
-
+export const KinematicsLayer: React.FC<{ frame: number; fps: number; width: number; height: number }> = ({ frame, fps, width, height }) => {
+  const g = computeGaitCycle(frame, fps, "walk");
   return (
-    <svg
-      width="100%"
-      height="100%"
-      viewBox="0 0 1080 1920"
-      style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
-    >
-      {/* Procedural motion trail */}
+    <svg width={width} height={height} viewBox={"0 0 " + width + " " + height} style={{ position: "absolute", inset: 0, pointerEvents: "none", opacity: 0.4 }}>
       <defs>
         <linearGradient id="trail" x1="0" x2="1">
           <stop offset="0%" stopColor="rgba(0,229,255,0)" />
           <stop offset="100%" stopColor="rgba(0,229,255,0.85)" />
         </linearGradient>
       </defs>
-      <path
-        d={`M 120 1500 Q ${540 + walk.hip * 2} ${1350 + Math.sin(t * 3) * 40} 960 1500`}
-        stroke="url(#trail)"
-        strokeWidth={12}
-        fill="none"
-        strokeLinecap="round"
-        opacity={0.5}
-      />
-      {/* Simple IK legs for the hero */}
-      {payload.characters.slice(0, 1).map((c) => {
-        const root = { x: 540, y: 1200 };
-        const target = { x: 540 + Math.sin(t * 2) * 40, y: 1600 };
-        const ik = solveTwoBoneIK(root, target, 220, 220, 1);
-        return (
-          <g key={c.id}>
-            <line x1={root.x} y1={root.y} x2={ik.joint.x} y2={ik.joint.y} stroke="#ffcc80" strokeWidth={22} strokeLinecap="round" />
-            <line x1={ik.joint.x} y1={ik.joint.y} x2={ik.end.x} y2={ik.end.y} stroke="#ffcc80" strokeWidth={20} strokeLinecap="round" />
-          </g>
-        );
-      })}
+      <path d={"M " + width * 0.12 + " " + height * 0.78 + " Q " + width * 0.5 + " " + (height * 0.7 + g.hipBob * 2) + " " + width * 0.88 + " " + height * 0.78} stroke="url(#trail)" strokeWidth={10} fill="none" strokeLinecap="round" />
     </svg>
   );
 };

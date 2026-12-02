@@ -1,121 +1,23 @@
 import React from "react";
-import { interpolate } from "remotion";
-import type { CaptionLine, DialogueLine, TypographySpec } from "../types";
+import type { DialogueBubbleSpec, TypographySpec, WordTimestamp } from "../types/studio";
+import type { SceneLayout } from "../director/ProductionDirector";
 import { SpeechBubble } from "./SpeechBubble";
+import { BottomCaptions } from "./BottomCaptions";
+import { LocationPin } from "./LocationPin";
 
-export const TypographyLayer: React.FC<{
-  spec: TypographySpec;
-  captions: CaptionLine[];
-  dialogue: DialogueLine[];
-  frame: number;
-  fps: number;
-  keywords: string[];
-  activeSpeaker: string | null;
-}> = ({ spec, captions, dialogue, frame, fps, keywords, activeSpeaker }) => {
-  const visibleCaption = captions.find((c) => frame >= c.start_frame && frame <= c.end_frame);
-  const visibleDialogue = dialogue.find((d) => frame >= d.start_frame && frame <= d.end_frame);
-
+export const TypographyLayer: React.FC<{ spec?: TypographySpec; words: WordTimestamp[]; dialogue: DialogueBubbleSpec[]; frame: number; fps: number; width: number; height: number; layout: SceneLayout }> = ({ spec, words, dialogue, frame, fps, width, height, layout }) => {
+  const t = frame / fps;
+  const visibleDialogue = dialogue.find((d) => {
+    if (typeof d.start_frame === "number" && typeof d.end_frame === "number") return frame >= d.start_frame && frame <= d.end_frame;
+    return true;
+  });
   return (
     <div style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
-      {/* Headline */}
-      {spec.headline ? (
-        <AnimatedText
-          text={spec.headline}
-          startFrame={0}
-          endFrame={Math.min(90, fps * 3)}
-          frame={frame}
-          style={{ top: 120, left: 0, right: 0, textAlign: "center", fontSize: 72, fontWeight: 800, color: "#ffffff", textShadow: "0 4px 18px rgba(0,0,0,0.55)" }}
-        />
-      ) : null}
-
-      {/* Dialogue speech bubble */}
-      {visibleDialogue ? (
-        <SpeechBubble
-          text={visibleDialogue.text}
-          speaker={visibleDialogue.character_id}
-          x={activeSpeaker ? 540 : 540}
-          y={900}
-          frame={frame}
-          startFrame={visibleDialogue.start_frame}
-          endFrame={visibleDialogue.end_frame}
-          emotion={visibleDialogue.emotion}
-        />
-      ) : null}
-
-      {/* Bottom caption pill */}
-      {visibleCaption ? (
-        <CaptionPill
-          text={visibleCaption.text}
-          keyword={visibleCaption.keyword}
-          frame={frame}
-          startFrame={visibleCaption.start_frame}
-          endFrame={visibleCaption.end_frame}
-        />
-      ) : null}
-    </div>
-  );
-};
-
-const AnimatedText: React.FC<{ text: string; startFrame: number; endFrame: number; frame: number; style: React.CSSProperties }> = ({
-  text,
-  startFrame,
-  endFrame,
-  frame,
-  style,
-}) => {
-  const chars = text.split("");
-  const progress = interpolate(frame, [startFrame, endFrame], [0, 1], { extrapolateRight: "clamp" });
-  const visible = Math.floor(chars.length * progress);
-  return (
-    <div style={{ position: "absolute", ...style }}>
-      {chars.slice(0, visible).join("")}
-    </div>
-  );
-};
-
-const CaptionPill: React.FC<{ text: string; keyword?: string; frame: number; startFrame: number; endFrame: number }> = ({
-  text,
-  keyword,
-  frame,
-  startFrame,
-  endFrame,
-}) => {
-  const words = text.split(" ");
-  const progress = interpolate(frame, [startFrame, endFrame], [0, 1], { extrapolateRight: "clamp" });
-  const idx = Math.min(words.length - 1, Math.floor(progress * words.length));
-  return (
-    <div
-      style={{
-        position: "absolute",
-        left: 60,
-        right: 60,
-        bottom: 260,
-        background: "rgba(0,0,0,0.78)",
-        borderRadius: 999,
-        padding: "26px 40px",
-        textAlign: "center",
-        color: "#ffffff",
-        fontSize: 46,
-        fontWeight: 700,
-        lineHeight: 1.5,
-        boxShadow: "0 10px 40px rgba(0,0,0,0.35)",
-      }}
-    >
-      {words.map((w, i) => {
-        const isKey = keyword && w.replace(/[।,.!?]/g, "") === keyword;
-        return (
-          <span
-            key={i}
-            style={{
-              color: isKey ? "#00e5ff" : i === idx ? "#ffeb3b" : "#ffffff",
-              textShadow: isKey ? "0 0 18px rgba(0,229,255,0.9)" : undefined,
-              marginRight: 10,
-            }}
-          >
-            {w}
-          </span>
-        );
-      })}
+      {spec?.location_pin ? <LocationPin text={spec.location_pin.text} x={spec.location_pin.x * width} y={spec.location_pin.y * height} frame={frame} /> : null}
+      {visibleDialogue ? <SpeechBubble text={visibleDialogue.text} speaker={visibleDialogue.character_id} x={width / 2} y={layout.stageMid - 80} frame={frame} startFrame={visibleDialogue.start_frame ?? 0} endFrame={visibleDialogue.end_frame ?? 300} emotion={visibleDialogue.emotion || "neutral"} /> : null}
+      <BottomCaptions words={words} currentTime={t} width={width} topY={layout.captionsTop} bottomY={layout.captionsBottom} />
+      {spec?.badge_text ? <div style={{ position: "absolute", left: layout.safeLeft, top: layout.cardsTop, background: "rgba(0,0,0,0.7)", color: "#fff", padding: "12px 20px", borderRadius: 12, fontSize: 32, fontWeight: 700 }}>{spec.badge_text}</div> : null}
+      {spec?.text_3d ? <div style={{ position: "absolute", left: 0, right: 0, top: layout.stageMid * 0.5, textAlign: "center", fontSize: 72, fontWeight: 800, color: "#fff", textShadow: "3px 3px 0 rgba(0,229,255,0.85), 6px 6px 0 rgba(0,0,0,0.45)" }}>{spec.text_3d}</div> : null}
     </div>
   );
 };
