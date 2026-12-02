@@ -1,7 +1,7 @@
 name: MicroFlow Render
 on:
   repository_dispatch:
-    types: [microflow-render]
+    types: [render_short]
   workflow_dispatch:
 
 jobs:
