@@ -1,0 +1,42 @@
+{
+  "name": "microflow-video-engine",
+  "version": "94.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "node render_cli.mjs"
+  },
+  "dependencies": {
+    "@remotion/bundler": "^4.0.0",
+    "@remotion/cli": "^4.0.0",
+    "@remotion/lottie": "^4.0.0",
+    "@remotion/motion-blur": "^4.0.0",
+    "@remotion/paths": "^4.0.0",
+    "@remotion/renderer": "^4.0.0",
+    "@remotion/shapes": "^4.0.0",
+    "@remotion/transitions": "^4.0.0",
+    "d3-geo": "^3.1.1",
+    "d3-scale": "^4.0.2",
+    "d3-shape": "^3.2.0",
+    "flubber": "^0.4.2",
+    "framer-motion": "^11.0.0",
+    "gsap": "^3.12.5",
+    "lottie-web": "^5.12.2",
+    "lucide-react": "^0.400.0",
+    "matter-js": "^0.20.0",
+    "opentype.js": "^1.3.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-icons": "^5.2.1",
+    "remotion": "^4.0.0",
+    "roughjs": "^4.6.6",
+    "topojson-client": "^3.1.0",
+    "world-atlas": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/matter-js": "^0.19.8",
+    "@types/react": "^18.3.3",
+    "typescript": "^5.5.0"
+  }
+}
