@@ -1,5 +1,6 @@
 import React from "react";
-import type { WordTimestamp } from "../types/studio";
+// Local word type (the shared engine type is WordTiming with `text`; this component reads `word`).
+export interface WordTimestamp { start: number; end: number; word: string }
 
 const GROUP = 5;
 
