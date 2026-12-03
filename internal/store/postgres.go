@@ -1246,6 +1246,21 @@ func checkpointMaxBytesForStore() int {
 	return def
 }
 
+// ReleaseAllExecutionCheckpointLeases drops every recovery lease. It is only
+// correct to call it while holding the single-instance lock: at that point no
+// other server is running executions, so a lease still held by another owner
+// belongs to a process that is gone (old Render instance, previous host, crash).
+// Without this a resumed run that was interrupted by a host switch stayed
+// "leased" to its dead owner for up to MICROFLOW_RECOVERY_LEASE_SECONDS (1 hour
+// by default) and nothing continued it in the meantime.
+func (s *Store) ReleaseAllExecutionCheckpointLeases(ctx context.Context) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE execution_checkpoints SET lease_owner=NULL, lease_until=NULL WHERE lease_owner IS NOT NULL OR lease_until IS NOT NULL`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 func (s *Store) ClearExecutionCheckpointLease(ctx context.Context, executionID, owner string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE execution_checkpoints SET lease_owner=NULL, lease_until=NULL WHERE execution_id=$1 AND lease_owner=$2`, executionID, owner)
 	return err
