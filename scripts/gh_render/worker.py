@@ -8,7 +8,7 @@ done.json to the same release. The first script is required; a failing later scr
 recorded in done.json but does not fail the job. It holds no credentials: the only token used
 is GH_TOKEN, which the workflow provides for the release.
 """
-import argparse, glob, json, os, shutil, subprocess, sys, time
+import argparse, glob, json, os, re, shutil, subprocess, sys, time
 
 IN = "/tmp/mf_in"
 RUN = "/tmp/mf_run"
@@ -68,6 +68,16 @@ def main():
     env.update(m.get("env", {}))
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["MF_GH_WORKER"] = "1"
+    _mi = re.match(r"scene(\d+)-", str(m.get("job_id") or ""))
+    if _mi:
+        env["MF_SCENE_IDX"] = _mi.group(1)
+        # drop other scenes' leftover payloads so nothing can pick the wrong scene
+        for _p in glob.glob("/tmp/scene_*_payload.json"):
+            if os.path.basename(_p) != "scene_%s_payload.json" % _mi.group(1):
+                try:
+                    os.remove(_p)
+                except OSError:
+                    pass
 
     steps, ok, outputs = [], False, []
     try:
