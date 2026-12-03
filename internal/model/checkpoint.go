@@ -44,6 +44,38 @@ type ExecutionCheckpointState struct {
 	Steps         int                       `json:"steps"`
 	Status        ExecutionStatus           `json:"status"`
 	Wait          *CheckpointWait           `json:"wait,omitempty"`
+
+	// Fallback is the most recent earlier state of this same execution whose
+	// pending work carried NO binary/scratch-file references (pure JSON). It is
+	// only stored while the current state does carry such references. When the
+	// scratch files are gone (restart, or the run moved to another host) the
+	// current state cannot be resumed exactly; instead of discarding the whole
+	// execution, recovery re-enters at this fallback and the nodes that produced
+	// those files simply run again. It never nests (Fallback.Fallback is nil).
+	Fallback *ExecutionCheckpointState `json:"-"`
+}
+
+// plainCheckpointState has the same fields as ExecutionCheckpointState but none
+// of its methods, so json.Marshal/Unmarshal treat it as an ordinary struct. It
+// is used to serialise the Fallback inside the outer compact representation.
+type plainCheckpointState ExecutionCheckpointState
+
+// HasBinaryRefs reports whether any pending item references a spooled binary
+// file (a path that only exists on the host that produced it).
+func (s *ExecutionCheckpointState) HasBinaryRefs() bool {
+	if s == nil {
+		return false
+	}
+	for _, item := range s.Pending {
+		for _, branch := range item.Input {
+			for _, it := range branch {
+				if len(it.Binary) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // checkpointCompressedField stores gzip+base64 JSON. Base64 keeps the outer
@@ -121,11 +153,21 @@ func (s ExecutionCheckpointState) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 
+	var fallback checkpointCompressedField
+	if s.Fallback != nil {
+		fb := plainCheckpointState(*s.Fallback)
+		fb.Fallback = nil // never nest
+		if fallback, err = compressCheckpointJSON(fb); err != nil {
+			return nil, err
+		}
+	}
+
 	type wire struct {
 		Version               int                       `json:"version"`
 		LastCompleted         string                    `json:"lastCompletedNode,omitempty"`
 		PendingCompressed     checkpointCompressedField `json:"pendingCompressed"`
 		NodeOutputsCompressed checkpointCompressedField `json:"nodeOutputsCompressed,omitempty"`
+		FallbackCompressed    checkpointCompressedField `json:"fallbackCompressed,omitempty"`
 		NodeAttempts          map[string]int            `json:"nodeAttempts,omitempty"`
 		Steps                 int                       `json:"steps"`
 		Status                ExecutionStatus           `json:"status"`
@@ -136,6 +178,7 @@ func (s ExecutionCheckpointState) MarshalJSON() ([]byte, error) {
 		LastCompleted:         s.LastCompleted,
 		PendingCompressed:     pending,
 		NodeOutputsCompressed: outputs,
+		FallbackCompressed:    fallback,
 		NodeAttempts:          s.NodeAttempts,
 		Steps:                 s.Steps,
 		Status:                s.Status,
@@ -154,6 +197,7 @@ func (s *ExecutionCheckpointState) UnmarshalJSON(data []byte) error {
 		NodeOutputs           map[string]map[string]any `json:"nodeOutputs,omitempty"`
 		PendingCompressed     checkpointCompressedField `json:"pendingCompressed"`
 		NodeOutputsCompressed checkpointCompressedField `json:"nodeOutputsCompressed,omitempty"`
+		FallbackCompressed    checkpointCompressedField `json:"fallbackCompressed,omitempty"`
 		NodeAttempts          map[string]int            `json:"nodeAttempts,omitempty"`
 		Steps                 int                       `json:"steps"`
 		Status                ExecutionStatus           `json:"status"`
@@ -185,6 +229,16 @@ func (s *ExecutionCheckpointState) UnmarshalJSON(data []byte) error {
 		}
 	} else {
 		s.NodeOutputs = probe.NodeOutputs
+	}
+	if probe.FallbackCompressed != "" {
+		// A damaged fallback must not make the whole (otherwise valid)
+		// checkpoint unreadable: it is only a safety net.
+		var fb plainCheckpointState
+		if err := decompressCheckpointJSON(probe.FallbackCompressed, &fb); err == nil {
+			f := ExecutionCheckpointState(fb)
+			f.Fallback = nil
+			s.Fallback = &f
+		}
 	}
 	return nil
 }
