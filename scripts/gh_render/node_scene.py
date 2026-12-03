@@ -205,11 +205,17 @@ def build_payload(idx):
 
 
 def main():
-    files = sorted(glob.glob("/tmp/scene_*_payload.json"))
+    # The runner's /tmp holds the payloads of EVERY scene uploaded so far (/tmp/*.json), so sorted()[0] is
+    # always scene 1. Use the scene this job was started for (worker.py sets MF_SCENE_IDX from the job id).
+    files = sorted(glob.glob("/tmp/scene_*_payload.json"), key=lambda p: int(re.search(r"scene_(\d+)_payload", p).group(1)))
     if not files:
         say("no payload, Pillow engine will run")
         return 0
-    idx = int(re.search(r"scene_(\d+)_payload", files[0]).group(1))
+    want = os.environ.get("MF_SCENE_IDX", "").strip()
+    if want.isdigit() and os.path.exists("/tmp/scene_%s_payload.json" % want):
+        idx = int(want)
+    else:
+        idx = int(re.search(r"scene_(\d+)_payload", files[-1]).group(1))   # fallback: newest scene, never scene 1
     try:
         payload, audio, dur, t0 = build_payload(idx)
     except Exception as e:
