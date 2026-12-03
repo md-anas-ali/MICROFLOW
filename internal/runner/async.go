@@ -659,7 +659,7 @@ func (m *Manager) recoverOne(ctx context.Context, owner string, cp *model.Execut
 	if err != nil {
 		return fmt.Errorf("load workflow: %w", err)
 	}
-	if err := validateCheckpoint(cp, wf, m.r.ScratchRoot); err != nil {
+	if err := resolveCheckpoint(cp, wf, m.r.ScratchRoot); err != nil {
 		return err
 	}
 	if cp.ExecutionID == "" || cp.WorkflowID != wf.ID {
