@@ -149,7 +149,8 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 }
 
 type renameServiceRequest struct {
-	Name string `json:"name"`
+	Name   string `json:"name"`
+	Active *bool  `json:"active"`
 }
 
 func (s *Server) handleRenameService(w http.ResponseWriter, r *http.Request) {
@@ -161,13 +162,21 @@ func (s *Server) handleRenameService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("name is required"))
+	if req.Name == "" && req.Active == nil {
+		writeErr(w, http.StatusBadRequest, errors.New("name or active is required"))
 		return
 	}
-	if err := s.services.RenameService(r.Context(), id, req.Name); err != nil {
-		writeErr(w, http.StatusNotFound, errors.New("service not found"))
-		return
+	if req.Name != "" {
+		if err := s.services.RenameService(r.Context(), id, req.Name); err != nil {
+			writeErr(w, http.StatusNotFound, errors.New("service not found"))
+			return
+		}
+	}
+	if req.Active != nil {
+		if err := s.services.SetServiceActive(r.Context(), id, *req.Active); err != nil {
+			writeErr(w, http.StatusNotFound, errors.New("service not found"))
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

@@ -169,6 +169,7 @@ type ServiceStore interface {
 	GetService(ctx context.Context, id string) (*tenant.Service, error)
 	ListServices(ctx context.Context) ([]*tenant.Service, error)
 	RenameService(ctx context.Context, id, name string) error
+	SetServiceActive(ctx context.Context, id string, active bool) error
 	DeleteService(ctx context.Context, id string) error
 	CountWorkflowsInService(ctx context.Context, id string) (int, error)
 	ListWorkflowsByService(ctx context.Context, serviceID string) ([]*model.Workflow, error)
