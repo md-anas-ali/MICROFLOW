@@ -12,7 +12,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -307,6 +306,29 @@ type Engine struct {
 	// input more than this many times (a stuck cycle, see loopGuard).
 	// 0 disables the check; MaxSteps stays as the backstop either way.
 	LoopRepeatLimit int
+	// DefaultNodeTries is how many times a node of a type listed in
+	// DefaultRetryTypes is tried when the workflow itself did not turn "Retry On
+	// Fail" on for it. Only transient errors are retried (errors marked
+	// Permanent -- bad credentials, missing config -- never are). Without this a
+	// single network blip / 429 / 5xx on a node with no retry setting ended the
+	// whole run, however far it had got. <=1 keeps the old behaviour.
+	DefaultNodeTries int
+	// DefaultRetryTypes limits DefaultNodeTries to node types that are safe to
+	// repeat. Publishing nodes (YouTube/social/Gmail/Sheets) are deliberately not
+	// included: repeating them could post twice.
+	DefaultRetryTypes map[model.NodeType]bool
+}
+
+// maxTries is how often node may be attempted: its own n8n-style retry setting
+// if it has one, otherwise the engine's default for safe-to-repeat node types.
+func (e *Engine) maxTries(node *model.Node) int {
+	if n := maxNodeTries(node); n > 1 {
+		return n
+	}
+	if node != nil && !node.RetryOnFail && e.DefaultNodeTries > 1 && e.DefaultRetryTypes[node.Type] {
+		return e.DefaultNodeTries
+	}
+	return 1
 }
 
 func New(registry map[model.NodeType]NodeExecutor) *Engine {
@@ -366,11 +388,29 @@ func (e *Engine) RunWithCheckpoint(ctx context.Context, rc *RunContext, startNod
 		}
 	}
 
+	// lastClean is the newest checkpointed state whose pending work holds no
+	// spooled-file references. While the live state does hold such references
+	// it is stored next to it as Fallback (see model.ExecutionCheckpointState),
+	// so a restart or a move to another host -- where those files no longer
+	// exist -- re-enters here instead of throwing the whole run away.
+	var lastClean *model.ExecutionCheckpointState
+	if resume != nil {
+		if resume.Fallback != nil {
+			fb := *resume.Fallback
+			fb.Fallback = nil
+			lastClean = &fb
+		} else if !resume.HasBinaryRefs() && len(resume.Pending) > 0 {
+			c := *resume
+			c.Fallback = nil
+			lastClean = &c
+		}
+	}
+
 	checkpoint := func(status model.ExecutionStatus, pending []queueItem, last string, wait *model.CheckpointWait) error {
 		if rc.Checkpoint == nil {
 			return nil
 		}
-		return rc.Checkpoint(model.ExecutionCheckpointState{
+		st := model.ExecutionCheckpointState{
 			Version:       1,
 			LastCompleted: last,
 			Pending:       append([]queueItem(nil), pending...),
@@ -379,17 +419,48 @@ func (e *Engine) RunWithCheckpoint(ctx context.Context, rc *RunContext, startNod
 			Steps:         steps,
 			Status:        status,
 			Wait:          wait,
-		})
+		}
+		if len(st.Pending) > 0 && (status == model.StatusQueued || status == model.StatusRunning || status == model.StatusWaiting) {
+			if st.HasBinaryRefs() {
+				st.Fallback = lastClean
+			} else {
+				c := st
+				lastClean = &c
+			}
+		}
+		return rc.Checkpoint(st)
+	}
+
+	// Durability is best-effort. A slow/unreachable database, or a state that
+	// has grown past the size limit, must never end a run that is otherwise
+	// healthy -- the run just becomes less recoverable until a later checkpoint
+	// succeeds. After a failure the next few attempts are skipped so a database
+	// outage does not add its full timeout to every single node.
+	var ckFailures int
+	var ckSkipUntil time.Time
+	softCheckpoint := func(status model.ExecutionStatus, pending []queueItem, last string, wait *model.CheckpointWait) {
+		if rc.Checkpoint == nil {
+			return
+		}
+		if status != model.StatusWaiting && time.Now().Before(ckSkipUntil) {
+			return
+		}
+		if err := checkpoint(status, pending, last, wait); err != nil {
+			ckFailures++
+			ckSkipUntil = time.Now().Add(20 * time.Second)
+			if ckFailures <= 3 || ckFailures%25 == 0 {
+				log.Printf("engine: execution %s: checkpoint failed (%d so far), run continues without it: %v", rc.Execution.ID, ckFailures, err)
+			}
+			return
+		}
+		ckFailures = 0
+		ckSkipUntil = time.Time{}
 	}
 
 	// The starting queue is itself a valid checkpoint. This makes an accepted
 	// async execution recoverable even when the process dies before node 1.
 	if resume == nil {
-		if err := checkpoint(model.StatusQueued, queue, "", nil); err != nil {
-			rc.Execution.Status = model.StatusError
-			rc.Execution.Error = fmt.Errorf("engine: initial checkpoint: %w", err).Error()
-			return rc.Execution, fmt.Errorf("engine: initial checkpoint: %w", err)
-		}
+		softCheckpoint(model.StatusQueued, queue, "", nil)
 	}
 
 	var runErr error
@@ -453,18 +524,17 @@ runLoop:
 		startPending := make([]queueItem, 0, len(queue)+1)
 		startPending = append(startPending, currentItem)
 		startPending = append(startPending, queue...)
-		if err := checkpoint(model.StatusRunning, startPending, lastCompletedNode(rc.Execution), nil); err != nil {
-			runErr = fmt.Errorf("engine: checkpoint before node %q: %w", node.Name, err)
-			rc.Execution.Status = model.StatusError
-			break runLoop
-		}
+		softCheckpoint(model.StatusRunning, startPending, lastCompletedNode(rc.Execution), nil)
 		resumeOperationID = ""
 		if node.Type == model.TypeWait {
 			rc.BeforeWait = func(until time.Time) error {
 				pending := make([]queueItem, 0, len(queue)+1)
 				pending = append(pending, currentItem)
 				pending = append(pending, queue...)
-				return checkpoint(model.StatusWaiting, pending, "", &model.CheckpointWait{Until: until})
+				// Not being able to persist the wake-up time must not fail the
+				// wait: the node still waits, it is just not resumable mid-wait.
+				softCheckpoint(model.StatusWaiting, pending, "", &model.CheckpointWait{Until: until})
+				return nil
 			}
 		} else {
 			rc.BeforeWait = nil
@@ -473,7 +543,8 @@ runLoop:
 		started := time.Now()
 		var out model.NodeOutput
 		var nodeErr error
-		for a := 1; a <= maxNodeTries(node); a++ {
+		tries := e.maxTries(node)
+		for a := 1; a <= tries; a++ {
 			out, nodeErr = safeExecute(ctx, exec, rc, node, item.Input)
 			if nodeErr == nil {
 				break
@@ -481,7 +552,7 @@ runLoop:
 			if IsPermanent(nodeErr) {
 				break
 			}
-			if a < maxNodeTries(node) {
+			if a < tries {
 				// Context-aware: a Cancel()/timeout must not wait out the backoff.
 				select {
 				case <-ctx.Done():
@@ -528,11 +599,7 @@ runLoop:
 				// exact state (queue + outputs + last completed), so a second
 				// synchronous DB write here only doubles per-node latency.
 				if len(queue) == 0 {
-					if err := checkpoint(model.StatusRunning, queue, node.Name, nil); err != nil {
-						runErr = fmt.Errorf("engine: checkpoint after node %q: %w", node.Name, err)
-						rc.Execution.Status = model.StatusError
-						break runLoop
-					}
+					softCheckpoint(model.StatusRunning, queue, node.Name, nil)
 				}
 				continue
 			}
@@ -565,17 +632,9 @@ runLoop:
 		if len(queue) > 0 {
 			continue
 		}
-		if err := checkpoint(model.StatusRunning, queue, node.Name, nil); err != nil {
-			// The node already succeeded. A transient DB timeout must not
-			// destroy the run; the next checkpoint will persist newer state.
-			if errors.Is(err, context.DeadlineExceeded) {
-				log.Printf("engine: checkpoint after node %q timed out, continuing: %v", node.Name, err)
-			} else {
-				runErr = fmt.Errorf("engine: checkpoint after node %q: %w", node.Name, err)
-				rc.Execution.Status = model.StatusError
-				break runLoop
-			}
-		}
+		// The node already succeeded: whatever happens to this checkpoint, the
+		// run goes on (see softCheckpoint).
+		softCheckpoint(model.StatusRunning, queue, node.Name, nil)
 	}
 
 	if runErr == nil && rc.Execution.Status == model.StatusRunning {
