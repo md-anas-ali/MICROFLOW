@@ -323,12 +323,12 @@ def main():
         if not os.path.isfile(s) or os.path.getsize(s) == 0:
             die(2, f"script not found or empty: {s}")
     _m1 = re.match(r"scene(\d+)-", job)
-    if CKPT_ON and _m1:
+    if CKPT_ON and (_m1 or job.startswith("concat")):
         try:
-            if int(_m1.group(1)) == 1:
+            if _m1 and int(_m1.group(1)) == 1:
                 ckpt_clear(repo, token)        # scene 1 = a new video starts
             else:
-                ckpt_restore(repo, token)      # put back clips/lists that a Render restart wiped
+                ckpt_restore(repo, token)      # put back clips/lists that a Render restart wiped (scenes 2+ and the final concat job)
         except (Exception, SystemExit) as e:
             log(f"checkpoint step skipped: {e!r}")
     inputs = expand(a.input)
