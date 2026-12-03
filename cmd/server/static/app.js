@@ -181,18 +181,19 @@
   }
   const serviceHref = (id, tab) => "#/services/" + encodeURIComponent(id) + (tab ? "/" + tab : "");
 
-  // Service Active/Inactive is a display + Run-guard flag kept in this
-  // browser (the backend Service record has no such field). Every Service
-  // is Active unless listed here; nothing is ever deleted by toggling it.
-  const INACTIVE_KEY = "mf.inactiveServices";
-  function inactiveSet() {
-    try { return new Set(JSON.parse(localStorage.getItem(INACTIVE_KEY) || "[]")); } catch (_) { return new Set(); }
+  // Service Active/Inactive is stored in the database (services.active), so
+  // every browser and every host sharing the database shows the same state.
+  // A Service is Active unless the server says active === false; nothing is
+  // ever deleted by toggling it.
+  function isServiceActive(id) {
+    const s = servicesCache.find((x) => x.id === id);
+    return !s || s.active !== false;
   }
-  function isServiceActive(id) { return !inactiveSet().has(id); }
-  function setServiceActive(id, on) {
-    const s = inactiveSet();
-    if (on) s.delete(id); else s.add(id);
-    try { localStorage.setItem(INACTIVE_KEY, JSON.stringify(Array.from(s))); } catch (_) {}
+  async function setServiceActive(id, on) {
+    await apiJSON("/api/services/" + encodeURIComponent(id), {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ active: !!on }),
+    });
+    await loadServices();
   }
 
   // ---------------- router ----------------
@@ -2997,8 +2998,10 @@
       (svc.id === "default" ? "" : '<button id="svcDelete" class="menu-item danger"><span class="menu-ico">\uD83D\uDDD1\uFE0F</span><span class="menu-label">Delete Service</span></button>') +
       "</div>";
 
-    document.getElementById("svcToggle").addEventListener("click", () => {
-      setServiceActive(svc.id, !on);
+    document.getElementById("svcToggle").addEventListener("click", async () => {
+      try {
+        await setServiceActive(svc.id, !on);
+      } catch (e) { toast(e.message, "error"); return; }
       toast(!on ? "Service is Active" : "Service is Inactive", "success");
       setPageNav(serviceHref(svc.id), svc.name);
       renderServiceSettings(svc);
@@ -3024,7 +3027,6 @@
       if (typed !== svc.name) { toast("Name did not match \u2014 nothing was deleted", "error"); return; }
       try {
         await apiJSON("/api/services/" + encodeURIComponent(svc.id) + "?confirmName=" + encodeURIComponent(svc.name), { method: "DELETE" });
-        setServiceActive(svc.id, true);
         setCurrentService("default");
         toast("Service deleted", "success");
         await loadServices();
