@@ -1,68 +1,249 @@
 #!/usr/bin/env python3
-import argparse, os, subprocess, sys
-from pathlib import Path
+"""Node-first scene render, run INSIDE the GitHub Actions job before render_scene.py.
 
-ROOT = Path(__file__).resolve().parents[2]
+Reads /tmp/scene_N_payload.json (written by Reset Scene Image and uploaded by gh-render), builds a
+video_engine ScenePayload (characters, bubbles, environment, map, phone, camera, voice-driven
+lip-sync envelope), runs `node video_engine/render_cli.mjs`, and on success writes the
+animation + metadata that make_clip.py expects and drops a marker so the Pillow engine is skipped.
 
-def parse():
-    p = argparse.ArgumentParser()
-    p.add_argument("--payload", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--audio", default=None)
-    return p.parse_args()
+Always exits 0: any failure just leaves the marker absent, and the Pillow vector engine
+(render_scene.py) runs as the automatic fallback.
+"""
+import base64, glob, json, os, re, shutil, subprocess, sys, array
 
-def try_remotion(payload, out, audio):
-    cli = ROOT / "video_engine" / "render_cli.mjs"
-    if not cli.exists():
-        print("[node_scene] Remotion CLI missing")
-        return False
-    cmd = ["node", str(cli), "--payload", payload, "--out", out]
-    if audio and os.path.exists(audio):
-        cmd += ["--audio", audio]
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CLI = "/workspace/video_engine/render_cli.mjs" if os.path.exists("/workspace/video_engine/render_cli.mjs") else os.path.join(ROOT, "video_engine", "render_cli.mjs")
+MARK = "/tmp/node_render_ok"
+ASPECTS = ("9:16", "16:9", "1:1")
+ENV_MAP = {"space": "space", "ocean": "ocean", "underwater": "ocean", "village": "village", "field": "village",
+           "city": "city", "road": "city", "office": "room", "home": "room", "lab": "room"}
+ROLES = ("hero", "friend", "elder", "female", "child")
+OUTFITS = ("panjabi", "saree", "shirt", "jacket", "jersey", "uniform")
+EXPR = ("neutral", "happy", "worried", "surprised", "sad", "angry", "thinking", "scared")
+ENGINE_KEYS = ("camera", "physics", "typography", "edu", "composition", "audioSync", "pacing", "groups", "dialogue", "words", "emotion", "topic")
+ALIASES = {"environment": "env", "physics_vfx": "physics", "edu_graphics": "edu", "audio_sync": "audioSync"}
+SIDES = ("left", "right", "up", "down")
+WEATHER = ("none", "fog", "rain", "snow", "fire", "sparks", "ocean_waves")
+FPS = 30
+
+
+def say(msg):
+    print("NODE_SCENE " + msg, flush=True)
+
+
+def probe_duration(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    return float(r.stdout.strip())
+
+
+def voice_envelope(path, frames):
+    """Per-frame RMS loudness (0..1) of the voice, from 8 kHz mono PCM, one sample per video frame."""
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+                       capture_output=True)
+    pcm = array.array("h")
+    pcm.frombytes(r.stdout[: len(r.stdout) - (len(r.stdout) % 2)])
+    per = 8000 // FPS
+    out = []
+    for f in range(frames):
+        seg = pcm[f * per:(f + 1) * per]
+        if not seg:
+            out.append(0.0)
+            continue
+        out.append((sum(x * x for x in seg) / len(seg)) ** 0.5 / 32768.0)
+    peak = max(out) or 1.0
+    return [round(min(1.0, v / peak), 3) for v in out]
+
+
+KEEP_HEAD, KEEP_TAIL, SIL_DB = 0.04, 0.10, -48     # identical to Make Clip's trim_voice so both engines cut the voice the same way
+
+
+def trim_voice(path, idx):
+    """Cut digital silence from head/tail (never inside a word) -> (file, head_offset_seconds). Writes /tmp/scene_N_trim.mp3."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1500, cwd=str(ROOT / "video_engine"))
-        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
-            print("[node_scene] Remotion OK")
-            return True
-        print(f"[node_scene] Remotion FAIL: {r.stderr[-300:]}")
-    except Exception as e:
-        print(f"[node_scene] Remotion EXCEPTION: {e}")
-    return False
+        full = probe_duration(path)
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-af", "silencedetect=noise=%ddB:d=0.10" % SIL_DB, "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=60)
+        starts = [float(x) for x in re.findall(r"silence_start: (-?[0-9.]+)", r.stderr)]
+        ends = [float(x) for x in re.findall(r"silence_end: ([0-9.]+)", r.stderr)]
+        lo, hi = 0.0, full
+        if starts and starts[0] <= 0.05 and ends:
+            lo = ends[0]
+        if starts and (len(starts) > len(ends) or ends[-1] >= full - 0.12):
+            hi = starts[-1]
+        wl = load_json("/tmp/scene_%d_words.json" % idx, [])
+        if wl:
+            lo = min(lo, float(wl[0][0]))
+            hi = max(hi, float(wl[-1][1]))
+        if hi - lo < 0.8:
+            return path, 0.0
+        t0, t1 = max(0.0, lo - KEEP_HEAD), min(full, hi + KEEP_TAIL)
+        out = "/tmp/scene_%d_trim.mp3" % idx
+        dur = t1 - t0
+        fade = "afade=t=in:st=0:d=0.01,afade=t=out:st=%.3f:d=0.03" % max(0.0, dur - 0.03)
+        rr = subprocess.run(["ffmpeg", "-y", "-ss", "%.3f" % t0, "-t", "%.3f" % dur, "-i", path, "-af", fade, "-c:a", "libmp3lame", "-b:a", "192k", out],
+                            capture_output=True, text=True, timeout=60)
+        if rr.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0 and probe_duration(out) >= 0.8:
+            return out, t0
+    except Exception:
+        pass
+    return path, 0.0
 
-def try_pillow(payload, out, audio):
+
+def load_json(path, default):
     try:
-        sys.path.insert(0, str(ROOT))
-        from scripts.vector_director.render_scene import render_scene
-        from scripts.vector_director.make_clip import make_clip
-    except ImportError as e:
-        print(f"[node_scene] Pillow import failed: {e}")
-        return False
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def decode_vs(b64):
     try:
-        tmp = out + ".pillow.mp4"
-        render_scene(payload, tmp, audio=audio)
-        if not os.path.exists(tmp):
-            print("[node_scene] Pillow render produced no file")
-            return False
-        make_clip(tmp, out, audio=audio)
-        if os.path.exists(out) and os.path.getsize(out) > 0:
-            print("[node_scene] Pillow OK")
-            return True
-    except Exception as e:
-        print(f"[node_scene] Pillow EXCEPTION: {e}")
-    return False
+        return json.loads(base64.b64decode(b64).decode("utf-8"))
+    except Exception:
+        return {}
+
+
+def characters_from(vs):
+    out = []
+    for i, c in enumerate((vs.get("characters") or [])[:6]):
+        if not isinstance(c, dict):
+            continue
+        out.append({
+            "id": str(c.get("id") or "c%d" % i), "role": c.get("role") if c.get("role") in ROLES else "hero",
+            "outfit": c.get("outfit") if c.get("outfit") in OUTFITS else "shirt",
+            "x": min(0.95, max(0.05, float(c.get("x", 0.5)))), "y": min(0.95, max(0.6, float(c.get("y", 0.85)))),
+            "scale": min(1.2, max(0.8, float(c.get("scale", 1)))), "facing": -1 if c.get("facing") == -1 else 1,
+            "expression": c.get("expression") if c.get("expression") in EXPR else "neutral",
+            "speaking": c.get("speaking") is True, "walking": c.get("walking") is True,
+        })
+        for k in ("action", "gesture", "gazeTarget", "walkTo", "group", "gender", "height", "name"):
+            if c.get(k) is not None:
+                out[-1][k] = c[k]
+    return out
+
+
+def build_payload(idx):
+    P = json.load(open("/tmp/scene_%d_payload.json" % idx, encoding="utf-8"))
+    sv = lambda k: "" if P.get(k) is None else str(P.get(k))
+    mp3 = "/tmp/scene_%d.mp3" % idx
+    if not os.path.exists(mp3) or os.path.getsize(mp3) == 0:
+        raise RuntimeError("voice file missing: " + mp3)
+    aud, t0 = trim_voice(mp3, idx)
+    dur = min(120.0, max(1.0, probe_duration(aud) + 0.3))
+    frames = int(round(dur * FPS))
+    vs = decode_vs(sv("vector_scene_b64").strip())
+    bg = (vs.get("background") or {}) if isinstance(vs.get("background"), dict) else {}
+    top = str(bg.get("top", ""))
+    background = top if re.fullmatch(r"#[0-9a-fA-F]{6}", top) else "#101828"
+    aspect = P.get("aspect") if P.get("aspect") in ASPECTS else "9:16"
+    title = sv("card_title").strip()
+    payload = {
+        "idx": idx, "durationSec": dur, "aspect": aspect,
+        "mode": vs.get("style") if vs.get("style") in ("2d_story", "cartoon", "explainer", "documentary", "whiteboard", "infographic", "map", "motion_graphics") else "2d_story",
+        "background": background,
+        "image": "/tmp/scene_%d.jpg" % idx if os.path.exists("/tmp/scene_%d.jpg" % idx) else None,
+        "lines": [{"text": title, "at": 0.2}] if title else [],
+        "caption": sv("voiceSrtSafe").strip()[:160], "glow": [], "fontFamily": "Noto Sans Bengali",
+        "voiceEnvelope": voice_envelope(aud, frames),
+    }
+    words = [{"start": max(0.0, float(w[0]) - t0), "end": max(0.0, float(w[1]) - t0), "text": str(w[2])}
+             for w in load_json("/tmp/scene_%d_words.json" % idx, []) if isinstance(w, list) and len(w) >= 3]
+    if words:
+        payload["words"] = words
+    dlg = [{"speaker": str(d.get("speaker", "narrator")), "text": str(d.get("text", "")), "start": max(0.0, float(d.get("start", 0)) - t0),
+            "end": max(0.0, float(d.get("end", 0)) - t0), "emotion": d.get("emotion"), "gender": d.get("gender")}
+           for d in load_json("/tmp/scene_%d_dialogue.json" % idx, []) if isinstance(d, dict)]
+    if dlg:
+        payload["dialogue"] = dlg
+    tmeta = load_json("/tmp/scene_%d_tts.meta.json" % idx, {})
+    if tmeta.get("emotion") and "emotion" not in payload and tmeta["emotion"] in ("calm", "excited", "sad", "angry", "tense", "joy"):
+        payload["emotion"] = tmeta["emotion"]
+    chars = characters_from(vs)
+    if chars:
+        payload["characters"] = chars
+    ids = [c["id"] for c in chars]
+    bubbles = []
+    for b in (vs.get("dialogue_bubbles") or [])[:6]:
+        if isinstance(b, dict) and str(b.get("text", "")).strip() and ids:
+            sp = b.get("speaker") if b.get("speaker") in ids else ids[0]
+            nb = {"text": str(b["text"])[:80], "speaker": sp, "side": b.get("side") if b.get("side") in SIDES else "up"}
+            for k in ("at", "until"):
+                if isinstance(b.get(k), (int, float)):
+                    nb[k] = float(b[k])
+            if b.get("tone") in ("say", "shout", "whisper", "think"):
+                nb["tone"] = b["tone"]
+            bubbles.append(nb)
+    if bubbles:
+        payload["bubbles"] = bubbles
+    env_key = ENV_MAP.get(str(bg.get("env", "")))
+    if env_key or vs.get("weather_fx") in WEATHER[1:]:
+        payload["env"] = {"set": env_key or "village", "timeOfDay": "day",
+                          "weather": vs.get("weather_fx") if vs.get("weather_fx") in WEATHER else "none"}
+    mr = vs.get("map_route")
+    if isinstance(mr, dict) and len(mr.get("from", [])) == 2 and len(mr.get("to", [])) == 2:
+        payload["map"] = {"region": "bangladesh" if mr.get("region") == "bangladesh" else "world",
+                          "route": {"from": [float(v) for v in mr["from"]], "to": [float(v) for v in mr["to"]],
+                                    "vehicle": mr.get("vehicle") if mr.get("vehicle") in ("bus", "plane", "train", "car") else "car"}}
+    if isinstance(vs.get("phone_ui"), str) and vs["phone_ui"].strip():
+        payload["phoneText"] = vs["phone_ui"].strip()[:60]
+    cam = vs.get("camera") if isinstance(vs.get("camera"), dict) else {}
+    if cam.get("move") in ("zoom_in", "zoom_out", "pan_left", "pan_right", "pan_up", "pan_down", "hold", "orbit", "handheld"):
+        payload["camera"] = dict(vs.get("camera_studio") or {}, move=cam["move"], amount=float(cam.get("amount", 0.3)))
+    # full studio direction from Model Controller (10 engines); the director validates and repairs everything
+    for src, dst in list(ALIASES.items()) + [(k, k) for k in ENGINE_KEYS]:
+        v = vs.get(src)
+        if v not in (None, "", [], {}) and dst != "camera":
+            if dst == "env" and isinstance(v, dict):
+                payload["env"] = dict(payload.get("env", {}), **v)
+            else:
+                payload[dst] = v
+    if isinstance(vs.get("bubbles_timed"), list):
+        payload["bubbles"] = vs["bubbles_timed"][:6]
+    return payload, aud, dur, t0
+
 
 def main():
-    a = parse()
-    if not os.path.exists(a.payload):
-        print(f"Payload not found: {a.payload}")
-        return 2
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
-    if try_remotion(a.payload, a.out, a.audio):
+    files = sorted(glob.glob("/tmp/scene_*_payload.json"))
+    if not files:
+        say("no payload, Pillow engine will run")
         return 0
-    if try_pillow(a.payload, a.out, a.audio):
+    idx = int(re.search(r"scene_(\d+)_payload", files[0]).group(1))
+    try:
+        payload, audio, dur, t0 = build_payload(idx)
+    except Exception as e:
+        say("scene %d payload build failed (%s), Pillow engine will run" % (idx, e))
         return 0
-    print("ALL ENGINES FAILED")
-    return 1
+    pp = "/tmp/node_scene_%d.json" % idx
+    out = "/tmp/scene_%d_anim.mp4" % idx
+    json.dump(payload, open(pp, "w", encoding="utf-8"), ensure_ascii=False)
+    if not os.path.exists(CLI):
+        say("render_cli.mjs missing at " + CLI + ", Pillow engine will run")
+        return 0
+    if shutil.which("node") is None:
+        say("node not on PATH, Pillow engine will run")
+        return 0
+    try:
+        for f in glob.glob("/tmp/scene_%d_sfx_*.mp3" % idx):     # per-cue effects made by the TTS stage -> where the audio mastering looks for them
+            kind = os.path.basename(f)[len("scene_%d_sfx_" % idx):-4]
+            try:
+                shutil.copyfile(f, "/tmp/sfx_%s.mp3" % kind)
+            except OSError:
+                pass
+        qa = "/tmp/scene_%d_qa.json" % idx
+        rc = subprocess.run(["node", CLI, "--payload", pp, "--audio", audio, "--out", out, "--qa", qa], cwd=ROOT, timeout=1500).returncode
+    except subprocess.TimeoutExpired:
+        rc = -1
+    if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        json.dump({"engine": "remotion_node", "draws_card": True, "captions_burned": False, "offset": round(t0, 3), "trim": audio, "audio_mastered": True},
+                  open("/tmp/scene_%d_anim.json" % idx, "w"))
+        open(MARK, "w").write(str(idx))
+        say("NODE_RENDER_OK scene %d (%.1fs)" % (idx, dur))
+    else:
+        say("NODE_RENDER_FAILED scene %d rc=%s, Pillow engine will run" % (idx, rc))
+    return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())
