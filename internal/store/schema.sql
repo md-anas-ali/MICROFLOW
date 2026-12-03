@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS services (
 -- deployment predating Services (or one that never bothers creating a
 -- second Service) keeps working exactly as before -- see the workflows
 -- migration below, which backfills every pre-existing workflow onto it.
+-- Active/Inactive lives in the database (not in a browser) so every host and
+-- every browser that talks to this database shows the same state.
+ALTER TABLE services ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT true;
+
 INSERT INTO services (id, name) VALUES ('default', 'Default')
 ON CONFLICT (id) DO NOTHING;
 

@@ -95,8 +95,8 @@ func (s *Store) CreateService(ctx context.Context, svc *tenant.Service) error {
 
 func (s *Store) GetService(ctx context.Context, id string) (*tenant.Service, error) {
 	var svc tenant.Service
-	err := s.pool.QueryRow(ctx, `SELECT id, name, created_at, updated_at FROM services WHERE id=$1`, id).
-		Scan(&svc.ID, &svc.Name, &svc.CreatedAt, &svc.UpdatedAt)
+	err := s.pool.QueryRow(ctx, `SELECT id, name, active, created_at, updated_at FROM services WHERE id=$1`, id).
+		Scan(&svc.ID, &svc.Name, &svc.Active, &svc.CreatedAt, &svc.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrServiceNotFound
@@ -109,7 +109,7 @@ func (s *Store) GetService(ctx context.Context, id string) (*tenant.Service, err
 // ListServices returns every Service, oldest first (stable, predictable
 // order for both the dashboard list and Run All Services' default order).
 func (s *Store) ListServices(ctx context.Context) ([]*tenant.Service, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, name, created_at, updated_at FROM services ORDER BY created_at ASC`)
+	rows, err := s.pool.Query(ctx, `SELECT id, name, active, created_at, updated_at FROM services ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -117,12 +117,24 @@ func (s *Store) ListServices(ctx context.Context) ([]*tenant.Service, error) {
 	out := []*tenant.Service{}
 	for rows.Next() {
 		var svc tenant.Service
-		if err := rows.Scan(&svc.ID, &svc.Name, &svc.CreatedAt, &svc.UpdatedAt); err != nil {
+		if err := rows.Scan(&svc.ID, &svc.Name, &svc.Active, &svc.CreatedAt, &svc.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &svc)
 	}
 	return out, rows.Err()
+}
+
+// SetServiceActive stores the Service's Active/Inactive flag in the database.
+func (s *Store) SetServiceActive(ctx context.Context, id string, active bool) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE services SET active=$2, updated_at=now() WHERE id=$1`, id, active)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrServiceNotFound
+	}
+	return nil
 }
 
 func (s *Store) RenameService(ctx context.Context, id, name string) error {
