@@ -125,6 +125,20 @@ func main() {
 		})
 	}
 
+	// This instance now owns the database. Any recovery lease still marked as
+	// held belongs to a server that no longer exists (previous Render instance,
+	// another host, a crash), so release them: interrupted runs are picked up
+	// right away instead of after the lease would have expired.
+	if lock != nil {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if n, relErr := st.ReleaseAllExecutionCheckpointLeases(relCtx); relErr != nil {
+			log.Printf("startup: could not release old recovery leases: %v", relErr)
+		} else if n > 0 {
+			log.Printf("startup: released %d recovery lease(s) held by a previous server; interrupted runs resume now", n)
+		}
+		relCancel()
+	}
+
 	schemaBytes, err := os.ReadFile("internal/store/schema.sql")
 	if err == nil {
 		if err := st.ApplySchema(ctx, string(schemaBytes)); err != nil {
@@ -389,6 +403,11 @@ func main() {
 	// 5000: a long workflow that loops over many scenes with Wait nodes can
 	// legitimately need more. MICROFLOW_MAX_STEPS overrides.
 	eng.MaxSteps = envInt("MICROFLOW_MAX_STEPS", 15000)
+	// Nodes that are safe to repeat get a few automatic attempts on transient
+	// errors even when the workflow has no "Retry On Fail" set for them, so one
+	// network blip / 429 / 5xx no longer ends a long run. 1 turns it off.
+	eng.DefaultNodeTries = envInt("MICROFLOW_DEFAULT_NODE_TRIES", 3)
+	eng.DefaultRetryTypes = map[model.NodeType]bool{model.TypeHTTPRequest: true, model.TypeExecuteCommand: true}
 	// Optional loop detection, OFF by default (0): a node that receives the
 	// identical input more than this many times aborts the run, naming the
 	// node. Progress in this engine can live in workflow static data rather
