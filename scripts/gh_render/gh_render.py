@@ -31,6 +31,20 @@ WORKFLOW = os.environ.get("GH_WORKFLOW", "render-video.yml")
 UA = "microflow-gh-render"
 SECRET_HINTS = ("KEY", "TOKEN", "SECRET", "PASS", "CRED", "VAULT", "COOKIE", "AUTH", "PRIVATE")
 
+# ---- checkpoint store -------------------------------------------------------------------------------
+# Render's /tmp is wiped on every restart/deploy. After each scene the finished clip + the running
+# caption/card lists are copied to ONE persistent GitHub release (tag mf-checkpoint). Before the next
+# scene (and via `gh-render --restore`) anything missing from /tmp is brought back. All of it is
+# best-effort: a checkpoint problem never fails a render. MICROFLOW_CKPT=0 turns it off.
+CKPT_ON = os.environ.get("MICROFLOW_CKPT", "1").strip() != "0"
+CKPT_TAG = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("MICROFLOW_CKPT_TAG", "mf-checkpoint")) or "mf-checkpoint"
+try:
+    CKPT_MAX_AGE_H = float(os.environ.get("MICROFLOW_CKPT_MAX_AGE_H", "6"))
+except ValueError:
+    CKPT_MAX_AGE_H = 6.0
+CKPT_RE = re.compile(r"^(clip_\d+\.mp4|srt_lines\.txt|card_lines\.txt|burn_lines\.txt|thumb_src\.jpg|scene_total)$")
+CKPT_META = "checkpoint.json"
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
@@ -184,7 +198,111 @@ def show_steps(repo, run_id, token, seen):
                 log(f"GitHub step {s.get('number')} '{s.get('name')}': {s.get('conclusion') or 'running'}")
 
 
+def ckpt_release(repo, token, create):
+    st, rel = call("GET", f"/repos/{repo}/releases/tags/{CKPT_TAG}", token, raw_ok=(404,))
+    if st == 200 and rel.get("id"):
+        return rel
+    if not create:
+        return None
+    _, info = call("GET", f"/repos/{repo}", token)
+    _, rel = call("POST", f"/repos/{repo}/releases", token, {
+        "tag_name": CKPT_TAG, "target_commitish": info.get("default_branch") or "main", "name": CKPT_TAG,
+        "body": "MICROFLOW checkpoint: finished scene clips, kept so a Render restart cannot lose them. "
+                "Overwritten when the next video starts.", "draft": False, "prerelease": True})
+    return rel
+
+
+def ckpt_clear(repo, token):
+    rel = ckpt_release(repo, token, create=False)
+    if not rel:
+        return
+    n = 0
+    for x in rel.get("assets", []):
+        call("DELETE", f"/repos/{repo}/releases/assets/{x['id']}", token, raw_ok=(404,), retries=2)
+        n += 1
+    log(f"checkpoint cleared ({n} file(s))")
+
+
+def ckpt_save(repo, token, job, outputs):
+    files, seen = [], set()
+    for p in list(outputs) + ["/tmp/scene_total"]:
+        base = os.path.basename(p)
+        if base in seen or not CKPT_RE.match(base) or not os.path.isfile(p) or os.path.getsize(p) == 0:
+            continue
+        seen.add(base)
+        files.append(p)
+    if not files:
+        return
+    rel = ckpt_release(repo, token, create=True)
+    have = {x["name"]: x for x in rel.get("assets", [])}
+    upload_url = rel["upload_url"].split("{")[0]
+    fd, meta = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"updated": time.time(), "job": job, "files": sorted(seen)}, fh)
+    try:
+        for f in files + [meta]:
+            name = CKPT_META if f == meta else os.path.basename(f)
+            if name in have:
+                call("DELETE", f"/repos/{repo}/releases/assets/{have[name]['id']}", token, raw_ok=(404,), retries=2)
+            upload_asset(upload_url, f, name, token)
+    finally:
+        try:
+            os.remove(meta)
+        except OSError:
+            pass
+    log(f"checkpoint saved: {', '.join(sorted(seen))}")
+
+
+def ckpt_restore(repo, token):
+    """Bring back every checkpointed file that is missing from /tmp. Existing files are never overwritten."""
+    rel = ckpt_release(repo, token, create=False)
+    if not rel:
+        return 0
+    assets = {x["name"]: x for x in rel.get("assets", []) if x.get("state") == "uploaded"}
+    if CKPT_META in assets:
+        meta = json_asset(assets[CKPT_META], token)
+        age_h = (time.time() - float(meta.get("updated", 0))) / 3600.0
+        if age_h > CKPT_MAX_AGE_H:
+            log(f"checkpoint is {age_h:.1f} h old (limit {CKPT_MAX_AGE_H:g} h), ignored")
+            return 0
+    else:
+        return 0
+    n = 0
+    for name, asset in sorted(assets.items()):
+        if not CKPT_RE.match(name):
+            continue
+        dest = "/tmp/" + name
+        if os.path.exists(dest) and os.path.getsize(dest) > 0:
+            continue
+        download(asset, token, dest)
+        n += 1
+        log(f"checkpoint restored {name}")
+    return n
+
+
+def ckpt_env():
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPO", "").strip()
+    return token, repo, bool(token) and "/" in repo
+
+
 def main():
+    if "--clear" in sys.argv[1:]:          # used after the video is uploaded; never fails
+        token, repo, ok = ckpt_env()
+        if CKPT_ON and ok:
+            try:
+                ckpt_clear(repo, token)
+            except (Exception, SystemExit) as e:
+                log(f"checkpoint clear skipped: {e!r}")
+        return
+    if "--restore" in sys.argv[1:]:        # used by the Guard All Clips node; never fails
+        token, repo, ok = ckpt_env()
+        if CKPT_ON and ok:
+            try:
+                log(f"checkpoint: {ckpt_restore(repo, token)} file(s) restored")
+            except (Exception, SystemExit) as e:
+                log(f"checkpoint restore skipped: {e!r}")
+        return
     ap = argparse.ArgumentParser(description="Run scripts on GitHub Actions and fetch the outputs.")
     ap.add_argument("--job-id", required=True)
     ap.add_argument("--script", action="append", required=True, help="Python file; run in order")
@@ -204,6 +322,15 @@ def main():
     for s in a.script:
         if not os.path.isfile(s) or os.path.getsize(s) == 0:
             die(2, f"script not found or empty: {s}")
+    _m1 = re.match(r"scene(\d+)-", job)
+    if CKPT_ON and _m1:
+        try:
+            if int(_m1.group(1)) == 1:
+                ckpt_clear(repo, token)        # scene 1 = a new video starts
+            else:
+                ckpt_restore(repo, token)      # put back clips/lists that a Render restart wiped
+        except (Exception, SystemExit) as e:
+            log(f"checkpoint step skipped: {e!r}")
     inputs = expand(a.input)
     total_mb = sum(os.path.getsize(f) for f in inputs) / 1e6
     log(f"job {job}: {len(a.script)} script(s), {len(inputs)} input file(s) ({total_mb:.1f} MB)")
@@ -282,6 +409,11 @@ def main():
             download(asset, token, o["path"])
             outputs.append(o["path"])
         log(f"downloaded {len(outputs)} output(s) in {round(time.time() - started)}s")
+        if CKPT_ON:
+            try:
+                ckpt_save(repo, token, job, outputs)
+            except (Exception, SystemExit) as e:
+                log(f"checkpoint save skipped: {e!r}")
         print(json.dumps({"ok": True, "job_id": job, "outputs": outputs, "steps": done.get("steps"),
                           "seconds": round(time.time() - started), "run": run_url}), flush=True)
     finally:
