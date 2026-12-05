@@ -21,9 +21,17 @@ Usage:
 Env: GITHUB_TOKEN (fine-grained: Contents read/write + Actions read; or classic "repo"),
      GITHUB_REPO   ("owner/repo").  Optional: GITHUB_API_URL, GH_WORKFLOW.
 Stdout: one JSON line on success.  Exit: 0 ok, 2 bad input/config, 3 remote job failed,
-        4 timeout, 5 GitHub API / transport error.
+        4 timeout, 5 GitHub API / transport error, 6 this host is not (or no longer) the leader.
+
+High availability (multi-host failover): when the MicroFlow server that started this process exposes its
+loopback job registry (MICROFLOW_INTERNAL_URL + MICROFLOW_INTERNAL_TOKEN, set automatically), every job is a
+persistent LOGICAL job in PostgreSQL keyed by MICROFLOW_OPERATION_ID. A new host that re-runs the same node
+finds the existing job and keeps watching the SAME GitHub run / downloads its output instead of dispatching a
+second render. In that mode a GitHub run is cancelled ONLY on an explicit failure or this process's own
+timeout, never because the host changed, and the release is deleted only after the download was confirmed in
+the database. Without the registry (MICROFLOW_GH_REGISTRY=0 or standalone use) the original behaviour applies.
 """
-import argparse, glob, json, os, re, sys, tempfile, time, uuid
+import argparse, glob, hashlib, json, os, re, signal, sys, tempfile, time, uuid
 import urllib.error, urllib.parse, urllib.request
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
@@ -37,7 +45,15 @@ SECRET_HINTS = ("KEY", "TOKEN", "SECRET", "PASS", "CRED", "VAULT", "COOKIE", "AU
 # scene (and via `gh-render --restore`) anything missing from /tmp is brought back. All of it is
 # best-effort: a checkpoint problem never fails a render. MICROFLOW_CKPT=0 turns it off.
 CKPT_ON = os.environ.get("MICROFLOW_CKPT", "1").strip() != "0"
-CKPT_TAG = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("MICROFLOW_CKPT_TAG", "mf-checkpoint")) or "mf-checkpoint"
+_CKPT_BASE = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("MICROFLOW_CKPT_TAG", "mf-checkpoint")) or "mf-checkpoint"
+# One checkpoint release PER EXECUTION (no collision between Services/videos). The execution id is the same
+# after a recovery on another host, so the recovered run finds its own checkpoint. Without an execution id
+# (standalone use) or with MICROFLOW_CKPT_GLOBAL=1 the old single global tag is used.
+_EXEC_ID = os.environ.get("MICROFLOW_EXECUTION_ID", "").strip()
+if _EXEC_ID and os.environ.get("MICROFLOW_CKPT_GLOBAL", "").strip() != "1":
+    CKPT_TAG = f"{_CKPT_BASE}-{hashlib.sha1(_EXEC_ID.encode()).hexdigest()[:12]}"
+else:
+    CKPT_TAG = _CKPT_BASE
 try:
     CKPT_MAX_AGE_H = float(os.environ.get("MICROFLOW_CKPT_MAX_AGE_H", "6"))
 except ValueError:
@@ -180,9 +196,9 @@ def expand(patterns):
 
 
 def find_run(repo, title, token):
-    _, data = call("GET", f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?event=repository_dispatch&per_page=30",
+    _, data = call("GET", f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?event=repository_dispatch&per_page=100",
                    token, raw_ok=(404,))
-    for r in data.get("workflow_runs", []):
+    for r in (data.get("workflow_runs") or []):
         if r.get("display_title") == title:
             return r
     return None
@@ -221,6 +237,9 @@ def ckpt_clear(repo, token):
         call("DELETE", f"/repos/{repo}/releases/assets/{x['id']}", token, raw_ok=(404,), retries=2)
         n += 1
     log(f"checkpoint cleared ({n} file(s))")
+    if CKPT_TAG != _CKPT_BASE:      # per-execution tag: remove the empty release too, nothing accumulates
+        call("DELETE", f"/repos/{repo}/releases/{rel['id']}", token, raw_ok=(404,), retries=1)
+        call("DELETE", f"/repos/{repo}/git/refs/tags/{CKPT_TAG}", token, raw_ok=(404, 422), retries=1)
 
 
 def ckpt_save(repo, token, job, outputs):
@@ -312,6 +331,13 @@ def main():
     ap.add_argument("--poll", type=int, default=8)
     ap.add_argument("--keep", action="store_true", help="do not delete the temporary release")
     a = ap.parse_args()
+    reg = Registry.from_env()
+    if reg is None:
+        return main_legacy(a)
+    return main_registry(a, reg)
+
+
+def main_legacy(a):
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     repo = os.environ.get("GITHUB_REPO", "").strip()
@@ -425,6 +451,348 @@ def main():
             call("DELETE", f"/repos/{repo}/releases/{rel_id}", token, raw_ok=(404,), retries=2)
             call("DELETE", f"/repos/{repo}/git/refs/tags/{tag}", token, raw_ok=(404, 422), retries=2)
             log("temporary release and tag deleted")
+
+
+
+# ---- persistent job registry (multi-host high availability) ---------------------------------------------
+class HostStop(BaseException):
+    """SIGTERM/SIGINT: the host (Render instance) is going away. Never a reason to cancel the GitHub run."""
+
+
+_STOP = [False]
+
+
+def _on_stop(signum, frame):
+    _STOP[0] = True
+    raise HostStop()
+
+
+class Registry:
+    """Client of the loopback job-registry API of the MicroFlow server that started us (see internal/ghjobs)."""
+
+    def __init__(self, url, token):
+        self.url, self.token = url, token
+
+    @classmethod
+    def from_env(cls):
+        url = os.environ.get("MICROFLOW_INTERNAL_URL", "").strip()
+        tok = os.environ.get("MICROFLOW_INTERNAL_TOKEN", "").strip()
+        if os.environ.get("MICROFLOW_GH_REGISTRY", "1").strip() == "0" or not url or not tok:
+            return None
+        return cls(url.rstrip("/"), tok)
+
+    def call(self, op, body, retries=4):
+        data = json.dumps(body).encode()
+        last = None
+        for i in range(retries):
+            try:
+                req = urllib.request.Request(f"{self.url}/internal/gh/{op}", data=data, method="POST", headers={
+                    "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status, json.loads(r.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                try:
+                    payload = json.loads(e.read() or b"{}")
+                except Exception:
+                    payload = {}
+                if e.code < 500:
+                    return e.code, payload
+                last = f"HTTP {e.code}"
+            except Exception as e:
+                last = repr(e)
+            time.sleep(2 * (i + 1))
+        die(5, f"job registry unreachable ({op}): {last}")
+
+    def must(self, op, body):
+        st, r = self.call(op, body)
+        if st == 409 or r.get("fenced"):
+            die(6, f"this host is not the active leader any more ({op}); leaving the GitHub job untouched")
+        if st != 200 or not r.get("ok"):
+            die(5, f"job registry refused {op}: {r.get('error') or st}")
+        return r
+
+
+def release_by_tag(repo, tag, token):
+    st, rel = call("GET", f"/repos/{repo}/releases/tags/{tag}", token, raw_ok=(404,))
+    return rel if st == 200 and rel.get("id") else None
+
+
+def delete_release(repo, tag, token):
+    rel = release_by_tag(repo, tag, token)
+    if rel:
+        call("DELETE", f"/repos/{repo}/releases/{rel['id']}", token, raw_ok=(404,), retries=2)
+    call("DELETE", f"/repos/{repo}/git/refs/tags/{tag}", token, raw_ok=(404, 422), retries=2)
+
+
+def ensure_release(repo, tag, token):
+    """Create the job release, or adopt the one an earlier host already created (idempotent)."""
+    rel = release_by_tag(repo, tag, token)
+    if rel:
+        log(f"release {tag} already exists, reusing it")
+        return rel
+    _, info = call("GET", f"/repos/{repo}", token)
+    _, rel = call("POST", f"/repos/{repo}/releases", token, {
+        "tag_name": tag, "target_commitish": info.get("default_branch") or "main", "name": tag,
+        "body": "Temporary gh-render job. Deleted automatically after the output was downloaded.",
+        "draft": False, "prerelease": True})
+    return rel
+
+
+def dispatch_event(repo, token, attempt):
+    """Returns 'ok', 'rejected' (GitHub answered no: nothing started) or 'unknown' (no answer: may have started)."""
+    body = json.dumps({"event_type": "render_short", "client_payload": {"job_id": attempt}}).encode()
+    try:
+        req = urllib.request.Request(f"{API}/repos/{repo}/dispatches", data=body, method="POST",
+                                     headers=hdr(token, {"Content-Type": "application/json"}))
+        with urllib.request.urlopen(req, timeout=60):
+            return "ok", ""
+    except urllib.error.HTTPError as e:
+        return "rejected", f"HTTP {e.code} {e.read()[:200]!r}"
+    except Exception as e:
+        return "unknown", repr(e)
+
+
+def asset_map(release):
+    return {x["name"]: x for x in release.get("assets", []) if x.get("state") == "uploaded"}
+
+
+def outputs_present(outs):
+    return bool(outs) and all(os.path.isfile(o["path"]) and os.path.getsize(o["path"]) > 0 for o in outs)
+
+
+def main_registry(a, reg):
+    for s_ in a.script:
+        if not os.path.isfile(s_) or os.path.getsize(s_) == 0:
+            die(2, f"script not found or empty: {s_}")
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPO", "").strip()
+    if not token or "/" not in repo:
+        die(2, "set GITHUB_TOKEN and GITHUB_REPO (owner/repo) in the Global Environment")
+    cli_job = re.sub(r"[^A-Za-z0-9_-]", "", a.job_id)[:40] or uuid.uuid4().hex[:12]
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, _on_stop)
+        except (ValueError, OSError):
+            pass
+    opid = os.environ.get("MICROFLOW_OPERATION_ID", "").strip()
+    logical = ("op:" + opid) if opid else ("job:" + cli_job)
+    label = cli_job.split("-")[0] or "job"
+    started = time.time()
+    deadline = started + a.timeout
+
+    while True:                                   # find (or create) the persistent logical job
+        st, jr = reg.call("begin", {"logical_key": logical, "label": label, "repo": repo,
+                                    "execution_id": os.environ.get("MICROFLOW_EXECUTION_ID", "")})
+        if st == 409:
+            die(6, "this host is not the active leader; not touching GitHub")
+        if st != 200 or not jr.get("ok"):
+            die(5, f"job registry refused begin: {jr.get('error') or st}")
+        if jr["action"] == "wait":
+            if time.time() > deadline:
+                die(4, f"job {jr['job_id']} is still handled by host {jr.get('host_owner')}")
+            time.sleep(min(a.poll, 8))
+            continue
+        break
+    action, job_id = jr["action"], jr["job_id"]
+    job, tag = jr["attempt_id"], jr["release_tag"]
+    log(f"logical job {job_id} attempt {jr.get('attempt')} state {jr.get('status')} -> {action}")
+    if action == "failed":
+        die(3, f"job {job_id}: {jr.get('error') or 'attempt limit reached'}")
+
+    _m1 = re.match(r"scene(\d+)-", cli_job)
+    if CKPT_ON and (_m1 or cli_job.startswith("concat")) and action in ("dispatch", "download", "done"):
+        try:
+            if _m1 and int(_m1.group(1)) == 1 and action == "dispatch" and jr.get("attempt", 1) == 1:
+                ckpt_clear(repo, token)
+            else:
+                ckpt_restore(repo, token)
+        except (Exception, SystemExit) as e:
+            log(f"checkpoint step skipped: {e!r}")
+
+    if action == "done":
+        outs = jr.get("outputs") or []
+        if outputs_present(outs):
+            log("job already finished and its outputs are on disk; nothing to do")
+            print(json.dumps({"ok": True, "job_id": job_id, "outputs": [o["path"] for o in outs], "recovered": "done"}), flush=True)
+            return
+        if not jr.get("release_deleted"):
+            action = "download"
+        else:
+            r = reg.must("restart", {"job_id": job_id, "reason": "outputs missing on this host and release already deleted"})
+            job, tag, action = r["attempt_id"], r["release_tag"], "dispatch"
+            log(f"outputs lost: new attempt {r.get('attempt')} of job {job_id}")
+
+    inputs = expand(a.input)
+    run = None
+    done = None
+    assets = {}
+    cancel_ok = False        # the ONLY switch that may cancel a GitHub run (explicit failure / own timeout)
+    release_deletable = False  # set only after the registry confirmed the download (or an explicit failure)
+    seen_steps = set()
+    try:
+        run_id = int(jr.get("run_id") or 0)
+        for _round in range(3):
+            if action == "verify":
+                # Never dispatch blindly: look for the run (by its title) and for the release.
+                found = None
+                for _ in range(8):
+                    found = find_run(repo, f"render {job}", token)
+                    if found:
+                        break
+                    time.sleep(min(a.poll, 8))
+                if found:
+                    run = found
+                    reg.must("dispatched", {"job_id": job_id, "attempt_id": job, "run_id": found["id"], "run_url": found.get("html_url", "")})
+                    log(f"verified: GitHub run {found['id']} already exists for {job}; continuing to watch it")
+                    action = "monitor"
+                else:
+                    rel = release_by_tag(repo, tag, token)
+                    have = asset_map(rel) if rel else {}
+                    if "done.json" in have:
+                        action = "monitor"     # finished without us noticing
+                    else:
+                        log("no run found for this attempt: re-sending the dispatch for the SAME attempt id")
+                        if not rel or "manifest.json" not in have:
+                            # nothing usable on GitHub: upload everything again via the dispatch path
+                            action = "dispatch"
+                            continue
+                        reg.must("prepare", {"job_id": job_id, "attempt_id": job, "payload": {"event_type": "render_short", "verified": True}})
+                        res, detail = dispatch_event(repo, token, job)
+                        if res != "ok":
+                            die(5, f"repository_dispatch could not be confirmed ({res}: {detail}); recovery will verify again")
+                        reg.must("dispatched", {"job_id": job_id, "attempt_id": job})
+                        action = "monitor"
+
+            if action == "dispatch":
+                rel = ensure_release(repo, tag, token)
+                upload_url = rel["upload_url"].split("{")[0]
+                have = asset_map(rel)
+                manifest = {"job_id": job, "scripts": [], "inputs": [], "outputs": a.output, "env": safe_env()}
+
+                def up(path, name):
+                    if name in have:   # an earlier host already uploaded it
+                        return
+                    upload_asset(upload_url, path, name, token)
+                for i, s_ in enumerate(a.script):
+                    asset = f"s{i:03d}_{safe_name(os.path.basename(s_))}"
+                    up(s_, asset)
+                    manifest["scripts"].append({"asset": asset, "name": os.path.basename(s_)})
+                for i, f in enumerate(inputs):
+                    asset = f"i{i:03d}_{safe_name(os.path.basename(f))}"
+                    up(f, asset)
+                    manifest["inputs"].append({"asset": asset, "dest": f})
+                if "manifest.json" in have:
+                    call("DELETE", f"/repos/{repo}/releases/assets/{have['manifest.json']['id']}", token, raw_ok=(404,), retries=2)
+                fd, mpath = tempfile.mkstemp(suffix=".json")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(manifest, fh)
+                upload_asset(upload_url, mpath, "manifest.json", token)
+                os.remove(mpath)
+                # Atomic outbox + fencing check BEFORE the request leaves this host.
+                reg.must("prepare", {"job_id": job_id, "attempt_id": job, "payload": {"event_type": "render_short"}})
+                log("uploaded; dispatching workflow")
+                res, detail = dispatch_event(repo, token, job)
+                if res == "rejected":
+                    reg.call("dispatch_rejected", {"job_id": job_id, "attempt_id": job, "reason": detail})
+                    die(5, f"repository_dispatch rejected: {detail}")
+                if res == "unknown":
+                    log(f"dispatch answer lost ({detail}); verifying whether GitHub started a run")
+                    action = "verify"
+                else:
+                    reg.must("dispatched", {"job_id": job_id, "attempt_id": job})
+                    action = "monitor"
+
+            if action not in ("verify", "dispatch"):
+                break
+        last_pu = None
+        if action == "download":
+            _, cur = call("GET", f"/repos/{repo}/releases/tags/{tag}", token, raw_ok=(404,))
+            assets = asset_map(cur)
+            if not assets:
+                r = reg.must("restart", {"job_id": job_id, "reason": "release with outputs no longer exists"})
+                log("release gone; started a new attempt")
+                return main_registry_restart_dispatch(a, reg, dict(jr, attempt_id=r["attempt_id"], release_tag=r["release_tag"], attempt=r.get("attempt")), repo, token)
+            done = {"ok": True, "outputs": jr.get("outputs") or [], "steps": None}
+        else:
+            while time.time() < deadline and done is None:
+                time.sleep(a.poll)
+                reg.call("claim", {"job_id": job_id})
+                _, cur = call("GET", f"/repos/{repo}/releases/tags/{tag}", token, raw_ok=(404,))
+                assets = asset_map(cur)
+                prog = None
+                if "progress.json" in assets and assets["progress.json"].get("updated_at") != last_pu:
+                    last_pu = assets["progress.json"].get("updated_at")
+                    prog = json_asset(assets["progress.json"], token)
+                    log(f"{prog.get('phase')}: {prog.get('detail', '')}")
+                if run is None:
+                    if run_id:
+                        _, run = call("GET", f"/repos/{repo}/actions/runs/{run_id}", token, raw_ok=(404,))
+                        run = run or None
+                    if run is None:
+                        run = find_run(repo, f"render {job}", token)
+                    if run:
+                        log(f"GitHub run: {run.get('html_url')}")
+                        reg.call("run", {"job_id": job_id, "run_id": run["id"], "run_url": run.get("html_url", ""), "progress": prog or {}})
+                elif prog:
+                    reg.call("run", {"job_id": job_id, "progress": prog})
+                if run:
+                    _, r2 = call("GET", f"/repos/{repo}/actions/runs/{run['id']}", token)
+                    run = r2 or run
+                    show_steps(repo, run["id"], token, seen_steps)
+                    if run.get("status") == "completed" and "done.json" not in assets:
+                        _, cur = call("GET", f"/repos/{repo}/releases/tags/{tag}", token, raw_ok=(404,))
+                        assets = asset_map(cur)
+                        if "done.json" not in assets:
+                            reg.call("fail", {"job_id": job_id, "reason": f"run ended {run.get('conclusion')} without a result"})
+                            release_deletable = True
+                            die(3, f"GitHub run ended '{run.get('conclusion')}' without a result: {run.get('html_url')}")
+                if "done.json" in assets:
+                    done = json_asset(assets["done.json"], token)
+            run_url = run.get("html_url") if run else None
+            if done is None:
+                cancel_ok = True      # our own timeout = explicit failure of this attempt
+                reg.call("fail", {"job_id": job_id, "reason": f"timed out after {a.timeout}s"})
+                release_deletable = True
+                die(4, f"timed out after {a.timeout}s waiting for {tag} (run: {run_url})")
+            if not done.get("ok"):
+                reg.call("fail", {"job_id": job_id, "reason": f"remote job failed: steps={done.get('steps')}"})
+                release_deletable = True
+                die(3, f"remote job failed: steps={done.get('steps')} run={run_url}")
+            reg.must("complete", {"job_id": job_id, "outputs": [{"name": o["name"], "path": o["path"]} for o in done.get("outputs", [])]})
+
+        outputs = []
+        for o in done.get("outputs", []):
+            asset = assets.get(o["name"])
+            if not asset:
+                die(5, f"output {o['name']} missing from release")
+            download(asset, token, o["path"])
+            outputs.append(o["path"])
+        reg.must("downloaded", {"job_id": job_id})   # only now may the release go away
+        release_deletable = True
+        log(f"downloaded {len(outputs)} output(s) in {round(time.time() - started)}s (confirmed in the registry)")
+        if CKPT_ON:
+            try:
+                ckpt_save(repo, token, job, outputs)
+            except (Exception, SystemExit) as e:
+                log(f"checkpoint save skipped: {e!r}")
+        print(json.dumps({"ok": True, "job_id": job_id, "attempt": jr.get("attempt"), "outputs": outputs, "steps": done.get("steps"),
+                          "seconds": round(time.time() - started), "run": (run or {}).get("html_url")}), flush=True)
+    finally:
+        if _STOP[0]:
+            log("host is stopping: the GitHub job is left running and recorded in the registry; the next host continues it")
+        else:
+            if cancel_ok and run and run.get("status") != "completed":
+                call("POST", f"/repos/{repo}/actions/runs/{run['id']}/cancel", token, raw_ok=(404, 409), retries=1)
+                log("GitHub run cancelled (explicit failure/timeout of this attempt)")
+            if release_deletable and not a.keep:
+                delete_release(repo, tag, token)
+                reg.call("released", {"job_id": job_id})
+                log("temporary release and tag deleted (after confirmation)")
+
+
+def main_registry_restart_dispatch(a, reg, jr, repo, token):
+    """The release of this attempt is unusable: begin again so the registry hands out a dispatchable attempt."""
+    return main_registry(a, reg)
 
 
 if __name__ == "__main__":
