@@ -163,14 +163,19 @@ func (e *ExecuteCommandExecutor) Execute(ctx context.Context, rc *engine.RunCont
 		// environment: host/Render < Global < this Service's own Environment.
 		// Without this they only ever saw the host environment, so a key saved
 		// in the dashboard never reached $VARIABLE / os.Getenv in a helper.
+		var extraEnv []string
 		if rc.CurrentOperationID != "" {
 			// Also expose the same deterministic operation identity to helper
 			// binaries without changing their argv. A helper can use it to make
 			// its own output/idempotency decision.
-			cmd.Env = rc.ProcessEnv("MICROFLOW_OPERATION_ID=" + rc.CurrentOperationID)
-		} else {
-			cmd.Env = rc.ProcessEnv()
+			extraEnv = append(extraEnv, "MICROFLOW_OPERATION_ID="+rc.CurrentOperationID)
 		}
+		if rc.Execution != nil && rc.Execution.ID != "" {
+			// Stable across a recovered run on another host: lets gh-render key its
+			// checkpoint release and GitHub job registry to THIS execution.
+			extraEnv = append(extraEnv, "MICROFLOW_EXECUTION_ID="+rc.Execution.ID)
+		}
+		cmd.Env = rc.ProcessEnv(extraEnv...)
 
 		stdout := newBoundedWriter(maxCaptureBytes)
 		stderr := newBoundedWriter(maxCaptureBytes)
