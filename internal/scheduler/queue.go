@@ -17,6 +17,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math/rand"
 	"sync"
@@ -109,6 +110,13 @@ type Hooks struct {
 	// PreStart runs after the cooldown and right before the job starts
 	// (pre-service health check). It cannot veto the job.
 	PreStart func(ctx context.Context)
+	// Guard (high availability) runs immediately before a job starts and, unlike
+	// PreStart, CAN hold it: a non-nil error means "this host may not execute
+	// right now" (leadership/fencing check failed); the job waits and the guard
+	// is retried every 2s until it passes or the server shuts down. It is
+	// time-boxed; a Guard that cannot answer in time counts as a refusal (fail
+	// closed), never as permission.
+	Guard func(ctx context.Context) error
 }
 
 // SetHooks registers the optional Hooks (see type doc).
@@ -364,10 +372,49 @@ func (s *Scheduler) execute(j *job) (ran bool) {
 			ran = true
 		}
 	}()
+	// HA fencing: HOLD the job (never drop it, never run it) while this host
+	// cannot prove it is the leader. A host that really lost leadership is
+	// stopped by the application within seconds, which cancels the base
+	// context and ends this wait; a transient database blip simply delays the
+	// job. Dropping the job would leak the bookkeeping of the queued execution.
+	warned := false
+	for {
+		err := s.guard()
+		if err == nil {
+			break
+		}
+		if !warned {
+			log.Printf("scheduler: %s job for %s is HELD: %v", j.kind, j.key, err)
+			warned = true
+		}
+		select {
+		case <-s.getContext().Done():
+			return false
+		case <-time.After(2 * time.Second):
+		}
+	}
 	log.Printf("scheduler: starting %s job for %s", j.kind, j.key)
 	ran = j.run(s.getContext())
 	log.Printf("scheduler: finished %s job for %s", j.kind, j.key)
 	return ran
+}
+
+// guard evaluates the optional HA Guard hook (fail closed, time-boxed).
+func (s *Scheduler) guard() (err error) {
+	s.qmu.Lock()
+	fn := s.hooks.Guard
+	s.qmu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("guard panicked: %v", r)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return fn(ctx)
 }
 
 func (s *Scheduler) runCleanup(j *job) {
