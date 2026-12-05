@@ -58,9 +58,26 @@ func Start(addr string) *Server {
 	return serve(ln)
 }
 
-func serve(ln net.Listener) *Server {
+// StartWith is Start with a wrapper around the default responder (used by
+// high availability to add /readyz and /livez). wrap may be nil.
+func StartWith(addr string, wrap func(http.Handler) http.Handler) *Server {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Printf("standby: cannot listen on %s (%v); waiting without a health endpoint", addr, err)
+		return nil
+	}
+	h := handler()
+	if wrap != nil {
+		h = wrap(h)
+	}
+	return serveHandler(ln, h)
+}
+
+func serve(ln net.Listener) *Server { return serveHandler(ln, handler()) }
+
+func serveHandler(ln net.Listener, h http.Handler) *Server {
 	s := &Server{
-		srv:  &http.Server{Handler: handler(), ReadHeaderTimeout: 10 * time.Second},
+		srv:  &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second},
 		done: make(chan struct{}),
 	}
 	go func() {
