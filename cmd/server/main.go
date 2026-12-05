@@ -11,11 +11,15 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -36,6 +40,8 @@ import (
 	"microflow/internal/api"
 	"microflow/internal/autoopt"
 	"microflow/internal/engine"
+	"microflow/internal/ghjobs"
+	"microflow/internal/ha"
 	"microflow/internal/httpx"
 	"microflow/internal/localmodel"
 	"microflow/internal/mcp"
@@ -98,7 +104,86 @@ func main() {
 	// is alive. A second copy started by mistake now stops here instead of
 	// cancelling the first copy's live runs.
 	var lock *store.InstanceLock
-	if singleInstanceEnabled() {
+	var haMgr *ha.Manager
+	var haLead *ha.Leadership
+	if ha.EnabledFromEnv() {
+		// Multi-host high availability (see HA.md). This process does NOT start
+		// the workflow engine merely because it started: it registers itself in
+		// the database, serves a tiny health responder, and waits (as a
+		// standby, indefinitely) until it atomically wins the leadership lease.
+		haMgr = ha.New(ha.ConfigFromEnv(), st, ha.Hooks{})
+		sb := standby.StartWith(envOr("MICROFLOW_ADDR", ":8080"), haMgr.HTTPHandler)
+		for {
+			if err := st.ApplyHASchema(ctx); err == nil {
+				break
+			} else {
+				log.Printf("ha: schema migration not possible yet (%v); retrying", err)
+			}
+			select {
+			case <-ctx.Done():
+				sb.Close()
+				return
+			case <-time.After(3 * time.Second):
+			}
+		}
+		if err := haMgr.Start(ctx); err != nil {
+			sb.Close()
+			return
+		}
+		wait := time.Duration(envInt("MICROFLOW_INSTANCE_LOCK_WAIT_SECONDS", 60)) * time.Second
+		for {
+			lead, err := haMgr.WaitForLeadership(ctx)
+			if err != nil { // shutdown while standing by
+				sb.Close()
+				return
+			}
+			lead.Run(ctx) // keep the lease alive while the old lock holder finishes
+			if singleInstanceEnabled() {
+				// Belt and braces: the previous leader may still be shutting
+				// down and holding the legacy session lock. Wait for it (bounded);
+				// if it does not let go, give the lease back and stay standby.
+				l, lerr := st.AcquireInstanceLock(ctx, wait)
+				if lerr != nil {
+					lead.Release(context.Background())
+					if ctx.Err() != nil {
+						sb.Close()
+						return
+					}
+					log.Printf("ha: won the lease but the legacy instance lock is still held (%v); returning to standby", lerr)
+					select {
+					case <-ctx.Done():
+						sb.Close()
+						return
+					case <-time.After(15 * time.Second):
+					}
+					continue
+				}
+				lock = l
+			}
+			haLead = lead
+			break
+		}
+		sb.Close() // free the port before the real server binds it
+		if lock != nil {
+			defer lock.Close()
+			lock.Watch(ctx, 15*time.Second, func(err error) {
+				log.Printf("another MicroFlow server took over this database (%v); shutting this one down", err)
+				stop()
+			})
+		}
+		go func() {
+			select {
+			case <-haLead.Lost():
+				if ctx.Err() == nil {
+					log.Printf("ha: leadership ended (%s); stopping the engine so another host can take over safely (the platform restarts this process as a standby)", haLead.Reason())
+					stop()
+				}
+			case <-ctx.Done():
+			}
+		}()
+		log.Printf("ha: this host (%s) is the ACTIVE leader, fencing token %d", haMgr.Config().HostID, haLead.Token)
+	} else if singleInstanceEnabled() {
+		// Legacy single-instance mode (MICROFLOW_HA=0): unchanged behaviour.
 		// Bounded wait for a rolling deploy: the previous instance only
 		// releases the lock once it has been stopped. Meanwhile a health-only
 		// standby listener lets the platform see this instance as alive (so it
@@ -129,7 +214,7 @@ func main() {
 	// held belongs to a server that no longer exists (previous Render instance,
 	// another host, a crash), so release them: interrupted runs are picked up
 	// right away instead of after the lease would have expired.
-	if lock != nil {
+	if lock != nil || haLead != nil {
 		relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		if n, relErr := st.ReleaseAllExecutionCheckpointLeases(relCtx); relErr != nil {
 			log.Printf("startup: could not release old recovery leases: %v", relErr)
@@ -494,6 +579,15 @@ func main() {
 		log.Printf("schedule run %s/%s finished: %s (execution %s)", workflowID, nodeName, ex.Status, ex.ID)
 	})
 	sch.SetLocation(schedulerLocation())
+	// HA fencing: a host that is not (or no longer) the verified leader must
+	// not start any run, whatever triggered it (schedule, manual, webhook,
+	// Run All, recovery). Fails closed.
+	haGuard := func(gctx context.Context) error {
+		if haLead == nil {
+			return nil
+		}
+		return haLead.Verify(gctx)
+	}
 	// Settling gap after every finished workflow, before the next queued
 	// Service starts. SERVICE_COOLDOWN_SECONDS=0 disables it.
 	// Default is 10s as before; with Auto Optimize on it is the 60-second
@@ -610,6 +704,7 @@ func main() {
 				freshStart("before-service")
 				autoOpt.PreServiceCheck(ctx)
 			},
+			Guard: haGuard,
 		})
 		log.Printf("[AutoOptimize] enabled: per-Service resource cleanup + %s stabilisation window (best-effort; no RAM/CPU reset is guaranteed)", serviceCooldown)
 	} else {
@@ -620,7 +715,7 @@ func main() {
 			_ = closeIdleHTTP(ctx)
 			_ = freeMemory(ctx)
 		})
-		sch.SetHooks(scheduler.Hooks{PreStart: func(ctx context.Context) { freshStart("before-service") }})
+		sch.SetHooks(scheduler.Hooks{PreStart: func(ctx context.Context) { freshStart("before-service") }, Guard: haGuard})
 	}
 	log.Printf("global scheduler: sequential queue, max concurrency 1, service cooldown %s", serviceCooldown)
 
@@ -873,6 +968,41 @@ func main() {
 
 	mux.Handle("/webhook/", whServer.Handler())
 
+	// High availability: probes, status, idle detection and the loopback API
+	// the gh-render helper uses to consult the persistent GitHub job registry.
+	if haMgr != nil {
+		haMgr.SetIdle(func() bool { return run.LiveExecutionCount() == 0 })
+		mux.Handle("/livez", haMgr.HTTPHandler(nil))
+		mux.Handle("/readyz", haMgr.HTTPHandler(nil))
+		mux.HandleFunc("/api/ha/status", func(w http.ResponseWriter, r *http.Request) {
+			hosts, _ := haMgr.HostsSnapshot(r)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": haMgr.Status(), "hosts": hosts})
+		})
+	}
+	{
+		var tokBytes [24]byte
+		_, _ = rand.Read(tokBytes[:])
+		internalTok := hex.EncodeToString(tokBytes[:])
+		// Inherited by child processes (gh-render); never written to disk or logs.
+		_ = os.Setenv("MICROFLOW_INTERNAL_TOKEN", internalTok)
+		_, port, _ := net.SplitHostPort(envOr("MICROFLOW_ADDR", ":8080"))
+		_ = os.Setenv("MICROFLOW_INTERNAL_URL", "http://127.0.0.1:"+port)
+		hostID := "local"
+		var fence func() ghjobs.Fence
+		if haMgr != nil {
+			hostID = haMgr.Config().HostID
+			_ = os.Setenv("MICROFLOW_HOST_ID", hostID)
+			fence = func() ghjobs.Fence {
+				if haLead == nil {
+					return nil
+				}
+				return leaderFence{haLead}
+			}
+		}
+		mux.Handle("/internal/gh/", ghjobs.New(st, hostID, internalTok, fence, envInt("MICROFLOW_GH_MAX_ATTEMPTS", 5)).Handler())
+	}
+
 	// MCP server (Model Context Protocol) for AI clients. Registered ONLY when
 	// MICROFLOW_MCP_TOKEN is set; it calls the API handler above in-process and
 	// authenticates with that bearer token (not the browser login cookie).
@@ -892,6 +1022,9 @@ func main() {
 
 	go func() {
 		log.Printf("MicroFlow listening on %s", addr)
+		if haMgr != nil {
+			haMgr.SetEngineReady(true)
+		}
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
@@ -911,7 +1044,18 @@ func main() {
 	// database over to the next instance (explicit unlock on the lock's own
 	// session; the deferred Close is then a no-op).
 	lock.Close()
+	if haLead != nil {
+		// Give the lease back so another host takes over immediately instead of
+		// waiting for it to expire (rolling deploys, graceful stop).
+		haLead.Release(context.Background())
+	}
 }
+
+// leaderFence adapts ha.Leadership to ghjobs.Fence.
+type leaderFence struct{ l *ha.Leadership }
+
+func (f leaderFence) Token() int64                     { return f.l.Token }
+func (f leaderFence) Verify(ctx context.Context) error { return f.l.Verify(ctx) }
 
 // schedulerLocation reads MICROFLOW_SCHEDULER_TIMEZONE (an IANA zone name,
 // e.g. "Asia/Dhaka") and resolves it via time/tzdata's embedded database, so

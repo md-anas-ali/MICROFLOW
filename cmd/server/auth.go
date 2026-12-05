@@ -114,6 +114,8 @@ func (g *authGate) Wrap(next http.Handler) http.Handler {
 			case p == "/healthz":
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				_, _ = w.Write([]byte("ok"))
+			case p == "/livez" || p == "/readyz":
+				next.ServeHTTP(w, r) // HA probes (no secrets), see internal/ha
 			case p == "/api/auth-status":
 				writeAuthStatus(w, false)
 			default:
@@ -141,6 +143,12 @@ func (g *authGate) Wrap(next http.Handler) http.Handler {
 		case p == "/healthz":
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			_, _ = w.Write([]byte("ok"))
+			return
+		case p == "/livez" || p == "/readyz":
+			next.ServeHTTP(w, r) // HA probes (no secrets), see internal/ha
+			return
+		case strings.HasPrefix(p, "/internal/gh/"):
+			next.ServeHTTP(w, r) // loopback + bearer token enforced by the handler itself
 			return
 		case strings.HasPrefix(p, "/webhook/"):
 			next.ServeHTTP(w, r) // has its own MICROFLOW_WEBHOOK_TOKEN check
