@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 
 from .svg_engine import (ease_in_out_cubic, ease_out_cubic, f, glow_circle,
-                         linear_gradient, pulse, radial_gradient, soft_shadow)
+                         linear_gradient, pulse, radial_gradient, soft_shadow, place)
 
 # ------------------------------------------------------------------ shark --
 def shark(t, p, data):
@@ -258,15 +258,33 @@ _EMOTIONS = {
 }
 
 
+def mouth_level(t, data):
+    """Voice loudness (0..1) at time t from scene["_env"] (list sampled at scene["_env_fps"]); None if absent."""
+    env = data.get("_env")
+    if not env:
+        return None
+    i = min(len(env) - 1, max(0, int(t * float(data.get("_env_fps", 30)))))
+    return max(0.0, min(1.0, float(env[i])))
+
+
 def character(t, p, data):
-    """Friendly, expressive South-Asian character (waist-up)."""
+    """Friendly, expressive South-Asian character (waist-up). Mouth follows the voice when scene["_env"] exists."""
     emo = _EMOTIONS.get(str(data.get("emotion", "happy")).lower(), _EMOTIONS["happy"])
     mouth, brow, open_m = emo
+    ml = mouth_level(t, data)
+    if ml is not None:      # lip-sync: closed line when silent, growing oval when loud
+        if ml < 0.06:
+            mouth, open_m = "M-22 70 Q0 76 22 70", 0
+        else:
+            h = 6 + 30 * ml
+            mouth, open_m = f"M-{f(14 + 10 * ml)} 66 Q0 {f(66 + h)} {f(14 + 10 * ml)} 66 Q0 {f(62 - 2 * ml)} -{f(14 + 10 * ml)} 66Z", 1
     tilt = 3 * math.sin(t * 1.4)
     blink = 0.12 if (t % 3.2) < 0.12 else 1.0
     wave = 22 * math.sin(t * 5) if data.get("wave", True) else 0
     skin, skin_sh = "#b9794a", "#9a6238"
     shirt = data.get("shirt", "#2563eb")
+    if data.get("skin"):
+        skin = data["skin"]
     eye = lambda x: (f'<ellipse cx="{x}" cy="14" rx="11" ry="{f(13 * blink)}" fill="#fff"/>'
                      f'<circle cx="{x + 1}" cy="15" r="{f(6.5 * blink)}" fill="#1f130a"/>')
     return (
@@ -291,6 +309,53 @@ def character(t, p, data):
         + f'<path d="{mouth}" stroke="#4a1d12" stroke-width="7" fill="{"#7f1d1d" if open_m else "none"}" stroke-linecap="round" stroke-linejoin="round"/>'
         + '<ellipse cx="-62" cy="52" rx="14" ry="8" fill="#e11d48" fill-opacity="0.18"/><ellipse cx="62" cy="52" rx="14" ry="8" fill="#e11d48" fill-opacity="0.18"/></g>'
     )
+
+
+
+# ------------------------------------------------------ studio composite --
+def _layer_anim(svg, an, t, talk, ml):
+    k = an.get("kind", "none")
+    amp, hz, d = an.get("amp", 6), an.get("hz", 0.6), an.get("delay", 0)
+    tx = ty = rot = 0.0
+    sc, op = 1.0, 1.0
+    tt = max(0.0, t - d)
+    if k == "float":
+        ty = amp * math.sin(t * 2 * math.pi * hz)
+    elif k == "pulse":
+        sc = 1 + amp / 100 * math.sin(t * 2 * math.pi * hz)
+    elif k == "spin":
+        rot = (amp * 6 * t) % 360
+    elif k == "sway":
+        rot = an.get("deg", 6) * math.sin(t * 2 * math.pi * hz)
+    elif k == "slide_in":
+        e = 1 - ease_out_cubic(min(1.0, tt / 0.8))
+        dist = an.get("dist", 120)
+        dx, dy = {"left": (-1, 0), "right": (1, 0), "up": (0, -1), "down": (0, 1)}.get(an.get("from", "left"), (-1, 0))
+        tx, ty, op = dx * dist * e, dy * dist * e, min(1.0, tt / 0.3)
+    elif k == "fade_in":
+        op = min(1.0, tt / 0.7)
+    elif k == "draw_on":
+        op = min(1.0, tt / 0.9)
+        sc = 0.85 + 0.15 * ease_out_cubic(min(1.0, tt / 0.9))
+    if talk and ml is not None:
+        sc_y = 0.35 + 1.1 * ml
+        return f'<g opacity="{f(op)}"><g transform="translate({f(tx)} {f(ty)}) scale(1 {f(sc_y)})">{svg}</g></g>'
+    return f'<g opacity="{f(op)}"><g transform="translate({f(tx)} {f(ty)}) rotate({f(rot)}) scale({f(sc)})">{svg}</g></g>'
+
+
+def studio(t, p, data):
+    """AI-authored art layers (already sanitized by studio.svgsafe) plus the consistent guide character."""
+    out = []
+    ml = mouth_level(t, data)
+    for ly in (data.get("ai_svg") or {}).get("layers", []):
+        out.append(_layer_anim(ly["svg"], ly.get("anim") or {}, t, ly.get("talk"), ml))
+    cp = data.get("character_pose") or {}
+    if cp.get("show"):
+        cd = dict(data)
+        cd["wave"] = bool(cp.get("wave", False))
+        out.append(place(character(t, p, cd), max(-150, min(150, cp.get("x", 120) / 2.0)),
+                         max(-120, min(120, cp.get("y", 40) / 2.0)), max(0.25, min(0.9, cp.get("scale", 0.6)))))
+    return "".join(out) or character(t, p, data)
 
 
 # ------------------------------------------------------------- particles --
@@ -320,6 +385,7 @@ ILLUSTRATORS = {
     "wind_turbine": wind_turbine, "solar_panel": solar_panel, "heart": heart,
     "microscope": microscope, "server": server, "tower": tower,
     "line_chart": line_chart, "pie_chart": pie_chart, "character": character,
+    "studio": studio,
 }
 
 # Keyword -> illustration (English + Bangla). First match wins; explicit
@@ -342,6 +408,8 @@ FALLBACK_ORDER = ["character", "line_chart", "server", "satellite", "heart", "to
 
 
 def pick(scene: dict, idx: int = 0) -> str:
+    if (scene.get("ai_svg") or {}).get("layers") or scene.get("studio"):
+        return "studio"
     v = str(scene.get("visual") or scene.get("illustration") or "").strip().lower().replace(" ", "_")
     if v in ILLUSTRATORS:
         return v

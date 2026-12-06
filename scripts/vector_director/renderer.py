@@ -147,7 +147,7 @@ def render_scene(scene, idx=0, total=7, out=None, audio=None, duration=None, thu
     dur = max(1.0, min(45.0, duration or 6.0))
     frames = max(2, int(round(dur * fps)))
 
-    th = S.theme(scene.get("theme"))
+    th = S.theme(scene.get("theme"), scene.get("palette"))
     name = illustrators.pick(scene, idx)
     draw = illustrators.ILLUSTRATORS[name]
     text = scene.get("caption") or scene.get("text") or scene.get("voice") or ""
@@ -161,12 +161,19 @@ def render_scene(scene, idx=0, total=7, out=None, audio=None, duration=None, thu
         defs, bg_body = S.background_svg(th, idx, total)
         bg = S.rasterize(S.svg_doc(bg_body, defs, out_w=W, out_h=H), W, H)
         k = W / S.CANVAS_W
-        cap = captions.render_caption(text, kws, width=int(952 * k), font_size=int(64 * k)) if text.strip() else None
+        cap = None
+        if text.strip():
+            fs = 64
+            for _ in range(3):      # long Bangla lines: shrink the font until the caption box fits above the screen edge
+                cap = captions.render_caption(text, kws, width=int(952 * k), font_size=int(fs * k))
+                if cap.height <= int(440 * k):
+                    break
+                fs = int(fs * 0.84)
         title = captions.render_title(scene["title"], width=int(952 * k), font_size=int(84 * k)) if scene.get("title") else None
         cap_y = int(1440 * k)
         badge = captions.render_badge(str(scene.get("badge") or "জানেন কি?"), int(34 * k), th["accent2"])
         cards = [c for c in (scene.get("cards") or []) if isinstance(c, dict)]
-        explicit_visual = bool(scene.get("visual") or scene.get("illustration"))
+        explicit_visual = bool(scene.get("visual") or scene.get("illustration") or name == "studio")
         show_art = explicit_visual or not cards
         card_top = 900 if (cards and show_art) else 340
         cards = cards[: max(1, int((1340 - card_top) // 258))]
@@ -191,14 +198,17 @@ def render_scene(scene, idx=0, total=7, out=None, audio=None, duration=None, thu
         for n in range(frames):
             t, p = n / fps, n / (frames - 1)
             # camera: gentle push-in; illustration pops in with overshoot
-            zoom = 1.0 + 0.05 * S.ease_in_out_cubic(p)
+            cam = str(scene.get("camera") or "push_in")
+            ep = S.ease_in_out_cubic(p)
+            zoom = {"push_in": 1.0 + 0.06 * ep, "pull_out": 1.06 - 0.06 * ep, "static": 1.0}.get(cam, 1.0 + 0.03 * ep)
+            pan = {"pan_left": -40 * ep, "pan_right": 40 * ep}.get(cam, 0.0)
             pop = S.ease_out_back(min(1.0, t / 0.7))
             body = ""
             if particle_kind not in ("none", "off", "0"):
                 body += illustrators.particles(t, S.CANVAS_W, S.CANVAS_H, 34, seed, th["neon"], particle_kind)
             if show_art:
                 cy, sc = (600, 1.25) if cards else (830, 2.0)
-                body += S.place(draw(t, p, scene), 540, cy + 6 * math.sin(t * 1.3), sc * zoom * max(0.01, pop),
+                body += S.place(draw(t, p, scene), 540 + pan, cy + 6 * math.sin(t * 1.3), sc * zoom * max(0.01, pop),
                                 opacity=S.clamp01(t / 0.3))
             layer = S.rasterize(S.svg_doc(body, "", out_w=W, out_h=H), W, H)
             frame = bg.copy()

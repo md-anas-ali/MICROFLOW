@@ -11,6 +11,8 @@ lose an effect):
 """
 from __future__ import annotations
 
+import re
+
 import io
 import math
 
@@ -32,8 +34,29 @@ THEMES = {
 }
 
 
-def theme(name: str | None) -> dict:
-    return THEMES.get((name or "dark").lower(), THEMES["dark"])
+_HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def theme(name: str | None, palette: dict | None = None) -> dict:
+    """Base theme, optionally re-coloured from a style-bible palette (scene["palette"]) so every scene of
+    one video shares the same look. Invalid colours are ignored."""
+    th = dict(THEMES.get((name or "dark").lower(), THEMES["dark"]))
+    if isinstance(palette, dict):
+        m = {"bg_top": ("bg0",), "bg_bottom": ("bg1", "card"), "accent": ("accent", "card_stroke"),
+             "accent2": ("accent2",), "ink": ("ink",), "light": ("neon",)}
+        for k, targets in m.items():
+            v = palette.get(k)
+            if isinstance(v, str) and _HEX.match(v):
+                for t in targets:
+                    th[t] = v
+        th["grid"] = th["bg1"]
+    return th
+
+
+def is_dark(th: dict) -> bool:
+    h = th["bg0"].lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 128
 
 
 # ----------------------------------------------------------------- easing --
@@ -145,7 +168,7 @@ def svg_doc(body: str, defs: str = "", w: int = CANVAS_W, h: int = CANVAS_H,
 def background_svg(th: dict, idx: int = 0, total: int = 1) -> tuple[str, str]:
     """Return (defs, body) for the static background: gradient, dot/line grid,
     vignette, stage card, progress dots. Rendered ONCE per scene."""
-    dark = th["bg0"].startswith("#0")
+    dark = is_dark(th)
     defs = (
         linear_gradient("bgg", [(0, th["bg0"]), (1, th["bg1"])], 0, 0, 0.4, 1)
         + radial_gradient("vig", [(0.55, "#000000", 0.0), (1, "#000000", 0.45 if dark else 0.12)], 0.5, 0.45, 0.8)
