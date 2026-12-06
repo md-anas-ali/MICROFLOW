@@ -799,7 +799,7 @@ def main() -> int:
             sfx = make_sfx(i, s.get("sfx", ""), dur)
             aud = WORK / f"scene_audio_{i}.m4a"
             scene_audio(voice, sfx, dur, aud)
-            anim = render_scene(i, n, s, voice, dur, WORK / "thumb_raw.jpg" if i == 0 else None)
+            anim = render_scene(i, n, s, aud, dur, WORK / "thumb_raw.jpg" if i == 0 else None)  # padded audio: voice alone is shorter than dur, and ffmpeg -shortest would close the pipe early
             seg = WORK / f"seg_{i}.mp4"
             mux_segment(anim, aud, seg)
             segs.append(seg)
