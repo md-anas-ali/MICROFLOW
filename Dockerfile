@@ -109,7 +109,7 @@ RUN pip install --no-cache-dir --no-compile --only-binary=:all: \
 FROM alpine:3.23
 
 # fontconfig + ttf-dejavu: ফন্ট না থাকলে ffmpeg subtitles আঁকে না, অথচ error-ও দেয় না
-RUN apk add --no-cache ffmpeg python3 ca-certificates bash fontconfig ttf-dejavu
+RUN apk add --no-cache ffmpeg python3 ca-certificates bash fontconfig ttf-dejavu openssl
 # Optional offline voice (only used if Edge TTS is unreachable). Alpine 3.19 has NO
 # "espeak-ng" package, and a hard failure here broke the whole image build, so it is
 # best-effort: the build continues without it and the TTS node reports
