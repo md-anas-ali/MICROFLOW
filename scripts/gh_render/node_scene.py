@@ -98,6 +98,28 @@ def load_json(path, default):
         return default
 
 
+def image_has_content(path):
+    """v102: True only for a real illustration. A missing / black placeholder / flat colour / smooth gradient picture
+    (what a failed image provider returns) must NOT become the scene backdrop - it showed up as an empty blue screen."""
+    try:
+        if not (os.path.exists(path) and os.path.getsize(path) > 3000):
+            return False
+        w, h = 108, 192
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", "scale=%d:%d:flags=area,format=gray" % (w, h), "-frames:v", "1", "-f", "rawvideo", "-"],
+                           capture_output=True, timeout=30)
+        g = r.stdout
+        if len(g) != w * h:
+            return True                     # cannot judge -> keep the old behaviour (fail open)
+        mean = sum(g) / float(len(g))
+        std = (sum((v - mean) ** 2 for v in g) / float(len(g))) ** 0.5
+        if mean <= 18 or std < 4:
+            return False
+        hit = sum(1 for i in range(len(g) - w - 1) if (i % w) != w - 1 and max(abs(g[i + 1] - g[i]), abs(g[i + w] - g[i])) > 20)
+        return hit / float(len(g)) >= 0.006
+    except Exception:
+        return True
+
+
 def decode_vs(b64):
     try:
         return json.loads(base64.b64decode(b64).decode("utf-8"))
@@ -143,7 +165,7 @@ def build_payload(idx):
         "idx": idx, "durationSec": dur, "aspect": aspect,
         "mode": vs.get("style") if vs.get("style") in ("2d_story", "cartoon", "explainer", "documentary", "whiteboard", "infographic", "map", "motion_graphics") else "2d_story",
         "background": background,
-        "image": "/tmp/scene_%d.jpg" % idx if os.path.exists("/tmp/scene_%d.jpg" % idx) else None,
+        "image": "/tmp/scene_%d.jpg" % idx if image_has_content("/tmp/scene_%d.jpg" % idx) else None,
         "lines": [{"text": title, "at": 0.2}] if title else [],
         "caption": sv("voiceSrtSafe").strip()[:160], "glow": [], "fontFamily": "Noto Sans Bengali",
         "voiceEnvelope": voice_envelope(aud, frames),
@@ -201,6 +223,14 @@ def build_payload(idx):
                 payload[dst] = v
     if isinstance(vs.get("bubbles_timed"), list):
         payload["bubbles"] = vs["bubbles_timed"][:6]
+    if not payload.get("image"):
+        say("scene %d: no usable AI picture (missing / blank) -> procedural backdrop" % idx)
+    # v102: a scene with no picture and nothing else to draw rendered as an empty blue screen with only captions.
+    # Give it the same narrator the Pillow fallback uses (lip-synced to the voice by voiceEnvelope).
+    if not any(payload.get(k) for k in ("image", "characters", "edu", "physics", "map", "phoneText")):
+        payload["characters"] = [{"id": "narrator", "role": "hero", "outfit": "shirt", "x": 0.5, "y": 0.85, "scale": 1.0, "facing": 1,
+                                  "expression": "happy", "speaking": True, "walking": False}]
+        say("scene %d: nothing to draw -> default speaking narrator added" % idx)
     return payload, aud, dur, t0
 
 
