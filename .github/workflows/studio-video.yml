@@ -1,0 +1,120 @@
+name: Studio Video (all-in-one AI video)
+
+# Builds the WHOLE video on a GitHub runner: research, script, storyboard, AI-written art, voice, lip-sync,
+# sound effects, render, QC with bounded scene regeneration, music, mix, thumbnail.
+# Triggers:
+#   * repository_dispatch "studio_video"  - sent by MacroFlow (keys arrive ENCRYPTED in client_payload.bundle)
+#   * workflow_dispatch                   - manual test; keys come from repository secrets (Settings > Secrets > Actions)
+# Only free providers are used. No paid service is called.
+
+run-name: studio ${{ github.event.client_payload.job_id || inputs.topic || 'manual' }}
+
+on:
+  repository_dispatch:
+    types: [studio_video]
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: 'Topic (Bangla or English)'
+        required: true
+        type: string
+      scenes:
+        description: 'Number of scenes (4 = ~25-30 s test, 7 = ~50 s)'
+        required: false
+        default: '4'
+        type: string
+      runner_model:
+        description: 'Try an open model on the runner first (slower, optional)'
+        required: false
+        type: choice
+        options: ['0', '1']
+        default: '0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-video
+  cancel-in-progress: false
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      STUDIO_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
+      STUDIO_CATEGORY: ${{ github.event.client_payload.category || '' }}
+      STUDIO_SCENES: ${{ github.event.client_payload.scenes || inputs.scenes || '7' }}
+      STUDIO_RUNNER_MODEL: ${{ github.event.client_payload.runner_model || inputs.runner_model || '0' }}
+      STUDIO_OUT: ${{ github.workspace }}/output/studio
+      MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
+      MICROFLOW_HD: '1'
+      MICROFLOW_FPS: '30'
+      MICROFLOW_FFMPEG_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+      # repository secrets (used for manual runs; for MacroFlow runs the encrypted bundle fills what is empty)
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
+      TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      DEEPINFRA_API_KEY: ${{ secrets.DEEPINFRA_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decrypt key bundle (values masked, never printed)
+        env:
+          MF_BUNDLE_ENC: ${{ github.event.client_payload.bundle }}
+          MF_BUNDLE_KEY: ${{ secrets.MF_BUNDLE_KEY }}
+          MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
+        run: python3 scripts/studio/bundle.py
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libcairo2 libraqm0 libharfbuzz0b libfribidi0 fonts-dejavu-core fonts-noto-core
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: scripts/requirements-pipeline.txt
+
+      - name: Python packages
+        run: pip install -r scripts/requirements-pipeline.txt
+
+      - name: Bangla fonts
+        run: sh scripts/vector_director/fetch_fonts.sh "$GITHUB_WORKSPACE/.fonts"
+
+      - name: Verify Raqm (Bangla shaping) and renderer
+        run: |
+          python3 -c "from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 1)" || { echo '::error::no RAQM: Bangla would break'; exit 1; }
+          python3 scripts/vector_director/renderer.py --selftest
+
+      - name: Offline unit tests
+        run: python3 -m unittest discover -s tests/studio -p "test_*.py" -v
+
+      - name: Run studio pipeline
+        env:
+          MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
+          STUDIO_WORDS_MIN: ${{ github.event.client_payload.words_min || '' }}
+          STUDIO_WORDS_MAX: ${{ github.event.client_payload.words_max || '' }}
+        run: python3 scripts/studio/studio.py
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-${{ github.event.client_payload.job_id || github.run_number }}
+          path: output/studio/
+          retention-days: 2
+          if-no-files-found: warn
+
+      - name: Remove any leftover key file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mf.env.json"
