@@ -146,6 +146,84 @@ def characters_from(vs):
     return out
 
 
+# ---- v103: meaning-aware visuals -------------------------------------------------------------------------------
+# The scene text/title decides WHAT is shown (phone, brain, hourglass, warning, target ...), HOW the narrator looks
+# (worried / happy / surprised) and the MOOD of the place (dusk for problems, dawn for solutions). Without this every scene of an
+# abstract topic (dopamine, habits, money ...) was the same character in front of an empty blue wall.
+PHONE_RE = re.compile(r"নোটিফিকেশন|ফোন|মোবাইল|স্ক্রিন|স্ক্রল|সোশ্যাল|মিডিয়া|ডিজিটাল|রিল|ইউটিউব|ফেসবুক|ইন্সটাগ্রাম|অ্যাপ|ইন্টারনেট|গেম|notification|phone|screen|social", re.I)
+BRAIN_RE = re.compile(r"মস্তিষ্ক|মগজ|ডোপামিন|স্নায়ু|মনোযোগ|ফোকাস|ঘুম|স্মৃতি|brain|dopamine|focus", re.I)
+META_RULES = [
+    (re.compile(r"সময়|ঘণ্টা|ঘন্টা|মিনিট|অপচয়|দেরি|বছর|ঘড়ি|time"), "hourglass"),
+    (re.compile(r"ভুল|পথ|সংকট|সমস্যা|বিপদ|ঝুঁকি|ক্ষতি|আসক্তি|নেশা|ফাঁদ|সতর্ক|danger|trap"), "warning"),
+    (re.compile(r"সমাধান|সংকল্প|লক্ষ্য|সাফল্য|পরিকল্পনা|আজ|শুরু|জয়|goal|solution"), "target"),
+    (re.compile(r"টাকা|খরচ|দাম|আয়|অর্থ|ব্যবসা|সঞ্চয়"), "coins"),
+    (re.compile(r"স্বাস্থ্য|রোগ|শরীর|ব্যায়াম|খাবার|ভালোবাসা|সুখ|আনন্দ"), "heart"),
+    (re.compile(r"শক্তি|বিদ্যুৎ|ব্যাটারি|ক্লান্ত|এনার্জি|energy"), "bolt"),
+    (re.compile(r"শেখা|শিক্ষা|জ্ঞান|বই|পড়|পড়া|অভ্যাস"), "book"),
+    (re.compile(r"কেন|প্রশ্ন|রহস্য|কীভাবে|কিভাবে"), "question"),
+    (re.compile(r"ধারণা|আইডিয়া|চিন্তা|আবিষ্কার|উপায়"), "bulb"),
+    (re.compile(r"বৃদ্ধি|বাড়|উন্নতি|বিকাশ"), "plant"),
+]
+BAD_RE = re.compile(r"ভুল|সমস্যা|ক্ষতি|নষ্ট|অপচয়|আসক্ত|নেশা|ফাঁদ|বিপদ|ঝুঁকি|ক্লান্ত|দুশ্চিন্তা|চাপ|হারি|কষ্ট|ব্যর্থ|বন্যা|অবনতি|সংকট")
+GOOD_RE = re.compile(r"সমাধান|সংকল্প|উপায়|সফল|আনন্দ|সুখ|ভালো|শান্ত|উন্নতি|জয়|লক্ষ্য|পরিকল্পনা|সুবিধা|শুরু")
+ASK_RE = re.compile(r"কেন|কীভাবে|কিভাবে|জানেন কি|অবাক|আশ্চর্য|রহস্য|\?|\u061f")
+CAM_CYCLE = ("zoom_in", "pan_right", "zoom_out", "pan_left")
+
+
+def feeling_layer(payload, idx):
+    """Adds meaning-matched visuals to a scene that has no usable AI picture. Authored (Model Controller) fields always win."""
+    try:
+        if payload.get("image"):
+            return
+        text = " ".join([str(payload.get("topic") or ""), " ".join(l.get("text", "") for l in payload.get("lines", [])), str(payload.get("caption") or "")])
+        title = (payload.get("lines") or [{}])[0].get("text", "") if payload.get("lines") else ""
+        key = title + " " + text
+        bad, good, ask = bool(BAD_RE.search(key)), bool(GOOD_RE.search(key)), bool(ASK_RE.search(key))
+        mood = "bad" if bad and not good else "good" if good and not bad else "ask" if ask else "calm"
+        chars = payload.get("characters") or []
+        # 1. what to show
+        picked = None
+        if not any(payload.get(k) for k in ("edu", "physics", "map", "phoneText")):
+            rules = [(PHONE_RE, "phone"), (BRAIN_RE, "brain")] + [(rx, nm) for rx, nm in META_RULES]
+            for src in (title, text):                 # the headline decides first, the narration only if the headline says nothing
+                for rx, name in rules:
+                    if src and rx.search(src):
+                        picked = name
+                        break
+                if picked:
+                    break
+            if picked == "phone":
+                payload["phoneText"] = (title or text.strip().split("।")[0])[:24] or "..."
+            elif picked == "brain":
+                payload["edu"] = {"kind": "anatomy", "anatomy": "brain", "labels": []}
+            elif picked:
+                payload["edu"] = {"kind": "metaphor", "metaphor": picked}
+        # 2. narrator: expression + out of the way of the graphic
+        for c in chars:
+            if c.get("expression", "neutral") == "neutral":
+                c["expression"] = {"bad": "worried", "good": "happy", "ask": "surprised"}.get(mood, "thinking" if picked else "happy")
+        if picked and chars and all(0.35 <= float(c.get("x", 0.5)) <= 0.65 for c in chars):
+            for k, c in enumerate(chars):
+                c["x"] = 0.27 if picked == "phone" else 0.8
+                c["scale"] = 0.85
+                c["facing"] = 1 if picked == "phone" else -1
+        # 3. place mood
+        env = dict(payload.get("env") or {})
+        if not env.get("set"):
+            env["set"] = "room" if picked == "phone" else "abstract"
+        env.setdefault("timeOfDay", "dusk" if mood == "bad" else "dawn" if mood == "good" else "day")
+        env.setdefault("weather", "fog" if mood == "bad" and picked in ("warning", "hourglass") else "none")
+        payload["env"] = env
+        if "emotion" not in payload and mood in ("bad", "good", "ask"):
+            payload["emotion"] = {"bad": "tense", "good": "joy", "ask": "excited"}[mood]
+        # 4. different camera every scene (no copy-paste feeling)
+        if "camera" not in payload:
+            payload["camera"] = {"move": CAM_CYCLE[idx % 4], "amount": 0.45 if mood == "bad" else 0.3}
+        say("scene %d: meaning visuals -> %s, mood=%s" % (idx, picked or "none", mood))
+    except Exception as e:                       # never break the render because of decoration
+        say("scene %d: feeling_layer skipped (%s)" % (idx, e))
+
+
 def build_payload(idx):
     P = json.load(open("/tmp/scene_%d_payload.json" % idx, encoding="utf-8"))
     sv = lambda k: "" if P.get(k) is None else str(P.get(k))
@@ -229,8 +307,9 @@ def build_payload(idx):
     # Give it the same narrator the Pillow fallback uses (lip-synced to the voice by voiceEnvelope).
     if not any(payload.get(k) for k in ("image", "characters", "edu", "physics", "map", "phoneText")):
         payload["characters"] = [{"id": "narrator", "role": "hero", "outfit": "shirt", "x": 0.5, "y": 0.85, "scale": 1.0, "facing": 1,
-                                  "expression": "happy", "speaking": True, "walking": False}]
+                                  "expression": "neutral", "speaking": True, "walking": False}]
         say("scene %d: nothing to draw -> default speaking narrator added" % idx)
+    feeling_layer(payload, idx)
     return payload, aud, dur, t0
 
 
