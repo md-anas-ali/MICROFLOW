@@ -74,6 +74,8 @@ class Finder:
         self.usage: dict[str, int] = {}
         self.runner_url = runner_url
         self.runner_label = runner_label
+        self.runner_fails = 0                     # runner answers that failed (timeout / bad SVG / bad JSON)
+        self.runner_max_fails = env_int("STUDIO_RUNNER_MAX_FAILS", 4)
         self.history: list[dict] = []
         for p, k in KEY_ENV.items():
             add_secret(env(k))
@@ -163,7 +165,7 @@ class Finder:
     # ---------------------------------------------------------------- queue
     def queue(self, need_vision=False, runner_ok=False) -> list[Cand]:
         q: list[Cand] = []
-        if runner_ok and self.runner_url and not need_vision:
+        if runner_ok and self.runner_url and not need_vision and self.runner_fails < self.runner_max_fails:
             q.append(Cand("runner", self.runner_label, "local-open-model", runner=True, url=self.runner_url))
         for p in PROVIDER_ORDER:
             if p in self.blocked_provider or not has_usable_key(KEY_ENV[p]):
@@ -195,11 +197,20 @@ class Finder:
         extra = {"X-Title": "microflow-studio"} if c.provider == "openrouter" else {}
         url = base.rstrip("/") + "/chat/completions"
         if c.runner:
-            d = http_json(url, method="POST", headers=extra, body=body, timeout=timeout)
+            # Qwen3 on a CPU: no thinking mode, a hard cap on tokens, and a long timeout (150 s is far too short)
+            body["messages"][1]["content"] = (content if isinstance(content, str) else str(content)) + "\n/no_think"
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+            body["max_tokens"] = min(max_tokens, env_int("STUDIO_RUNNER_MAX_TOKENS", 3500))
+            body["top_p"], body["top_k"] = 0.8, 20
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
+            d = http_json(url, method="POST", headers=extra, body=body, timeout=max(timeout, env_int("STUDIO_RUNNER_TIMEOUT", 900)))
         else:
             d = with_keys(KEY_ENV[c.provider], lambda k: http_json(
                 url, method="POST", headers={**self._headers(k), **extra}, body=body, timeout=timeout))
         txt = d["choices"][0]["message"]["content"]
+        if c.runner and txt:
+            txt = re.sub(r"<think>.*?</think>", "", str(txt), flags=re.S).strip()
         if not txt or not str(txt).strip():
             raise ValueError("empty answer")
         return txt
@@ -232,11 +243,15 @@ class Finder:
                 return obj, f"{c.provider}/{c.model}"
             except urllib.error.HTTPError as e:
                 code = e.code
+                if c.runner:
+                    self.runner_fails += 1
                 self._penalize(c, code)
                 self.history.append({"task": task, "provider": c.provider, "model": c.model, "ok": False, "err": f"HTTP {code}"})
                 log("ai", f"{task}: {c.provider}/{c.model} HTTP {code}; next model/provider")
             except Exception as e:  # noqa: BLE001 - any failure -> next candidate
-                self.cooldown[c.key] = time.time() + 120
+                if c.runner:
+                    self.runner_fails += 1
+                self.cooldown[c.key] = time.time() + (30 if c.runner else 120)
                 self.history.append({"task": task, "provider": c.provider, "model": c.model, "ok": False, "err": type(e).__name__})
                 log("ai", f"{task}: {c.provider}/{c.model} failed ({type(e).__name__}: {redact(str(e))[:140]}); next")
         raise PipelineError(f"{task}: no free model produced a valid answer (tried {len(tried)}: {', '.join(tried[-6:])})")

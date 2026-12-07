@@ -1,51 +1,109 @@
-"""OPTIONAL runner-side open model (priority tier 'a'): llama.cpp's llama-server + a small GGUF model, started on the
-GitHub runner (CPU only). Enabled with STUDIO_RUNNER_MODEL=1. Everything is best-effort: if the download or start
-fails, the pipeline silently continues with free API providers. Honest limits: 3B-class CPU models are slow and weak
-in Bangla, so only tasks marked runner_ok use it and every answer must pass validation.
-Needs outbound access to github.com (binary) and huggingface.co (weights)."""
+"""Runner-side open model (priority tier 'a'): llama.cpp's llama-server + Qwen3-4B (Q4_K_M), started on the GitHub
+runner (CPU only). Enabled with STUDIO_RUNNER_MODEL=1. It is used for the tasks marked runner_ok (scene_art: the model
+writes the FULL SVG of every scene). Everything is best-effort: if the download or start fails, or an answer fails
+validation, the pipeline continues with the free API providers.
+Honest limits: a 4B CPU model is slow and its drawings are simple; every SVG still goes through svgsafe + QC.
+Needs outbound access to github.com (binary) and huggingface.co (weights).
+Env: STUDIO_RUNNER_REPO (Qwen/Qwen3-4B-GGUF), STUDIO_RUNNER_FILE (Qwen3-4B-Q4_K_M.gguf), STUDIO_RUNNER_SHA256 (optional)."""
 from __future__ import annotations
 
-import io
+import hashlib
 import os
 import subprocess
+import tarfile
 import time
 import urllib.request
-import zipfile
 from pathlib import Path
 
 from .common import env, http_json, log
 
 PORT = 8089
+# Pinned llama.cpp build: same tag + SHA-256 as internal/localmodel/spec.go (linux/amd64).
+TAG = "b11982"
+ARCHIVE = f"llama-{TAG}-bin-ubuntu-x64.tar.gz"
+URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{TAG}/{ARCHIVE}"
+SHA256 = "a7e6cc16d423fc88c204a8d8e646c1d11b1d0de9ec4a56942f6c02936e9bf09c"
+MODEL_MIN, MODEL_MAX = 2_000_000_000, 3_300_000_000   # Qwen3-4B Q4_K_M is about 2.5 GB
+
+
+def _download(url: str, dest: Path, timeout: int) -> None:
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "microflow-studio"})
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+    tmp.replace(dest)
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for c in iter(lambda: f.read(1 << 20), b""):
+            h.update(c)
+    return h.hexdigest()
+
+
+def _safe_extract(tar: tarfile.TarFile, dest: Path) -> None:
+    root = dest.resolve()
+    for m in tar.getmembers():
+        t = (dest / m.name).resolve()
+        if root != t and root not in t.parents:
+            raise RuntimeError("unsafe path in archive")
+        if m.issym() or m.islnk():
+            l = (t.parent / m.linkname).resolve()
+            if root != l and root not in l.parents:
+                raise RuntimeError("unsafe link in archive")
+    tar.extractall(dest)
 
 
 def start(workdir: Path) -> tuple[subprocess.Popen, str, str] | None:
-    repo = env("STUDIO_RUNNER_REPO", "Qwen/Qwen2.5-3B-Instruct-GGUF")
-    fname = env("STUDIO_RUNNER_FILE", "qwen2.5-3b-instruct-q4_k_m.gguf")
+    repo = env("STUDIO_RUNNER_REPO", "Qwen/Qwen3-4B-GGUF")
+    fname = env("STUDIO_RUNNER_FILE", "Qwen3-4B-Q4_K_M.gguf")
     try:
-        rel = http_json("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", timeout=30)
-        asset = next(a for a in rel["assets"] if "bin-ubuntu-x64" in a["name"] and a["name"].endswith(".zip") and "vulkan" not in a["name"] and "rocm" not in a["name"])
+        arc = workdir / ARCHIVE
+        if not arc.exists():
+            log("runner", f"downloading llama.cpp {TAG}")
+            _download(URL, arc, 300)
+        if _sha(arc) != SHA256:
+            arc.unlink(missing_ok=True)
+            raise RuntimeError("llama.cpp archive hash mismatch")
         bindir = workdir / "llama"
         bindir.mkdir(parents=True, exist_ok=True)
-        log("runner", f"downloading {asset['name']}")
-        with zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(asset["browser_download_url"], timeout=300).read())) as z:
-            z.extractall(bindir)
+        with tarfile.open(arc, "r:gz") as t:
+            _safe_extract(t, bindir)
         server = next(bindir.rglob("llama-server"))
         server.chmod(0o755)
         model = workdir / fname
         if not model.exists():
             log("runner", f"downloading model {repo}/{fname}")
-            urllib.request.urlretrieve(f"https://huggingface.co/{repo}/resolve/main/{fname}", model)
-        proc = subprocess.Popen([str(server), "-m", str(model), "--port", str(PORT), "-c", "6144", "-t", str(os.cpu_count() or 4)],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "LD_LIBRARY_PATH": str(server.parent)})
-        for _ in range(120):
+            _download(f"https://huggingface.co/{repo}/resolve/main/{fname}", model, 900)
+        if not MODEL_MIN <= model.stat().st_size <= MODEL_MAX:
+            model.unlink(missing_ok=True)
+            raise RuntimeError("model file size outside the expected range")
+        want = env("STUDIO_RUNNER_SHA256").lower()
+        if want and _sha(model) != want:
+            model.unlink(missing_ok=True)
+            raise RuntimeError("model SHA-256 mismatch")
+        proc = subprocess.Popen(
+            [str(server), "-m", str(model), "--host", "127.0.0.1", "--port", str(PORT), "-c", "8192",
+             "-t", str(os.cpu_count() or 4), "--jinja"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "LD_LIBRARY_PATH": str(server.parent)})
+        for _ in range(150):
             time.sleep(2)
+            if proc.poll() is not None:
+                raise RuntimeError(f"llama-server exited early (code {proc.returncode})")
             try:
                 if http_json(f"http://127.0.0.1:{PORT}/health", timeout=3).get("status") == "ok":
                     log("runner", f"open model ready: {repo}/{fname}")
-                    return proc, f"http://127.0.0.1:{PORT}/v1", fname
+                    return proc, f"http://127.0.0.1:{PORT}/v1", "qwen3-4b-q4_k_m"
             except Exception:  # noqa: BLE001
                 pass
         proc.kill()
+        raise RuntimeError("llama-server did not become ready in time")
     except Exception as e:  # noqa: BLE001
-        log("runner", f"not available ({type(e).__name__}: {str(e)[:120]}); using API providers only")
+        log("runner", f"not available ({type(e).__name__}: {str(e)[:140]}); using API providers only")
     return None
