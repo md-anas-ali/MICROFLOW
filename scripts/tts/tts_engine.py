@@ -60,7 +60,90 @@ OFFLINE_VOICES = ["bn"]
 ALLOW_SILENT = os.environ.get("TTS_ALLOW_SILENT", "").strip() == "1"
 MULTI = os.environ.get("TTS_MULTI_VOICE", "1").strip() != "0"
 
-EL_KEY = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+# ElevenLabs keys: ELEVENLABS_API_KEY may hold several keys separated by comma / semicolon / space / newline.
+# A key that is rejected (401/402/403 - bad key, no credits) is dropped; the next key is tried. ElevenLabs is switched
+# off for the video only when no key is left. 429/5xx make a key rest for a while.
+_EL_DEAD, _EL_COOL, _EL_STRIKES, _EL_RR = set(), {}, {}, [0]
+EL_DEAD_FILE = "/tmp/el_dead_keys.txt"      # scenes run as separate processes: remember rejected keys (hash only)
+
+
+def _el_h(key):
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _el_load_dead():
+    try:
+        return set(open(EL_DEAD_FILE).read().split())
+    except OSError:
+        return set()
+
+
+def el_keys():
+    out = []
+    for k in re.split(r"[,;\s]+", os.environ.get("ELEVENLABS_API_KEY", "")):
+        k = k.strip().strip("\"'")
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def el_usable():
+    now = time.time()
+    dead_h = _el_load_dead()
+    ok = [k for k in el_keys() if k not in _EL_DEAD and _el_h(k) not in dead_h and _EL_COOL.get(k, 0) <= now]
+    if len(ok) > 1:
+        i = _EL_RR[0] % len(ok)
+        _EL_RR[0] += 1
+        ok = ok[i:] + ok[:i]
+    return ok
+
+
+def el_mark(key, code):
+    if code in (401, 402, 403):
+        _EL_DEAD.add(key)
+        try:
+            with open(EL_DEAD_FILE, "a") as fh:
+                fh.write(_el_h(key) + "\n")
+        except OSError:
+            pass
+    elif code == 429 or code >= 500:
+        n = _EL_STRIKES.get(key, 0) + 1
+        _EL_STRIKES[key] = n
+        _EL_COOL[key] = time.time() + min(60 * 2 ** (n - 1), 900)
+
+
+def el_any_alive():
+    dead_h = _el_load_dead()
+    return any(k not in _EL_DEAD and _el_h(k) not in dead_h for k in el_keys())
+
+
+def el_request(url, payload, timeout):
+    """POST with each usable key in turn -> (code, data) of the first non-key-related answer, else of the last failure."""
+    code, data = 0, b""
+    for key in el_usable():
+        req = urllib.request.Request(url, data=payload, method="POST", headers={"xi-api-key": key, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as he:
+            code = he.code
+            try:
+                data = he.read()[:300]
+            except Exception:
+                data = b""
+            if code in (401, 402, 403, 429) or code >= 500:
+                el_mark(key, code)
+                say("ELEVENLABS_KEY_%s_ROTATING" % code)
+                continue
+            return code, data
+        except Exception as e:
+            return 0, ("%s: %s" % (type(e).__name__, str(e)[:150])).encode("utf-8", "ignore")
+    if not code:
+        return 429, b"no usable ElevenLabs key (all rejected or resting)"
+    return code, data
+
+
+EL_KEY = ",".join(el_keys())
 EL_VOICE = os.environ.get("ELEVENLABS_VOICE_ID", "").strip()
 EL_VOICE_M = os.environ.get("ELEVENLABS_VOICE_ID_MALE", "").strip() or EL_VOICE
 EL_VOICE_F = os.environ.get("ELEVENLABS_VOICE_ID_FEMALE", "").strip() or EL_VOICE
@@ -280,18 +363,7 @@ def edge_voice_for(gender):
 
 # ----------------------------------------------------------------------------------------------- ElevenLabs
 def el_call(url, payload, timeout):
-    req = urllib.request.Request(url, data=payload, method="POST", headers={"xi-api-key": EL_KEY, "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as he:
-        try:
-            body = he.read()[:300]
-        except Exception:
-            body = b""
-        return he.code, body
-    except Exception as e:
-        return 0, ("%s: %s" % (type(e).__name__, str(e)[:150])).encode("utf-8", "ignore")
+    return el_request(url, payload, timeout)
 
 
 def snap_stability(v, model):
@@ -367,7 +439,7 @@ def el_synth(text, voice_id, model_id, prof, outfile, use_tag=True):
                     f.write(data)
                 return []
             say("ELEVENLABS_%s_HTTP_%s_try%d_%s: %s" % (kind.upper(), code, attempt, model_id, data[:200].decode("utf-8", "ignore").replace("\n", " ")))
-            if code in (401, 402, 403):
+            if code in (401, 402, 403) and not el_any_alive():
                 try:
                     open(EL_OFF_FLAG, "w").write(str(code))
                 except OSError:
@@ -507,19 +579,7 @@ def sfx_request(prompt, dur, outfile):
     payload = json.dumps({"text": " ".join(words), "duration_seconds": round(max(0.5, min(dur, 22.0)), 1), "prompt_influence": 0.4}).encode("utf-8")
     url = EL_BASE + "/v1/sound-generation?output_format=mp3_44100_128"
     for attempt in (1, 2):
-        req = urllib.request.Request(url, data=payload, method="POST", headers={"xi-api-key": EL_KEY, "Content-Type": "application/json"})
-        code, data = 0, b""
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                code, data = resp.status, resp.read()
-        except urllib.error.HTTPError as he:
-            code = he.code
-            try:
-                data = he.read()[:300]
-            except Exception:
-                data = b""
-        except Exception as e:
-            data = ("%s: %s" % (type(e).__name__, str(e)[:120])).encode("utf-8", "ignore")
+        code, data = el_request(url, payload, 60)
         if code == 200 and data and len(data) > 2000 and data[:1] != b"{":
             with open(outfile, "wb") as fh:
                 fh.write(data)
@@ -718,7 +778,7 @@ def last_resort(text, rate_pct):
 def main():
     rm(DIALOGUE, META)
     if IDX == 1:
-        rm(EL_OFF_FLAG)
+        rm(EL_OFF_FLAG, EL_DEAD_FILE)
     say("TTS_ELEVENLABS_%s" % ("ENABLED model=%s lang=%s" % (EL_MODEL, EL_LANG) if EL_ON else "NOT_CONFIGURED_USING_EDGE"))
     if WC < 1:
         say("TEXT_EMPTY_USING_SILENT")
