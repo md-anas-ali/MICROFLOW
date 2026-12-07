@@ -98,9 +98,12 @@ export function proceduralPose(cycle: Cycle, t: number, sk: Skeleton, facing: 1 
     const up = (s: 1 | -1): V2 => ({ x: shoulder(s).x + s * sk.upperArm * 0.5 + Math.sin(t * 7 + s) * sk.foreArm * 0.1, y: shoulder(s).y - (sk.upperArm + sk.foreArm) * (0.85 + 0.1 * Math.sin(t * 8)) });
     handL = up(1); handR = up(-1);
   } else if (cycle === "talk") {
-    const g = Math.sin(t * 3.1) * 0.5 + 0.5;
-    const hp: V2 = { x: shoulder(near).x + f * sk.foreArm * (0.5 + 0.4 * g) * intensity, y: shoulder(near).y + sk.upperArm * (0.55 - 0.35 * g) };
-    if (near === 1) handL = hp; else handR = hp;
+    // v104: BOTH hands talk (the far hand used to hang folded on the chest): near hand leads, far hand answers a beat later, and every few seconds both rise together for emphasis
+    const g = Math.sin(t * 3.1) * 0.5 + 0.5, g2 = Math.sin(t * 2.3 + 1.7) * 0.5 + 0.5, emph = Math.pow(Math.max(0, Math.sin(t * 0.9)), 2);
+    const far = (near === 1 ? -1 : 1) as 1 | -1;
+    const hp: V2 = { x: shoulder(near).x + f * sk.foreArm * (0.55 + 0.5 * g) * intensity, y: shoulder(near).y + sk.upperArm * (0.8 - 0.65 * g - 0.3 * emph) };
+    const hf: V2 = { x: shoulder(far).x + f * sk.foreArm * (0.4 + 0.45 * g2) * intensity, y: shoulder(far).y + sk.upperArm * (0.85 - 0.6 * g2 - 0.3 * emph) };
+    if (near === 1) { handL = hp; handR = hf; } else { handR = hp; handL = hf; }
   } else if (cycle === "sit") {
     handL = { x: footL.x * 0.45, y: hip.y - sk.thigh * 0.1 }; handR = { x: footR.x * 0.4, y: hip.y - sk.thigh * 0.12 };
   }

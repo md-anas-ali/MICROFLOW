@@ -3,7 +3,7 @@
 // whiteboard sketching and an automatic visual-metaphor generator.
 import React, { useMemo } from "react";
 import { useCurrentFrame } from "remotion";
-import { geoGraticule10, geoMercator, geoNaturalEarth1, geoPath, type GeoPermissibleObjects } from "d3-geo";
+import { geoGraticule10, geoMercator, geoNaturalEarth1, geoPath, type GeoPermissibleObjects, geoCentroid } from "d3-geo";
 import { arc as d3arc, line as d3line, pie as d3pie, curveMonotoneX } from "d3-shape";
 import { scaleBand, scaleLinear } from "d3-scale";
 import { feature } from "topojson-client";
@@ -118,7 +118,11 @@ export const MapView: React.FC<{ spec: MapSpec; box: { x: number; y: number; w: 
     const feats = bd ? c50.filter((c) => NEIGHBOURS.has(String(c.id))) : c110;
     const focus = bd ? (feats.find((c) => String(c.id) === "050") as Feat) : null;
     const proj = bd ? geoMercator().fitExtent([[box.x + box.w * 0.08, box.y + box.h * 0.08], [box.x + box.w * 0.92, box.y + box.h * 0.92]], focus as GeoPermissibleObjects) : geoNaturalEarth1().fitExtent([[box.x, box.y + box.h * 0.1], [box.x + box.w, box.y + box.h * 0.9]], { type: "Sphere" });
-    if (bd) proj.scale(proj.scale() * 0.78);
+    if (bd) {   // v106: rescaling after fitExtent shifts the map off-stage; re-centre the country in the box
+      proj.scale(proj.scale() * 0.78);
+      const c = proj(geoCentroid(focus as GeoPermissibleObjects)); const tr = proj.translate();
+      if (c) proj.translate([tr[0] + (box.x + box.w / 2 - c[0]), tr[1] + (box.y + box.h / 2 - c[1])]);
+    }
     const path = geoPath(proj);
     return { feats, proj, path, d: feats.map((c) => ({ id: String(c.id), name: c.properties?.name ?? "", d: path(c as GeoPermissibleObjects) ?? "" })), grat: path(geoGraticule10()) ?? "", sphere: path({ type: "Sphere" } as GeoPermissibleObjects) ?? "" };
   }, [bd, box.x, box.y, box.w, box.h]);
@@ -187,6 +191,8 @@ const META: [RegExp, string][] = [
   [/time|সময়|ঘড়ি|দেরি|বছর/i, "hourglass"], [/grow|বৃদ্ধি|বাড়|উন্নতি|বিকাশ/i, "plant"], [/money|টাকা|দাম|খরচ|আয়|অর্থ|ব্যবসা/i, "coins"], [/idea|ধারণা|আইডিয়া|চিন্তা|আবিষ্কার/i, "bulb"],
   [/danger|বিপদ|ঝুঁকি|সতর্ক|ভয়/i, "warning"], [/speed|গতি|দ্রুত|জোরে/i, "rocket"], [/secur|নিরাপ|সুরক্ষা|চুরি|হ্যাক/i, "shield"], [/network|সংযোগ|ইন্টারনেট|যোগাযোগ/i, "network"],
   [/know|জ্ঞান|শিক্ষা|বই|পড়/i, "book"], [/health|স্বাস্থ্য|রোগ|ভালোবাসা|প্রাণ/i, "heart"], [/energy|বিদ্যুৎ|শক্তি|ব্যাটারি/i, "bolt"], [/water|পানি|বৃষ্টি|নদী/i, "drop"],
+  [/phone|ফোন|মোবাইল|নোটিফিকেশন|স্ক্রিন|রিল/i, "phone"], [/brain|মস্তিষ্ক|মগজ|ডোপামিন|স্নায়ু/i, "brain"], [/people|লোক|মানুষ|বন্ধু|সবাই|সমাজ|ভিড়/i, "people"], [/chat|পরামর্শ|মতামত|উপদেশ|আলোচনা/i, "chat"],
+  [/sleep|ঘুম|রাত|বিশ্রাম/i, "moon"], [/decid|সিদ্ধান্ত|পথ|রাস্তা|বেছে/i, "signpost"], [/ভুল|ব্যর্থ|নষ্ট/i, "cross"], [/সঠিক|সমাধান|করণীয়|সফল/i, "check"],
   [/goal|লক্ষ্য|সাফল্য|জয়/i, "target"], [/why|কেন|প্রশ্ন|রহস্য|রহস্যময়/i, "question"], [/compare|তুলনা|ভারসাম্য|বিচার/i, "scale"],
 ];
 export function metaphorFor(text: string): string { for (const [re, k] of META) if (re.test(text)) return k; return "star"; }
@@ -206,11 +212,32 @@ export const Metaphor: React.FC<{ keyword: string; cx: number; cy: number; r: nu
     case "bolt": return <polygon points={`${r * 0.2},${-r} ${-r * 0.6},${r * 0.1} ${-r * 0.05},${r * 0.1} ${-r * 0.3},${r} ${r * 0.6},${-r * 0.2} ${r * 0.05},${-r * 0.2}`} fill="#fde047" stroke="#b45309" strokeWidth={5} strokeLinejoin="round" style={{ filter: "drop-shadow(0 0 16px #facc15)" }} />;
     case "drop": return <path d={`M 0 ${-r} C ${r * 0.9} ${r * 0.1} ${r * 0.7} ${r * 0.9} 0 ${r * 0.9} C ${-r * 0.7} ${r * 0.9} ${-r * 0.9} ${r * 0.1} 0 ${-r} Z`} fill="#38bdf8" stroke="#0369a1" strokeWidth={6} />;
     case "target": return <g>{[1, 0.7, 0.4, 0.15].map((s, i) => <circle key={i} r={r * s} fill={i % 2 ? "#fff" : "#ef4444"} stroke="#7f1d1d" strokeWidth={3} />)}<line x1={0} y1={0} x2={r * 0.9 * (1 - easeOut(clamp(t / 1)))} y2={-r * 0.9 * (1 - easeOut(clamp(t / 1)))} stroke="#fbbf24" strokeWidth={8} strokeLinecap="round" /></g>;
+    case "phone": { const pulse = 1 + 0.12 * Math.max(0, Math.sin(t * 7)); return <g><rect x={-r * 0.5} y={-r} width={r} height={r * 1.9} rx={r * 0.14} fill="#0f172a" stroke="#cbd5e1" strokeWidth={6} /><rect x={-r * 0.41} y={-r * 0.86} width={r * 0.82} height={r * 1.6} rx={r * 0.08} fill="#1e293b" />{[0, 1, 2].map((i) => <rect key={i} x={-r * 0.33} y={-r * 0.7 + i * r * 0.42 + Math.max(0, 1 - ((t * 1.2 + i * 0.3) % 1.6)) * 0} width={r * 0.66} height={r * 0.3} rx={r * 0.06} fill={["#38bdf8", "#f472b6", "#facc15"][i]} opacity={0.35 + 0.65 * Math.abs(Math.sin(t * 2 + i))} />)}<g transform={`translate(${r * 0.5},${-r * 0.95}) scale(${pulse})`}><circle r={r * 0.24} fill="#ef4444" stroke="#fff" strokeWidth={4} /><text y={r * 0.1} textAnchor="middle" fontSize={r * 0.3} fontWeight={900} fill="#fff" fontFamily="sans-serif">{1 + Math.floor(t * 3) % 9}</text></g></g>; }
+    case "brain": { const glow = 0.5 + 0.5 * Math.sin(t * 3); return <g style={{ filter: `drop-shadow(0 0 ${14 + glow * 16}px #f472b6)` }}><path d={`M 0 ${-r * 0.75} C ${-r * 0.5} ${-r * 1.0} ${-r * 1.05} ${-r * 0.55} ${-r * 0.85} ${-r * 0.1} C ${-r * 1.15} ${r * 0.15} ${-r * 0.9} ${r * 0.65} ${-r * 0.45} ${r * 0.6} C ${-r * 0.3} ${r * 0.95} ${r * 0.25} ${r * 0.95} ${r * 0.35} ${r * 0.6} C ${r * 0.9} ${r * 0.7} ${r * 1.15} ${r * 0.15} ${r * 0.85} ${-r * 0.1} C ${r * 1.05} ${-r * 0.55} ${r * 0.5} ${-r * 1.0} 0 ${-r * 0.75} Z`} fill="#f9a8d4" stroke="#be185d" strokeWidth={6} strokeLinejoin="round" /><path d={`M 0 ${-r * 0.7} C ${r * 0.1} ${-r * 0.3} ${-r * 0.1} ${r * 0.2} 0 ${r * 0.7}`} stroke="#be185d" strokeWidth={5} fill="none" />{[[-0.55, -0.35], [-0.45, 0.15], [0.5, -0.4], [0.45, 0.2]].map(([x, y], i) => <path key={i} d={`M ${x * r - r * 0.18} ${y * r} q ${r * 0.1} ${-r * 0.16} ${r * 0.18} 0 t ${r * 0.18} 0`} stroke="#be185d" strokeWidth={4} fill="none" strokeLinecap="round" />)}{[0, 1, 2].map((i) => <circle key={i} cx={(-0.5 + i * 0.5) * r} cy={-r * 1.1 - ((t * 0.8 + i * 0.33) % 1) * r * 0.3} r={r * 0.06} fill="#fde047" opacity={1 - ((t * 0.8 + i * 0.33) % 1)} />)}</g>; }
+    case "people": return <g>{[[-0.62, 0.2, 0.7], [0.62, 0.2, 0.7], [0, 0, 1]].map(([x, y, s], i) => <g key={i} transform={`translate(${x * r},${y * r + Math.sin(t * 2.4 + i) * r * 0.03}) scale(${s})`}><circle cy={-r * 0.45} r={r * 0.3} fill={["#fbbf24", "#38bdf8", "#f472b6"][i]} stroke="#0f172a" strokeWidth={4} /><path d={`M ${-r * 0.55} ${r * 0.7} Q ${-r * 0.55} ${-r * 0.05} 0 ${-r * 0.05} Q ${r * 0.55} ${-r * 0.05} ${r * 0.55} ${r * 0.7} Z`} fill={["#f59e0b", "#0ea5e9", "#ec4899"][i]} stroke="#0f172a" strokeWidth={4} /></g>)}</g>;
+    case "chat": return <g><g transform={`translate(${-r * 0.3},${-r * 0.25 + Math.sin(t * 2.2) * r * 0.03})`}><rect x={-r * 0.7} y={-r * 0.5} width={r * 1.4} height={r * 0.95} rx={r * 0.25} fill="#38bdf8" stroke="#0369a1" strokeWidth={5} /><polygon points={`${-r * 0.35},${r * 0.43} ${-r * 0.5},${r * 0.8} ${-r * 0.05},${r * 0.43}`} fill="#38bdf8" stroke="#0369a1" strokeWidth={5} strokeLinejoin="round" />{[-0.3, 0, 0.3].map((x, i) => <circle key={i} cx={x * r} cy={-r * 0.03} r={r * 0.09 * (1 + 0.3 * Math.max(0, Math.sin(t * 5 - i)))} fill="#fff" />)}</g><g transform={`translate(${r * 0.45},${r * 0.35 - Math.sin(t * 2.2 + 1) * r * 0.03})`}><rect x={-r * 0.55} y={-r * 0.35} width={r * 1.1} height={r * 0.7} rx={r * 0.2} fill="#fbbf24" stroke="#b45309" strokeWidth={5} /><polygon points={`${r * 0.2},${r * 0.33} ${r * 0.38},${r * 0.62} ${r * 0.4},${r * 0.33}`} fill="#fbbf24" stroke="#b45309" strokeWidth={5} strokeLinejoin="round" /></g></g>;
+    case "check": return <g transform={`scale(${1 + 0.05 * Math.sin(t * 5)})`}><circle r={r} fill="#22c55e" stroke="#14532d" strokeWidth={7} /><path d={`M ${-r * 0.45} ${r * 0.02} L ${-r * 0.1} ${r * 0.38} L ${r * 0.5} ${-r * 0.32}`} stroke="#fff" strokeWidth={r * 0.2} fill="none" strokeLinecap="round" strokeLinejoin="round" strokeDasharray={r * 2} strokeDashoffset={r * 2 * (1 - easeOut(clamp((t - at) / 0.5)))} /></g>;
+    case "cross": return <g transform={`rotate(${Math.sin(t * 8) * 3})`}><circle r={r} fill="#ef4444" stroke="#7f1d1d" strokeWidth={7} /><path d={`M ${-r * 0.4} ${-r * 0.4} L ${r * 0.4} ${r * 0.4} M ${r * 0.4} ${-r * 0.4} L ${-r * 0.4} ${r * 0.4}`} stroke="#fff" strokeWidth={r * 0.2} strokeLinecap="round" /></g>;
+    case "moon": return <g><path d={`M ${r * 0.35} ${-r * 0.9} A ${r} ${r} 0 1 0 ${r * 0.35} ${r * 0.9} A ${r * 0.75} ${r * 0.75} 0 1 1 ${r * 0.35} ${-r * 0.9} Z`} fill="#fde68a" stroke="#b45309" strokeWidth={5} />{[[0.6, -0.6], [0.85, 0.1], [0.5, 0.65]].map(([x, y], i) => <polygon key={i} transform={`translate(${x * r},${y * r}) scale(${0.7 + 0.3 * Math.sin(t * 3 + i)})`} points={Array.from({ length: 8 }, (_, j) => `${Math.cos((j / 8) * TAU) * r * (j % 2 ? 0.07 : 0.2)},${Math.sin((j / 8) * TAU) * r * (j % 2 ? 0.07 : 0.2)}`).join(" ")} fill="#fff" />)}<text x={r * 0.55} y={-r * 0.95 - ((t * 0.7) % 1) * r * 0.25} fontSize={r * 0.3} fontWeight={900} fill="#e2e8f0" opacity={1 - ((t * 0.7) % 1)} fontFamily="sans-serif">z</text></g>;
+    case "signpost": return <g transform="scale(0.78)"><rect x={-r * 0.07} y={-r} width={r * 0.14} height={r * 1.95} fill="#a16207" stroke="#713f12" strokeWidth={4} /><g transform={`rotate(${Math.sin(t * 2) * 2} 0 ${-r * 0.6})`}><polygon points={`${-r * 0.8},${-r * 0.85} ${r * 0.5},${-r * 0.85} ${r * 0.8},${-r * 0.62} ${r * 0.5},${-r * 0.4} ${-r * 0.8},${-r * 0.4}`} fill="#38bdf8" stroke="#0369a1" strokeWidth={5} strokeLinejoin="round" /></g><polygon points={`${r * 0.8},${-r * 0.25} ${-r * 0.5},${-r * 0.25} ${-r * 0.8},${-r * 0.02} ${-r * 0.5},${r * 0.2} ${r * 0.8},${r * 0.2}`} fill="#f472b6" stroke="#9d174d" strokeWidth={5} strokeLinejoin="round" /></g>;
     case "question": return <text textAnchor="middle" y={r * 0.55} fontSize={r * 1.9} fontWeight={900} fill="#fbbf24" stroke="#b45309" strokeWidth={5} paintOrder="stroke" fontFamily="sans-serif">?</text>;
     case "scale": { const tilt = Math.sin(t * 1.4) * 10; return <g><rect x={-r * 0.06} y={-r * 0.8} width={r * 0.12} height={r * 1.7} fill="#94a3b8" /><g transform={`rotate(${tilt} 0 ${-r * 0.7})`}><rect x={-r} y={-r * 0.74} width={r * 2} height={r * 0.08} fill="#fbbf24" /><path d={`M ${-r} ${-r * 0.66} L ${-r * 1.1} ${r * 0.1} L ${-r * 0.5} ${r * 0.1} Z`} fill="#38bdf8" /><path d={`M ${r} ${-r * 0.66} L ${r * 0.5} ${r * 0.1} L ${r * 1.1} ${r * 0.1} Z`} fill="#f87171" /></g></g>; }
     default: return <polygon points={Array.from({ length: 10 }, (_, i) => `${Math.cos((i / 10) * TAU - Math.PI / 2) * r * (i % 2 ? 0.45 : 1)},${Math.sin((i / 10) * TAU - Math.PI / 2) * r * (i % 2 ? 0.45 : 1)}`).join(" ")} fill="#fde047" stroke="#b45309" strokeWidth={5} strokeLinejoin="round" />;
   } })();
   return <g transform={`translate(${cx},${cy + bob}) scale(${k})`} opacity={k}>{body}</g>;
+};
+
+/** v104: one icon per phrase. The icon that is active at time t is shown; it pops in at its own `at` and fades just before the next one. */
+const MetaphorSequence: React.FC<{ seq: { metaphor: string; at: number; until?: number; svg?: string }[]; cx: number; cy: number; r: number }> = ({ seq, cx: cx0, cy, r: r0 }) => {
+  let cx = cx0, r = r0;
+  const { payload } = useScene(); const side = (payload.characters?.length ?? 0) > 0 ? 1 : 0; cx -= side * r * 0.35; r *= side ? 0.85 : 1;   // leave room for the narrator
+  const f = useCurrentFrame(); const t = f / FPS; let i = 0; for (let k = 0; k < seq.length; k++) if (t >= seq[k].at - 0.02) i = k;
+  const cur = seq[i]; const nextAt = seq[i + 1]?.at; const fade = nextAt != null ? clamp((nextAt - t) / 0.18) : 1;
+  if (cur.svg) {   // an icon fetched from the icon library: pop in, gentle float, never wider than the stage
+    const k = easeOut(clamp((t - Math.max(0, cur.at)) / 0.4)); const s = 0.6 + 0.4 * k; const float = Math.sin(t * 2.2) * r * 0.03;
+    return <g key={i} opacity={fade * k} transform={`translate(${cx},${cy + float}) scale(${s}) translate(${-r},${-r})`}><svg width={2 * r} height={2 * r} viewBox={(/viewBox="([^"]+)"/.exec(cur.svg)?.[1]) ?? "0 0 24 24"} dangerouslySetInnerHTML={{ __html: cur.svg.replace(/^[\s\S]*?<svg[^>]*>/i, "").replace(/<\/svg>\s*$/i, "") }} /></g>;
+  }
+  return <g key={i} opacity={fade}><Metaphor keyword={cur.metaphor} cx={cx} cy={cy} r={r} at={Math.max(0, cur.at)} /></g>;
 };
 
 // ------------------------------------------------------------------ rough.js whiteboard sketching
@@ -243,7 +270,7 @@ export const EduStage: React.FC<{ edu?: EduSpec; map?: MapSpec; topic?: string }
     case "timeline": return <Timeline items={edu.timeline ?? []} box={box} vertical={st.portrait} />;
     case "chart": return edu.chart ? <Chart spec={edu.chart} box={box} /> : null;
     case "map": return map ? <MapView spec={map} box={box} /> : null;
-    case "metaphor": return <Metaphor keyword={edu.metaphor ?? topic ?? ""} cx={cx} cy={cy} r={r * 0.8} />;
+    case "metaphor": return edu.sequence?.length ? <MetaphorSequence seq={edu.sequence} cx={cx} cy={cy} r={r * 0.8} /> : <Metaphor keyword={edu.metaphor ?? topic ?? ""} cx={cx} cy={cy} r={r * 0.8} />;
     default: return null;
   }
 };
