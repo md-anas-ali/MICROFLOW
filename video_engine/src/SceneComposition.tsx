@@ -1,9 +1,9 @@
 // The master scene composition: assembles the 8 visual modules (+ NLE, optics, typography, audio) for one scene, in any
 // of the 3 aspect ratios and 8 production modes.
 import React from "react";
-import { AbsoluteFill, Audio, Img, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, Audio, Img, OffthreadVideo, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
 import { DIMS, FPS, type ScenePayload, type SceneProps } from "./types";
-import { clamp, SceneProvider, StageProvider, useScene, useStage, mix, shade } from "./util";
+import { clamp, easeOut, SceneProvider, StageProvider, useScene, useStage, mix, shade } from "./util";
 import { CameraRig, DepthLayer, LightBounce, MotionTrail, PostFX, Reflection } from "./engines/CameraAndOptics";
 import { CharacterStage } from "./engines/CharacterStudio";
 import { EduStage, WhiteboardPaper } from "./engines/EduDocGraphics";
@@ -26,6 +26,13 @@ const Svg: React.FC<{ children: React.ReactNode; style?: React.CSSProperties }> 
 /** Mode-specific backdrop. */
 const Backdrop: React.FC = () => {
   const { payload } = useScene(); const st = useStage(); const f = useCurrentFrame(); const t = f / FPS; const m = payload.mode;
+  if (payload.bgVideo && m !== "whiteboard" && m !== "map" && m !== "infographic") return (
+    <>
+      <OffthreadVideo src={staticFile(payload.bgVideo)} muted style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", filter: "blur(2px) saturate(1.1)", transform: `scale(${1.04 + 0.03 * Math.sin(t * 0.4)})` }} />
+      <AbsoluteFill style={{ background: "linear-gradient(180deg, rgba(8,12,24,0.55) 0%, rgba(8,12,24,0.35) 45%, rgba(8,12,24,0.6) 100%)" }} />
+      {payload.env ? <Svg><WeatherLayer at={atmosphere(payload.env, 0.5)} /></Svg> : null}
+    </>
+  );
   if (payload.image && m !== "whiteboard" && m !== "map" && m !== "infographic") return (
     <>
       <Img src={staticFile(payload.image)} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }} />
@@ -84,6 +91,23 @@ const Overlay: React.FC = () => {
   );
 };
 
+/** v104: every scene gets an intro and an outro so cuts between scenes are visible transitions (kind rotates with the scene index unless set). */
+const TransitionWrap: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { payload } = useScene(); const f = useCurrentFrame(); const { durationInFrames } = useVideoConfig();
+  const kinds = ["slide", "zoom", "wipe", "fade"] as const; const kind = payload.sceneTransition ?? kinds[payload.idx % 4];
+  if (kind === "none") return <>{children}</>;
+  const inK = clamp(f / (0.45 * FPS)), outK = clamp((durationInFrames - 1 - f) / (0.25 * FPS)); const e = easeOut(inK);
+  const tf = kind === "slide" ? `translateX(${(1 - e) * 9}%)` : kind === "zoom" ? `scale(${1 + (1 - e) * 0.12})` : undefined;
+  const dark = Math.max(kind === "fade" || kind === "zoom" || kind === "slide" ? 1 - e : 0, 1 - outK) * 0.92;
+  return (
+    <AbsoluteFill style={{ overflow: "hidden" }}>
+      <AbsoluteFill style={{ transform: tf, transformOrigin: "50% 50%" }}>{children}</AbsoluteFill>
+      {kind === "wipe" && inK < 1 ? <AbsoluteFill style={{ background: "linear-gradient(90deg,#0b1220 0 92%,#38bdf8 92% 100%)", transform: `translateX(${e * 105}%)` }} /> : null}
+      {dark > 0.01 ? <AbsoluteFill style={{ background: "#0b1220", opacity: dark }} /> : null}
+    </AbsoluteFill>
+  );
+};
+
 export const SceneComposition: React.FC<SceneProps> = ({ payload, audioFile, fontFile }) => {
   const { durationInFrames, width, height } = useVideoConfig();
   const family = payload.fontFamily || "Noto Sans Bengali";
@@ -93,8 +117,7 @@ export const SceneComposition: React.FC<SceneProps> = ({ payload, audioFile, fon
       <SceneProvider value={{ payload, fontFamily: family, fps: FPS, durationFrames: durationInFrames }}>
         <FontLoader fontFile={fontFile} family={family}>
           <AbsoluteFill style={{ backgroundColor: payload.background, overflow: "hidden" }}>
-            <NLETimeline renderWorld={renderWorld} />
-            <Overlay />
+            <TransitionWrap><NLETimeline renderWorld={renderWorld} /><Overlay /></TransitionWrap>
             {audioFile ? <Audio src={staticFile(audioFile)} /> : null}
           </AbsoluteFill>
         </FontLoader>

@@ -53,7 +53,7 @@ export function makeStage(w: number, h: number): Stage {
     ? { top: h * 0.07, bottom: h * 0.14, left: w * 0.05, right: w * 0.05 }
     : { top: h * 0.06, bottom: h * 0.1, left: w * 0.05, right: w * 0.05 };
   const captionBox = portrait
-    ? { x: w * 0.06, y: h * 0.74, w: w * 0.88, h: h * 0.17 }
+    ? { x: w * 0.06, y: h * 0.64, w: w * 0.88, h: h * 0.18 }
     : landscape
       ? { x: w * 0.12, y: h * 0.8, w: w * 0.76, h: h * 0.14 }
       : { x: w * 0.06, y: h * 0.76, w: w * 0.88, h: h * 0.18 };

@@ -185,6 +185,7 @@ export interface EduSpec {
   timeline?: { year: string; label: string }[];
   chart?: { type: "bar" | "line" | "pie"; labels: string[]; values: number[]; unit?: string };
   metaphor?: string;                   // keyword -> symbolic object
+  sequence?: { metaphor: string; at: number; until?: number; svg?: string }[];   // v104: one icon per phrase, swapped in time with the voice
   labels?: string[];
 }
 
@@ -232,11 +233,13 @@ export interface LineSpec { text: string; at: number }
 
 export interface ScenePayload {
   idx: number;
+  sceneTransition?: "fade" | "slide" | "zoom" | "wipe" | "none";   // v104: intro/outro between scenes (default: rotates by scene index)
   durationSec: number;
   aspect: Aspect;
   mode: Mode;
   background: string;
   image: string | null;
+  bgVideo?: string | null;   // v105: looping stock-footage backdrop (copied into the render by render_cli)
   lines: LineSpec[];
   caption: string;
   glow: string[];
