@@ -93,7 +93,7 @@ export function normalizePayload(rawIn: unknown): ScenePayload {
   const physics = r.physics ?? r.physics_vfx;
   const aud = r.audioSync ?? r.audio_sync;
   return {
-    idx: Math.max(0, Math.round(num(r.idx ?? r.scene ?? r.index, 0))), durationSec, aspect, mode, background, image: typeof r.image === "string" && r.image ? r.image : null, lines,
+    idx: Math.max(0, Math.round(num(r.idx ?? r.scene ?? r.index, 0))), sceneTransition: ["fade", "slide", "zoom", "wipe", "none"].includes(r.sceneTransition) ? r.sceneTransition : undefined, durationSec, aspect, mode, background, image: typeof r.image === "string" && r.image ? r.image : null, bgVideo: typeof r.bgVideo === "string" && r.bgVideo ? r.bgVideo : null, lines,
     caption: nfc(str(r.caption ?? r.subtitle)), glow: arr<string>(r.glow).map((g) => nfc(str(g))).filter(Boolean), fontFamily: str(r.fontFamily, "Noto Sans Bengali"),
     voiceEnvelope: Array.isArray(r.voiceEnvelope) ? r.voiceEnvelope.map((v: unknown) => clamp(num(v, 0))) : undefined,
     words: arr(r.words).map((w: any) => ({ start: num(w?.start, 0), end: num(w?.end, 0), text: nfc(str(w?.text)) })).filter((w) => w.text && w.end >= w.start),
@@ -105,12 +105,13 @@ export function normalizePayload(rawIn: unknown): ScenePayload {
 }
 
 // ------------------------------------------------------------------ 2. asset dependency resolver
-export interface AssetReport { audio: string | null; image: string | null; font: string | null; fontsTried: string[]; missing: string[]; ok: boolean }
+export interface AssetReport { audio: string | null; image: string | null; bgVideo?: string | null; font: string | null; fontsTried: string[]; missing: string[]; ok: boolean }
 export const FONT_CANDIDATES = ["/tmp/fonts/NotoSansBengali-Bold.ttf", "/usr/share/fonts/custom/NotoSansBengali-Bold.ttf", "/tmp/fonts/HindSiliguri-Bold.ttf", "/usr/share/fonts/custom/HindSiliguri-Bold.ttf"];
 export function resolveAssets(p: ScenePayload, o: DirectorOptions, issues: Issue[]): AssetReport {
   const rep: AssetReport = { audio: null, image: null, font: null, fontsTried: [], missing: [], ok: true };
   if (o.audioFile) { if (fs.existsSync(o.audioFile) && fs.statSync(o.audioFile).size > 256) rep.audio = o.audioFile; else { rep.missing.push(o.audioFile); issues.push({ level: "error", stage: "assets", code: "audio_missing", msg: `audio missing/empty: ${o.audioFile}` }); rep.ok = false; } }
   if (p.image) { const img = path.resolve(p.image); if (fs.existsSync(img) && fs.statSync(img).size > 64) rep.image = img; else { rep.missing.push(p.image); p.image = null; issues.push({ level: "warn", stage: "assets", code: "image_missing", msg: `background image missing, using procedural backdrop: ${p.image}`, fixed: true }); } }
+  if (p.bgVideo) { const bv = path.resolve(p.bgVideo); if (fs.existsSync(bv) && fs.statSync(bv).size > 2048) rep.bgVideo = bv; else { rep.missing.push(p.bgVideo); issues.push({ level: "warn", stage: "assets", code: "bgvideo_missing", msg: `background footage missing, using procedural backdrop: ${p.bgVideo}`, fixed: true }); p.bgVideo = null; } }
   const cands = [o.fontPath, ...FONT_CANDIDATES].filter(Boolean) as string[]; rep.fontsTried = cands;
   rep.font = cands.find((f) => { try { return fs.statSync(f).size > 1000; } catch { return false; } }) ?? null;
   if (!rep.font) issues.push({ level: "warn", stage: "assets", code: "font_missing", msg: "no Bangla font file found; Chromium system fonts (HarfBuzz) will shape the text", fixed: true });
@@ -163,7 +164,7 @@ export interface Box { x: number; y: number; w: number; h: number }
 const overlap = (a: Box, b: Box) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
 export function stageGeometry(aspect: Aspect) {
   const { w, h } = DIMS[aspect]; const portrait = h > w, landscape = w > h;
-  const caption = portrait ? { x: 0.06, y: 0.74, w: 0.88, h: 0.17 } : landscape ? { x: 0.12, y: 0.8, w: 0.76, h: 0.14 } : { x: 0.06, y: 0.76, w: 0.88, h: 0.18 };
+  const caption = portrait ? { x: 0.06, y: 0.64, w: 0.88, h: 0.18 } : landscape ? { x: 0.12, y: 0.8, w: 0.76, h: 0.14 } : { x: 0.06, y: 0.76, w: 0.88, h: 0.18 };
   const title = portrait ? { x: 0.06, y: 0.07, w: 0.88, h: 0.14 } : landscape ? { x: 0.1, y: 0.05, w: 0.8, h: 0.16 } : { x: 0.06, y: 0.05, w: 0.88, h: 0.17 };
   const stage: Box = { x: 0.05, y: title.y + title.h + 0.01, w: 0.9, h: caption.y - (title.y + title.h) - 0.02 };
   return { w, h, caption, title, stage };
