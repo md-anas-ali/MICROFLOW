@@ -24,11 +24,11 @@ on:
         default: '4'
         type: string
       runner_model:
-        description: 'Try an open model on the runner first (slower, optional)'
+        description: 'Qwen3-4B draws the scene SVGs on the runner first (slower); 0 = API providers only'
         required: false
         type: choice
-        options: ['0', '1']
-        default: '0'
+        options: ['1', '0']
+        default: '1'
 
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
       STUDIO_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
       STUDIO_CATEGORY: ${{ github.event.client_payload.category || '' }}
       STUDIO_SCENES: ${{ github.event.client_payload.scenes || inputs.scenes || '7' }}
-      STUDIO_RUNNER_MODEL: ${{ github.event.client_payload.runner_model || inputs.runner_model || '0' }}
+      STUDIO_RUNNER_MODEL: ${{ github.event.client_payload.runner_model || inputs.runner_model || '1' }}
       STUDIO_OUT: ${{ github.workspace }}/output/studio
       MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
       MICROFLOW_HD: '1'
