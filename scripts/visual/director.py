@@ -1,7 +1,7 @@
 """Stage 1 - Director. script.txt -> plan.json (one entry per scene) via LLM, validated; heuristic fallback if no LLM/invalid.
 Each scene: text, mood, icons[{en, at(0-1 fraction of the sentence)}], footage_query(en), camera, gesture, keywords(bn)."""
 import json, os, re, sys
-from common import http, jsave
+from common import http, jsave, split_keys, with_keys
 SCHEMA = '{"scenes":[{"text":"<bangla sentence, unchanged>","mood":"calm|tense|happy|sad|curious","footage_query":"<2-3 english words, concrete filmable scene>","icons":[{"en":"<single english noun, e.g. phone, brain, clock>","at":0.0}],"camera":"push|pull|pan|none","gesture":"point|count|wave|thumbs_up|none","keywords":["<1-3 key bangla words from text>"]}]}'
 STORY_SCHEMA = '{"kind":"story","cast":[{"id":"rafi","name":"<bangla name>","role":"hero|friend|elder|female|child","outfit":"panjabi|saree|shirt|jacket|jersey|uniform","gender":"male|female"}],"scenes":[{"text":"<bangla sentence, unchanged>","place":"dhaka|city|road|highway|bridge|village|room|railway|airport|forest|mountain|ocean|field|historic|lab|abstract","time":"dawn|day|dusk|night","weather":"none|fog|rain|storm|snow","traffic":0,"present":["<cast ids in this shot>"],"speaker":"<cast id or narrator>","dialogue":[{"speaker":"<id>","text":"<spoken words>"}],"framing":"wide|medium|close_up","camera":"push|pull|pan|none","mood":"calm|tense|happy|sad|curious","map":null,"keywords":["<bangla key words>"]}]}'
 def llm(script, story=False):
@@ -10,14 +10,16 @@ def llm(script, story=False):
                   "যেখানে যাত্রাপথ/ম্যাপ দরকার সেখানে map দাও: {\"from\":[lon,lat],\"to\":[lon,lat],\"pins\":[{\"lon\":..,\"lat\":..,\"label\":\"...\"}]} (বাংলাদেশের মধ্যে), নইলে null। শুধু JSON, স্কিমা: " + STORY_SCHEMA + "\n\nস্ক্রিপ্ট:\n" + script)
     else: prompt = ("তুমি ভিডিও ডিরেক্টর। নিচের স্ক্রিপ্ট বাক্য ধরে ভাগ করো। প্রতি বাক্যে ঐ মুহূর্তে পর্দায় কী দেখানো উচিত সেটা ইংরেজি কিওয়ার্ডে দাও। "
               "icons: ২-৩টি, বাক্যের অর্থ অনুযায়ী ক্রমে (at = বাক্যের কত অংশে আসবে)। footage_query: বাস্তব ফুটেজ খোঁজার ২-৩ ইংরেজি শব্দ। শুধু JSON দাও, স্কিমা: " + SCHEMA + "\n\nস্ক্রিপ্ট:\n" + script)
-    if os.getenv("GROQ_API_KEY"):
-        body = {"model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"), "messages": [{"role": "user", "content": prompt}], "response_format": {"type": "json_object"}, "temperature": 0.4}
-        r = http("https://api.groq.com/openai/v1/chat/completions", {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"], "Content-Type": "application/json"}, 60, json.dumps(body).encode())
-        return json.loads(json.loads(r)["choices"][0]["message"]["content"])
-    if os.getenv("GEMINI_API_KEY"):
-        k = os.environ["GEMINI_API_KEY"]; m = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+    if split_keys(os.getenv("GROQ_API_KEY", "")):
+        try:
+            body = {"model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"), "messages": [{"role": "user", "content": prompt}], "response_format": {"type": "json_object"}, "temperature": 0.4}
+            r = with_keys("GROQ_API_KEY", lambda k: http("https://api.groq.com/openai/v1/chat/completions", {"Authorization": "Bearer " + k, "Content-Type": "application/json"}, 60, json.dumps(body).encode()))
+            return json.loads(json.loads(r)["choices"][0]["message"]["content"])
+        except Exception as e: print("groq failed, trying gemini:", type(e).__name__)
+    if split_keys(os.getenv("GEMINI_API_KEY", "")):
+        m = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
         body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4}}
-        r = http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={k}", {"Content-Type": "application/json"}, 60, json.dumps(body).encode())
+        r = with_keys("GEMINI_API_KEY", lambda k: http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={k}", {"Content-Type": "application/json"}, 60, json.dumps(body).encode()))
         return json.loads(json.loads(r)["candidates"][0]["content"]["parts"][0]["text"])
     return None
 STORY_HINT = re.compile(r"[\"“”‘’]|বলল|বলে|বললো|জিজ্ঞেস|হেসে|দাঁড়িয়ে|গলি|সেতু|রাত|ভোর|কুয়াশা|বাইক|রাস্তা")

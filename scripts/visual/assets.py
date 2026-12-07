@@ -1,7 +1,7 @@
 """Stage 3 - Visual assets. For every scene: Iconify SVG icons (permissive licences only) + Pexels portrait footage.
 Everything is cached and every failure degrades to procedural art, never to an empty frame."""
 import hashlib, json, os, re, sys, urllib.parse
-from common import http, jload, jsave
+from common import http, jload, jsave, split_keys, with_keys
 OK_LIC = {"apache 2.0", "mit", "cc0 1.0", "isc", "mpl 2.0"}
 SETS = "mdi,tabler,lucide,ph,fluent-emoji-flat,noto,twemoji,streamline-emojis"   # flat / emoji sets; licences re-checked below
 SAFE_SETS = {"mdi": 1, "tabler": 1, "lucide": 1, "ph": 1, "fluent-emoji-flat": 1, "noto": 1, "twemoji": 0, "streamline-emojis": 0}
@@ -30,9 +30,10 @@ def icon(word, cache):
     return None
 def footage(query, need, out, key):
     if os.path.exists(out) and os.path.getsize(out) > 5000: return out
-    if not key: return None
+    if not split_keys(key): return None
     try:
-        r = json.loads(http("https://api.pexels.com/videos/search?" + urllib.parse.urlencode({"query": query, "orientation": "portrait", "size": "medium", "per_page": 15}), {"Authorization": key}))
+        url = "https://api.pexels.com/videos/search?" + urllib.parse.urlencode({"query": query, "orientation": "portrait", "size": "medium", "per_page": 15})
+        r = json.loads(with_keys("PEXELS_API_KEY", lambda k: http(url, {"Authorization": k})))
         vids = sorted(r.get("videos", []), key=lambda v: (v.get("duration", 0) < need, abs(v.get("duration", 0) - need - 3)))
         for v in vids:
             fs = [x for x in v.get("video_files", []) if x.get("file_type") == "video/mp4" and 500 <= (x.get("width") or 0) <= 1100 and (x.get("height") or 0) > (x.get("width") or 0)]
