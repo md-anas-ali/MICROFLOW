@@ -10,6 +10,7 @@ Rules for this public repo:
 import base64
 import json
 import os
+import re
 import sys
 
 
@@ -45,6 +46,10 @@ def main() -> int:
         if not isinstance(v, str) or not v.strip():
             continue
         pieces.add(v.strip())
+        if not v.lstrip().startswith(("{", "[")):           # multi-key value "k1,k2,k3": mask every key on its own
+            for part in re.split(r"[,;\s]+", v):
+                if len(part.strip("\"'")) >= 8:
+                    pieces.add(part.strip("\"'"))
         for_split = [v, v.replace("\\n", "\n")]
         for block in for_split:
             for line in block.splitlines():

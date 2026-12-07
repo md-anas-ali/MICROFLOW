@@ -113,6 +113,70 @@ def http_json(url, *, method="GET", headers=None, body=None, timeout=HTTP_TIMEOU
     return json.loads(raw.decode("utf-8") or "{}")
 
 
+# ------------------------------------------------------------ multi-key pool ----
+# One secret may hold SEVERAL keys separated by comma / semicolon / space / newline (GEMINI_API_KEY = k1,k2,k3).
+# Rejected keys (401/402/403, Gemini 400 "API key not valid") are dropped for the run; rate-limited ones (429/5xx) rest.
+_KEY_DEAD: set[str] = set()
+_KEY_COOL: dict[str, float] = {}
+_KEY_STRIKES: dict[str, int] = {}
+_KEY_RR: dict[str, int] = {}
+
+
+def split_keys(raw: str) -> list[str]:
+    out: list[str] = []
+    for k in re.split(r"[,;\s]+", raw or ""):
+        k = k.strip().strip("\"'")
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def usable_keys(name: str) -> list[str]:
+    now = time.time()
+    ok = [k for k in split_keys(os.environ.get(name, "")) if k not in _KEY_DEAD and _KEY_COOL.get(k, 0) <= now]
+    if len(ok) > 1:
+        i = _KEY_RR.get(name, 0) % len(ok)
+        _KEY_RR[name] = i + 1
+        ok = ok[i:] + ok[:i]
+    return ok
+
+
+def key_failed(key: str, code: int) -> None:
+    if code in (401, 402, 403):
+        _KEY_DEAD.add(key)
+    elif code == 429 or code >= 500:
+        n = _KEY_STRIKES.get(key, 0) + 1
+        _KEY_STRIKES[key] = n
+        _KEY_COOL[key] = time.time() + min(60 * 2 ** (n - 1), 1800)
+
+
+def with_keys(name: str, fn):
+    """fn(key) with each usable key of env var `name` until one works; the last HTTPError is raised if all fail."""
+    last: Exception | None = None
+    for key in usable_keys(name):
+        try:
+            return fn(key)
+        except urllib.error.HTTPError as e:
+            if e.code == 400:
+                try:
+                    body = e.read(600).decode("utf-8", "replace").lower()
+                except Exception:  # noqa: BLE001
+                    body = ""
+                if "api key" in body or "api_key" in body:
+                    _KEY_DEAD.add(key)
+                    last = e
+                    continue
+                raise
+            if e.code in (401, 402, 403, 429) or e.code >= 500:
+                key_failed(key, e.code)
+                last = e
+                continue
+            raise
+    if last is not None:
+        raise last
+    raise PipelineError(f"no usable key left in {name} (all rejected or resting)")
+
+
 def probe_duration(path: Path) -> float:
     r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)])
     return float(r.stdout.strip())
@@ -268,7 +332,7 @@ PROVIDERS = [
 def provider_chain() -> list[dict]:
     chain = []
     for p in PROVIDERS:
-        if not env(p["key"]):
+        if not split_keys(env(p["key"])):
             continue
         model = env(f"{p['name'].upper()}_MODEL") or p["model"]
         url = p.get("url", "")
@@ -286,20 +350,19 @@ def provider_chain() -> list[dict]:
 
 
 def call_gemini(p, system, user) -> str:
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/{p['model']}:generateContent"
-           f"?key={env(p['key'])}")
+    base = f"https://generativelanguage.googleapis.com/v1beta/models/{p['model']}:generateContent?key="
     body = {"systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": user}]}],
             "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"}}
-    data = http_json(url, method="POST", body=body)
+    data = with_keys(p["key"], lambda k: http_json(base + k, method="POST", body=body))
     return data["candidates"][0]["content"]["parts"][0]["text"]
 
 
 def call_openai(p, system, user) -> str:
     body = {"model": p["model"], "temperature": 0.7, "max_tokens": 1500,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-    data = http_json(p["url"], method="POST",
-                     headers={"Authorization": "Bearer " + env(p["key"])}, body=body)
+    data = with_keys(p["key"], lambda k: http_json(p["url"], method="POST",
+                                                    headers={"Authorization": "Bearer " + k}, body=body))
     return data["choices"][0]["message"]["content"]
 
 
@@ -392,16 +455,17 @@ def generate_script(topic: str, bans: list[str]) -> dict:
 
 # ------------------------------------------------------------------ voice ----
 def tts_elevenlabs(text: str, out: Path) -> None:
-    key, voice = env("ELEVENLABS_API_KEY"), env("ELEVENLABS_VOICE_ID")
-    if not key or not voice:
+    voice = env("ELEVENLABS_VOICE_ID")
+    if not split_keys(env("ELEVENLABS_API_KEY")) or not voice:
         raise PipelineError("ElevenLabs not configured")
     body = {"text": text, "model_id": env("ELEVENLABS_MODEL", "eleven_multilingual_v2"),
             "voice_settings": {"stability": 0.45, "similarity_boost": 0.78, "style": 0.35,
                                "use_speaker_boost": True}}
     if env("ELEVENLABS_LANGUAGE"):
         body["language_code"] = env("ELEVENLABS_LANGUAGE")
-    data = http_bytes(f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=mp3_44100_128",
-                      method="POST", headers={"xi-api-key": key, "Accept": "audio/mpeg"}, body=body)
+    data = with_keys("ELEVENLABS_API_KEY", lambda key: http_bytes(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=mp3_44100_128",
+        method="POST", headers={"xi-api-key": key, "Accept": "audio/mpeg"}, body=body))
     if len(data) < 2000:
         raise PipelineError("ElevenLabs returned too little audio")
     out.write_bytes(data)
@@ -428,13 +492,13 @@ def make_voice(i: int, text: str) -> tuple[Path, str]:
 
 
 def make_sfx(i: int, prompt: str, dur: float) -> Path | None:
-    if not truthy("SFX_ENABLED", True) or not env("ELEVENLABS_API_KEY") or not prompt:
+    if not truthy("SFX_ENABLED", True) or not split_keys(env("ELEVENLABS_API_KEY")) or not prompt:
         return None
     try:
-        data = http_bytes("https://api.elevenlabs.io/v1/sound-generation?output_format=mp3_44100_128",
-                          method="POST", headers={"xi-api-key": env("ELEVENLABS_API_KEY"), "Accept": "audio/mpeg"},
-                          body={"text": prompt, "duration_seconds": max(0.5, min(dur, 8.0)),
-                                "prompt_influence": 0.3})
+        data = with_keys("ELEVENLABS_API_KEY", lambda key: http_bytes(
+            "https://api.elevenlabs.io/v1/sound-generation?output_format=mp3_44100_128",
+            method="POST", headers={"xi-api-key": key, "Accept": "audio/mpeg"},
+            body={"text": prompt, "duration_seconds": max(0.5, min(dur, 8.0)), "prompt_influence": 0.3}))
         p = WORK / f"sfx_{i}.mp3"
         p.write_bytes(data)
         return p
