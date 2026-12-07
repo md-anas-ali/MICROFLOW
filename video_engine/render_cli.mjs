@@ -88,6 +88,7 @@ async function renderOne({ mods, payloadRaw, args, outFile, aspect, tmp, serveCa
       }
       // --- assets into the Remotion public dir
       let fontFile = null; if (d.assets.font) { fontFile = "font" + path.extname(d.assets.font); fs.copyFileSync(d.assets.font, path.join(publicDir, fontFile)); }
+      if (d.assets.bgVideo) { const n = "bgv" + path.extname(d.assets.bgVideo); fs.copyFileSync(d.assets.bgVideo, path.join(publicDir, n)); p.bgVideo = n; }
       if (d.assets.image) { const n = "bg" + path.extname(d.assets.image); fs.copyFileSync(d.assets.image, path.join(publicDir, n)); p.image = n; }
       // --- bundle once per public dir (public dir differs per attempt/format, so bundle is cheap-cached by webpack in the tmp dir)
       const { bundle } = await import("@remotion/bundler"); const { renderMedia, selectComposition } = await import("@remotion/renderer");
