@@ -5,7 +5,7 @@ MacroFlow packs its API keys, encrypts them with AES-256 (openssl, pbkdf2) using
 ciphertext in the repository_dispatch payload. MF_BUNDLE_KEY itself is a GitHub repository secret that never travels.
 This script decrypts, masks every value in the log, writes a 0600 file, and prints only a count.
 """
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys
 
 
 def main() -> int:
@@ -34,6 +34,10 @@ def main() -> int:
             for line in v.splitlines():
                 if len(line.strip()) >= 8:
                     pieces.add(line.strip())
+            if not v.lstrip().startswith(("{", "[")):       # multi-key value "k1,k2,k3": mask every key on its own
+                for part in re.split(r"[,;\s]+", v):
+                    if len(part.strip("\"'")) >= 8:
+                        pieces.add(part.strip("\"'"))
     for p in sorted(pieces, key=len, reverse=True):
         print(f"::add-mask::{p}", flush=True)
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

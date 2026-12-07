@@ -25,7 +25,8 @@ import time
 import urllib.error
 from typing import Callable
 
-from .common import PipelineError, add_secret, env, env_int, http_json, log, parse_json_loose, redact
+from .common import (PipelineError, add_secret, env, env_int, has_usable_key, http_json, log, parse_json_loose, redact,
+                     split_keys, with_keys)
 
 PROVIDER_ORDER = ["google", "groq", "openrouter", "mistral", "cloudflare", "cerebras", "sambanova", "together",
                   "huggingface", "deepinfra"]
@@ -89,9 +90,9 @@ class Finder:
         return None
 
     # ------------------------------------------------------------ discovery
-    def _headers(self, p):
-        k = env(KEY_ENV[p])
-        return {"Authorization": "Bearer " + k} if k else {}
+    @staticmethod
+    def _headers(key):
+        return {"Authorization": "Bearer " + key} if key else {}
 
     def discover(self, p: str) -> list[Cand]:
         if p in self.cache:
@@ -119,11 +120,11 @@ class Finder:
         return picked
 
     def _discover(self, p):
-        if not env(KEY_ENV[p]):
+        if not split_keys(env(KEY_ENV[p])):
             return []
         override = [m.strip() for m in env(f"STUDIO_{p.upper()}_MODELS").split(",") if m.strip()]
         if p == "google":
-            d = http_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=" + env(KEY_ENV[p]), timeout=20)
+            d = with_keys(KEY_ENV[p], lambda k: http_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=" + k, timeout=20))
             ids = [m["name"].split("/", 1)[1] for m in d.get("models", [])
                    if "generateContent" in (m.get("supportedGenerationMethods") or [])]
             return self._pick_documented(p, ids, vision_ids=set(ids))   # every Gemini text model accepts images
@@ -135,7 +136,8 @@ class Finder:
             return [Cand(p, m, "documented-free-allocation(no-overage)", url=url) for m in ids]
         if p in ("huggingface", "deepinfra"):
             return [Cand(p, m, "user-named") for m in override]
-        d = http_json((env(f"STUDIO_BASE_{p.upper()}") or BASE[p]) + "/models", headers=self._headers(p), timeout=25)
+        d = with_keys(KEY_ENV[p], lambda k: http_json((env(f"STUDIO_BASE_{p.upper()}") or BASE[p]) + "/models",
+                                                       headers=self._headers(k), timeout=25))
         rows = d.get("data", d if isinstance(d, list) else [])
         if p == "openrouter":
             res = []
@@ -164,7 +166,7 @@ class Finder:
         if runner_ok and self.runner_url and not need_vision:
             q.append(Cand("runner", self.runner_label, "local-open-model", runner=True, url=self.runner_url))
         for p in PROVIDER_ORDER:
-            if p in self.blocked_provider:
+            if p in self.blocked_provider or not has_usable_key(KEY_ENV[p]):
                 continue
             for c in self.discover(p):
                 if need_vision and not c.vision:
@@ -181,18 +183,22 @@ class Finder:
             body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
                     "generationConfig": {"temperature": 0.6, "maxOutputTokens": max_tokens,
                                          **({"responseMimeType": "application/json"} if json_mode else {})}}
-            d = http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{c.model}:generateContent?key={env(KEY_ENV['google'])}",
-                          method="POST", body=body, timeout=timeout)
+            d = with_keys(KEY_ENV["google"], lambda k: http_json(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{c.model}:generateContent?key={k}",
+                method="POST", body=body, timeout=timeout))
             return d["candidates"][0]["content"]["parts"][0]["text"]
         base = c.url or env(f"STUDIO_BASE_{c.provider.upper()}") or BASE[c.provider]
         content = user if not images else [{"type": "text", "text": user}] + [
             {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b).decode()}} for b in images]
         body = {"model": c.model, "temperature": 0.6, "max_tokens": max_tokens,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
-        hdr = {} if c.runner else self._headers(c.provider)
-        if c.provider == "openrouter":
-            hdr["X-Title"] = "microflow-studio"
-        d = http_json(base.rstrip("/") + "/chat/completions", method="POST", headers=hdr, body=body, timeout=timeout)
+        extra = {"X-Title": "microflow-studio"} if c.provider == "openrouter" else {}
+        url = base.rstrip("/") + "/chat/completions"
+        if c.runner:
+            d = http_json(url, method="POST", headers=extra, body=body, timeout=timeout)
+        else:
+            d = with_keys(KEY_ENV[c.provider], lambda k: http_json(
+                url, method="POST", headers={**self._headers(k), **extra}, body=body, timeout=timeout))
         txt = d["choices"][0]["message"]["content"]
         if not txt or not str(txt).strip():
             raise ValueError("empty answer")
@@ -239,8 +245,8 @@ class Finder:
         if code in (401, 403):
             if c.runner:
                 self.blocked_model.add(c.key)
-            else:
-                self.blocked_provider[c.provider] = f"HTTP {code}"
+            # cloud providers: every key was tried and the rejected ones are dropped by the key pool;
+            # queue() skips the provider once no usable key is left, so nothing to block here
         elif code in (402, 404):
             self.blocked_model.add(c.key)         # 402 = would be billed: never retry this model
         elif code == 429:

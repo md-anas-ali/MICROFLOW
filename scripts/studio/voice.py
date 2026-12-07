@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import PipelineError, env, http_json, log, truthy
+from .common import PipelineError, env, http_json, log, split_keys, truthy, with_keys
 
 
 def _pcm_to_wav(pcm: bytes, out: Path, rate=24000):
@@ -20,9 +20,12 @@ def _pcm_to_wav(pcm: bytes, out: Path, rate=24000):
 
 
 def tts_gemini(text: str, out: Path) -> dict:
-    key = env("GEMINI_API_KEY")
-    if not key:
+    if not split_keys(env("GEMINI_API_KEY")):
         raise PipelineError("no GEMINI_API_KEY")
+    return with_keys("GEMINI_API_KEY", lambda key: _tts_gemini_with(key, text, out))
+
+
+def _tts_gemini_with(key: str, text: str, out: Path) -> dict:
     models = http_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=" + key, timeout=20).get("models", [])
     cands = sorted(m["name"].split("/", 1)[1] for m in models
                    if "tts" in m["name"] and "flash" in m["name"] and "pro" not in m["name"]
@@ -61,12 +64,13 @@ def tts_edge(text: str, out: Path) -> dict:
 
 def tts_elevenlabs(text: str, out: Path) -> dict:
     from .common import http_bytes
-    key, voice = env("ELEVENLABS_API_KEY"), env("ELEVENLABS_VOICE_ID")
-    if not (truthy("STUDIO_ALLOW_ELEVENLABS") and key and voice):
+    voice = env("ELEVENLABS_VOICE_ID")
+    if not (truthy("STUDIO_ALLOW_ELEVENLABS") and split_keys(env("ELEVENLABS_API_KEY")) and voice):
         raise PipelineError("ElevenLabs not enabled")
-    data = http_bytes(f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=mp3_44100_128", method="POST",
-                      headers={"xi-api-key": key, "Accept": "audio/mpeg"},
-                      body={"text": text, "model_id": env("ELEVENLABS_MODEL", "eleven_multilingual_v2")})
+    data = with_keys("ELEVENLABS_API_KEY", lambda key: http_bytes(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=mp3_44100_128", method="POST",
+        headers={"xi-api-key": key, "Accept": "audio/mpeg"},
+        body={"text": text, "model_id": env("ELEVENLABS_MODEL", "eleven_multilingual_v2")}))
     out.write_bytes(data)
     return {"source": "elevenlabs(free-tier)", "words": []}
 

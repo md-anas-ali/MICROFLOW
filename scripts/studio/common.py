@@ -31,12 +31,87 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+# ------------------------------------------------------------ multi-key pool ----
+# One secret may hold SEVERAL keys, separated by comma, semicolon, space or newline:
+#     GEMINI_API_KEY = key1,key2,key3
+# Keys are used in rotation. A key that is rejected (401/402/403, or 400 "API key not valid") is dropped for the rest
+# of the run; a key that is rate-limited (429) or hits a server error (5xx) rests for a while, then comes back.
+_KEY_DEAD: set[str] = set()
+_KEY_COOL: dict[str, float] = {}
+_KEY_STRIKES: dict[str, int] = {}
+_KEY_RR: dict[str, int] = {}
+
+
+def split_keys(raw: str) -> list[str]:
+    """'k1, k2\nk3' -> ['k1','k2','k3'] (order kept, duplicates and quotes removed)."""
+    out: list[str] = []
+    for k in re.split(r"[,;\s]+", raw or ""):
+        k = k.strip().strip("\"'")
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def has_usable_key(name: str) -> bool:
+    now = time.time()
+    return any(k not in _KEY_DEAD and _KEY_COOL.get(k, 0) <= now for k in split_keys(os.environ.get(name, "")))
+
+
+def usable_keys(name: str) -> list[str]:
+    """Keys of env var `name` that may be used right now, rotated so that load is spread across them."""
+    now = time.time()
+    ok = [k for k in split_keys(os.environ.get(name, "")) if k not in _KEY_DEAD and _KEY_COOL.get(k, 0) <= now]
+    if len(ok) > 1:
+        i = _KEY_RR.get(name, 0) % len(ok)
+        _KEY_RR[name] = i + 1
+        ok = ok[i:] + ok[:i]
+    return ok
+
+
+def key_failed(key: str, code: int) -> None:
+    if code in (401, 402, 403):
+        _KEY_DEAD.add(key)
+    elif code == 429 or code >= 500:
+        n = _KEY_STRIKES.get(key, 0) + 1
+        _KEY_STRIKES[key] = n
+        _KEY_COOL[key] = time.time() + min(60 * 2 ** (n - 1), 1800)   # 1, 2, 4 ... max 30 minutes
+
+
+def with_keys(name: str, fn):
+    """Call fn(key) with each usable key of env var `name` until one works.
+    HTTP 401/402/403/429/5xx (and Gemini's 400 'API key not valid') move on to the next key; any other error is raised.
+    When every key failed, the last HTTPError is raised so existing `except HTTPError` handlers keep working."""
+    last: Exception | None = None
+    for key in usable_keys(name):
+        try:
+            return fn(key)
+        except urllib.error.HTTPError as e:
+            if e.code == 400:
+                try:
+                    body = e.read(600).decode("utf-8", "replace").lower()
+                except Exception:  # noqa: BLE001
+                    body = ""
+                if "api key" in body or "api_key" in body:
+                    _KEY_DEAD.add(key)
+                    last = e
+                    continue
+                raise
+            if e.code in (401, 402, 403, 429) or e.code >= 500:
+                key_failed(key, e.code)
+                last = e
+                continue
+            raise
+    if last is not None:
+        raise last
+    raise PipelineError(f"no usable key left in {name} (all rejected or resting)")
+
+
 def register_secrets_from_env() -> int:
     """Remember every secret-looking env value so log() can scrub it (values are never printed)."""
     n = 0
     for k, v in os.environ.items():
         if v and len(v) >= 8 and any(h in k.upper() for h in SECRET_HINTS):
-            _secret_values.add(v)
+            add_secret(v)
             n += 1
     return n
 
@@ -44,6 +119,10 @@ def register_secrets_from_env() -> int:
 def add_secret(v: str) -> None:
     if v and len(v) >= 8:
         _secret_values.add(v)
+        if not v.lstrip().startswith(("{", "[")):          # multi-key value: mask each key on its own too
+            for k in split_keys(v):
+                if len(k) >= 8:
+                    _secret_values.add(k)
 
 
 def redact(text) -> str:
