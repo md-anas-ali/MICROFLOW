@@ -5,9 +5,9 @@
 set -euo pipefail
 KEY="${1:?gemma|qwen14|qwen8}"; REPO="${2:-${GITHUB_REPOSITORY:?owner/repo}}"; TAG="${3:-models-v1}"
 case "$KEY" in
-  gemma)  HF="ggml-org/gemma-3-12b-it-GGUF"; FILE="gemma-3-12b-it-Q4_K_M.gguf" ;;
-  qwen14) HF="Qwen/Qwen3-14B-GGUF";          FILE="Qwen3-14B-Q4_K_M.gguf" ;;
-  qwen8)  HF="Qwen/Qwen3-8B-GGUF";           FILE="Qwen3-8B-Q4_K_M.gguf" ;;
+  gemma)  HF="ggml-org/gemma-3-4b-it-GGUF"; FILE="gemma-3-4b-it-Q4_K_M.gguf" ;;   # Bangla script + dialogue
+  qwen14) HF="Qwen/Qwen3-8B-GGUF";          FILE="Qwen3-8B-Q4_K_M.gguf" ;;        # storyboard + visual planning (key kept for compatibility)
+  qwen8)  HF="Qwen/Qwen3-4B-GGUF";          FILE="Qwen3-4B-Q4_K_M.gguf" ;;        # SVG + animation code (key kept for compatibility)
   *) echo "unknown model $KEY"; exit 2 ;;
 esac
 PART=1900000000   # bytes; GitHub's limit is 2 GiB = 2147483648 per file
