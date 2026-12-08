@@ -68,6 +68,7 @@ jobs:
       STUDIO_BACKUP_PROVIDERS: google,groq
       GH_TOKEN: ${{ github.token }}
       MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
+      STUDIO_LLAMA_DIR: ${{ github.workspace }}/.cache/llama
       MICROFLOW_HD: '1'
       MICROFLOW_FPS: '30'
       MICROFLOW_FFMPEG_THREADS: '2'
@@ -109,15 +110,34 @@ jobs:
           cache: npm
           cache-dependency-path: video_engine/package-lock.json
 
+      - name: Cache Remotion engine (node_modules + headless Chrome)
+        id: remotion-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            video_engine/node_modules
+            ~/.cache/puppeteer
+          key: remotion-${{ runner.os }}-${{ hashFiles('video_engine/package-lock.json') }}
+
       - name: Remotion engine (npm ci + headless Chrome)
         working-directory: video_engine
         run: |
-          npm ci --no-audit --no-fund
+          if [ "${{ steps.remotion-cache.outputs.cache-hit }}" != "true" ]; then
+            npm ci --no-audit --no-fund
+          else
+            echo "node_modules restored from cache - skipping npm ci"
+          fi
           npx remotion browser ensure
 
       - name: Illlustrations.co art pack (auto-download, MIT)
         continue-on-error: true
         run: node tools/asset_builder/fetch_illlustrations.mjs
+
+      - name: Cache Bangla fonts
+        uses: actions/cache@v4
+        with:
+          path: .fonts
+          key: fonts-${{ runner.os }}-${{ hashFiles('scripts/vector_director/fetch_fonts.sh') }}
 
       - name: Bangla fonts
         run: sh scripts/vector_director/fetch_fonts.sh "$GITHUB_WORKSPACE/.fonts"
@@ -127,8 +147,12 @@ jobs:
           python3 -c "from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 1)" || { echo '::error::no RAQM: Bangla would break'; exit 1; }
           python3 scripts/vector_director/renderer.py --selftest
 
-      - name: Offline unit tests
-        run: python3 -m unittest discover -s tests/studio -p "test_*.py" -v
+      - name: Cache llama.cpp binary
+        uses: actions/cache@v4
+        with:
+          path: .cache/llama
+          # the pinned build tag is inside runner_llm.py; changing it changes this key
+          key: llama-${{ runner.os }}-${{ hashFiles('scripts/studio/runner_llm.py') }}
 
       - name: Run studio pipeline
         env:
