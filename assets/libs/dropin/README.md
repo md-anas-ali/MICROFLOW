@@ -1,9 +1,13 @@
-# Drop-in art packs (e.g. Illlustrations.co)
+# Drop-in art packs
 
-Illlustrations.co has no scriptable, stable download URL, so it cannot be fetched automatically. To use it (Modern mode):
-1. Download the free SVG pack yourself from https://illlustrations.co and read its licence.
-2. Put the `.svg` files in `assets/libs/dropin/illlustrations/` and add `pack.json` next to them:
-   `{"name": "Illlustrations", "author": "Vijay Verma", "license": "<what the site says>", "source": "https://illlustrations.co", "credit_required": true, "kind": "scene"}`
-3. Commit. The pipeline picks them up automatically (scripts with <script>, event handlers or external images are skipped) and
-   adds a credit line to the video description when `credit_required` is true.
-Without a pack, Modern mode simply uses Humaaans + Lucide.
+## Illlustrations.co (automatic)
+The pack (MIT, by Vijay Verma, repo `realvjy/illlustrations`) is downloaded for you into `assets/libs/dropin/illlustrations/`:
+- by `node tools/asset_builder/fetch_illlustrations.mjs` (add `--force` to refresh),
+- by `node tools/asset_builder/build.mjs` (runs it at the end),
+- by the `studio-video.yml` workflow (a step before "Bangla fonts"; skipped when the files already exist).
+
+`pack.json` (`credit_required: true`) and `LICENSE.txt` are written next to the SVGs, so the credit line is added to the video description automatically.
+
+## Other packs
+Put `.svg` files in `assets/libs/dropin/<pack>/` with a `pack.json` like `{"name","author","license","source","credit_required","kind":"scene"}`.
+Files with `<script>`, event handlers or external images are skipped.
