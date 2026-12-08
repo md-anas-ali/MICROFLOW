@@ -26,6 +26,16 @@ SHA256 = "a7e6cc16d423fc88c204a8d8e646c1d11b1d0de9ec4a56942f6c02936e9bf09c"
 MODEL_MIN, MODEL_MAX = 2_000_000_000, 3_300_000_000   # Qwen3-4B Q4_K_M is about 2.5 GB
 
 
+def llama_home(workdir: Path) -> Path:
+    """Folder for the llama.cpp archive + extracted binaries.
+    studio.py wipes `workdir` on every run, so the binary lives in a SEPARATE folder that the workflow keeps in
+    actions/cache (STUDIO_LLAMA_DIR). Without the env var it falls back to workdir (old behaviour)."""
+    d = env("STUDIO_LLAMA_DIR")
+    p = Path(d) if d else workdir
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def _download(url: str, dest: Path, timeout: int) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "microflow-studio"})
@@ -63,18 +73,24 @@ def start(workdir: Path) -> tuple[subprocess.Popen, str, str] | None:
     repo = env("STUDIO_RUNNER_REPO", "Qwen/Qwen3-4B-GGUF")
     fname = env("STUDIO_RUNNER_FILE", "Qwen3-4B-Q4_K_M.gguf")
     try:
-        arc = workdir / ARCHIVE
-        if not arc.exists():
-            log("runner", f"downloading llama.cpp {TAG}")
-            _download(URL, arc, 300)
-        if _sha(arc) != SHA256:
-            arc.unlink(missing_ok=True)
-            raise RuntimeError("llama.cpp archive hash mismatch")
-        bindir = workdir / "llama"
-        bindir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(arc, "r:gz") as t:
-            _safe_extract(t, bindir)
-        server = next(bindir.rglob("llama-server"))
+        home = llama_home(workdir)
+        bindir = home / f"llama-{TAG}"          # tag in the name: a new TAG never reuses a stale cache
+        server = next(bindir.rglob("llama-server"), None) if bindir.exists() else None
+        if server is None:
+            arc = home / ARCHIVE
+            if not arc.exists():
+                log("runner", f"downloading llama.cpp {TAG}")
+                _download(URL, arc, 300)
+            if _sha(arc) != SHA256:
+                arc.unlink(missing_ok=True)
+                raise RuntimeError("llama.cpp archive hash mismatch")
+            bindir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(arc, "r:gz") as t:
+                _safe_extract(t, bindir)
+            arc.unlink(missing_ok=True)          # keep the cache small: only the extracted binaries stay
+            server = next(bindir.rglob("llama-server"))
+        else:
+            log("runner", f"llama.cpp {TAG} found in cache - no download")
         server.chmod(0o755)
         model = workdir / fname
         if not model.exists():
