@@ -115,6 +115,10 @@ jobs:
           npm ci --no-audit --no-fund
           npx remotion browser ensure
 
+      - name: Illlustrations.co art pack (auto-download, MIT)
+        continue-on-error: true
+        run: node tools/asset_builder/fetch_illlustrations.mjs
+
       - name: Bangla fonts
         run: sh scripts/vector_director/fetch_fonts.sh "$GITHUB_WORKSPACE/.fonts"
 
