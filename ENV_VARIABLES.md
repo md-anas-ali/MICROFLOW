@@ -27,3 +27,16 @@
 `STUDIO_RUNNER_MODEL` (0; `1` = runner-এ open model আগে চেষ্টা), `STUDIO_RUNNER_REPO` / `STUDIO_RUNNER_FILE` (GGUF মডেল বদলাতে),
 `STUDIO_<PROVIDER>_MODELS` (যেমন `STUDIO_GROQ_MODELS`, কমা দিয়ে মডেল নিজে ঠিক করতে), `STUDIO_ALLOW_ELEVENLABS` (0; `1` দিলে ElevenLabs free tier শেষ ভরসা),
 `GEMINI_TTS_VOICE` (Kore), `EDGE_TTS_VOICE` (bn-BD-PradeepNeural), `STUDIO_WORDS_MIN` / `STUDIO_WORDS_MAX`, `MICROFLOW_STUDIO_TIMEOUT` (6600 সেকেন্ড)।
+
+
+## Library pipeline (3 local models, two modes)
+| Variable | Default | Meaning |
+|---|---|---|
+| `MICROFLOW_VIDEO_MODE` / `STUDIO_VIDEO_MODE` | `storybook` | `storybook`, `modern` or `legacy` (old pipeline) |
+| `STUDIO_LOCAL_MODELS` | `1` | `0` = skip local models, use Gemini/Groq only |
+| `STUDIO_MODELS_TAG` / `STUDIO_MODELS_REPO` | `models-v1` / current repo | where the model parts live |
+| `STUDIO_BACKUP_PROVIDERS` | `google,groq` | the only cloud providers used as backup |
+| `STUDIO_STAGE_MIN_GEMMA` / `_QWEN14` / `_QWEN8` | 60 / 60 / 150 | minutes a local model may work before its stage moves to the backup |
+| `STUDIO_LOCAL_MAX_TOKENS`, `STUDIO_LOCAL_CTX`, `STUDIO_LOCAL_THREADS` | 4500 / per model / all CPUs | speed knobs |
+| `STUDIO_MODEL_HF_FALLBACK` | `1` | if the release copy is missing, download from Hugging Face |
+| `STUDIO_DRAFT` | off | `1` = half-size render for a quick look |
