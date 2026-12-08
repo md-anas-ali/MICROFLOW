@@ -7,9 +7,9 @@ GitHub-এর নিজের সার্ভারই Hugging Face থেকে
    - tag: `models-v1` (বদলাতে চাইলে পরে `STUDIO_MODELS_TAG` variable-ও বদলাবেন)
    - models: `all three` → **Run workflow**
 3. তিনটি মডেল একটার পর একটা তোলা হয় (মোট আনুমানিক ৩০–৯০ মিনিট)। শেষে repo → **Releases → models-v1**-এ দেখবেন:
-   - `gemma-3-12b-it-Q4_K_M.gguf.part000 … part003` + `.manifest.json`
-   - `Qwen3-14B-Q4_K_M.gguf.part000 … part004` + `.manifest.json`
+   - `gemma-3-4b-it-Q4_K_M.gguf.part000 … part001` + `.manifest.json`
    - `Qwen3-8B-Q4_K_M.gguf.part000 … part002` + `.manifest.json`
+   - `Qwen3-4B-Q4_K_M.gguf.part000 … part001` + `.manifest.json`
    প্রতিটি অংশ ১.৯ GB (২ GB-এর নিচে)। রানের সময় পাইপলাইন নিজেই অংশগুলো নামায়, SHA-256 মিলিয়ে জোড়া লাগায় (merge) এবং জোড়া লাগানো প্রতিটি অংশ সাথে সাথে মুছে ফেলে (ডিস্ক বাঁচাতে)।
 4. নিজের কম্পিউটার থেকে করতে চাইলে: `gh auth login` করে `bash scripts/models/upload_models.sh gemma owner/repo` (তারপর `qwen14`, `qwen8`)।
 
