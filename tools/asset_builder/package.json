@@ -1,0 +1,17 @@
+{
+  "name": "microflow-asset-builder",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ONE-TIME generator. Turns pinned open-source illustration packages into static, vendored SVG files under assets/libs/. The video pipeline reads only those files (no runtime dependency on these old packages).",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {
+    "@dicebear/core": "9.4.2",
+    "@dicebear/open-peeps": "9.4.2",
+    "lucide-react": "0.460.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-humaaans": "1.0.1",
+    "react-open-doodles": "1.0.5"
+  }
+}
