@@ -1,11 +1,12 @@
 name: Studio Video (all-in-one AI video)
 
-# Builds the WHOLE video on a GitHub runner: research, script, storyboard, AI-written art, voice, lip-sync,
-# sound effects, render, QC with bounded scene regeneration, music, mix, thumbnail.
+# Whole video on a GitHub runner with 3 LOCAL open models (llama.cpp, GGUF Q4_K_M, kept in YOUR Releases):
+#   Gemma-3-12B  script + dialogue  ->  Qwen3-14B  storyboard / camera / SFX plan  ->  Qwen3-8B  scene programs
+# Models load ONE AT A TIME (the previous one is fully unloaded). Free Gemini / Groq are only the backup.
 # Triggers:
 #   * repository_dispatch "studio_video"  - sent by MacroFlow (keys arrive ENCRYPTED in client_payload.bundle)
-#   * workflow_dispatch                   - manual test; keys come from repository secrets (Settings > Secrets > Actions)
-# Only free providers are used. No paid service is called.
+#   * workflow_dispatch                   - manual test; keys come from repository secrets
+# First run the workflow "Upload models to Releases" once (see STUDIO_MODELS_BN.md).
 
 run-name: studio ${{ github.event.client_payload.job_id || inputs.topic || 'manual' }}
 
@@ -18,17 +19,29 @@ on:
         description: 'Topic (Bangla or English)'
         required: true
         type: string
+      video_mode:
+        description: 'Video mode: storybook = Open Peeps/Open Doodles + paper texture; modern = Humaaans/Lucide + bubbles, maps, charts; legacy = old pipeline'
+        required: false
+        type: choice
+        options: ['storybook', 'modern', 'legacy']
+        default: 'storybook'
       scenes:
-        description: 'Number of scenes (4 = ~25-30 s test, 7 = ~50 s)'
+        description: 'Number of scenes (4 = test, 7 = ~50 s)'
         required: false
         default: '4'
         type: string
-      runner_model:
-        description: 'Qwen3-4B draws the scene SVGs on the runner first (slower); 0 = API providers only'
+      local_models:
+        description: '1 = the 3 local models (slow on CPU, free); 0 = Gemini/Groq only'
         required: false
         type: choice
         options: ['1', '0']
         default: '1'
+      draft:
+        description: '1 = half-size fast render (check the look first)'
+        required: false
+        type: choice
+        options: ['0', '1']
+        default: '0'
 
 permissions:
   contents: read
@@ -40,32 +53,34 @@ concurrency:
 jobs:
   produce:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     env:
       STUDIO_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
       STUDIO_CATEGORY: ${{ github.event.client_payload.category || '' }}
       STUDIO_SCENES: ${{ github.event.client_payload.scenes || inputs.scenes || '7' }}
-      STUDIO_RUNNER_MODEL: ${{ github.event.client_payload.runner_model || inputs.runner_model || '1' }}
+      STUDIO_VIDEO_MODE: ${{ github.event.client_payload.video_mode || inputs.video_mode || 'storybook' }}
+      STUDIO_LOCAL_MODELS: ${{ github.event.client_payload.local_models || inputs.local_models || '1' }}
+      STUDIO_DRAFT: ${{ inputs.draft == '1' && '1' || '' }}
+      STUDIO_RUNNER_MODEL: ${{ github.event.client_payload.runner_model || '0' }}
       STUDIO_OUT: ${{ github.workspace }}/output/studio
+      STUDIO_MODELS_REPO: ${{ github.repository }}
+      STUDIO_MODELS_TAG: ${{ vars.STUDIO_MODELS_TAG || 'models-v1' }}
+      STUDIO_BACKUP_PROVIDERS: google,groq
+      GH_TOKEN: ${{ github.token }}
       MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
       MICROFLOW_HD: '1'
       MICROFLOW_FPS: '30'
       MICROFLOW_FFMPEG_THREADS: '2'
       PYTHONUNBUFFERED: '1'
-      # repository secrets (used for manual runs; for MacroFlow runs the encrypted bundle fills what is empty)
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
-      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
-      TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      DEEPINFRA_API_KEY: ${{ secrets.DEEPINFRA_API_KEY }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Free disk space (models are big)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h / | tail -1; free -g | sed -n 2p; nproc
 
       - name: Decrypt key bundle (values masked, never printed)
         env:
@@ -87,6 +102,18 @@ jobs:
 
       - name: Python packages
         run: pip install -r scripts/requirements-pipeline.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: video_engine/package-lock.json
+
+      - name: Remotion engine (npm ci + headless Chrome)
+        working-directory: video_engine
+        run: |
+          npm ci --no-audit --no-fund
+          npx remotion browser ensure
 
       - name: Bangla fonts
         run: sh scripts/vector_director/fetch_fonts.sh "$GITHUB_WORKSPACE/.fonts"
