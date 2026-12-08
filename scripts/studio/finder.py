@@ -54,9 +54,10 @@ LIVE_PRICE_PROVIDERS = {"openrouter", "together", "sambanova"}
 
 
 class Cand:
-    def __init__(self, provider, model, evidence, vision=False, runner=False, url=None):
+    def __init__(self, provider, model, evidence, vision=False, runner=False, url=None, qwen=True, timeout=0, max_tokens=0):
         self.provider, self.model, self.evidence = provider, model, evidence
         self.vision, self.runner, self.url = vision, runner, url
+        self.qwen, self.timeout, self.max_tokens = qwen, timeout, max_tokens
 
     @property
     def key(self):
@@ -74,11 +75,28 @@ class Finder:
         self.usage: dict[str, int] = {}
         self.runner_url = runner_url
         self.runner_label = runner_label
+        self.runner_qwen = True                   # Qwen3 needs /no_think; Gemma must not get it
+        self.runner_timeout = 0                   # seconds per completion on the runner (0 = STUDIO_RUNNER_TIMEOUT)
+        self.runner_deadline = 0.0                # epoch seconds; after it the local model is skipped for this stage
+        self.runner_tokens = 0                    # per-answer token cap for the runner (0 = STUDIO_RUNNER_MAX_TOKENS)
         self.runner_fails = 0                     # runner answers that failed (timeout / bad SVG / bad JSON)
         self.runner_max_fails = env_int("STUDIO_RUNNER_MAX_FAILS", 4)
+        allowed = [x.strip() for x in env("STUDIO_BACKUP_PROVIDERS").split(",") if x.strip()]
+        self.providers = [p for p in PROVIDER_ORDER if not allowed or p in allowed]
         self.history: list[dict] = []
         for p, k in KEY_ENV.items():
             add_secret(env(k))
+
+    # ------------------------------------------------------- local model slot
+    def set_runner(self, url: str, label: str, *, qwen: bool, timeout: int = 0, max_tokens: int = 0, stage_minutes: int = 0):
+        """Point the local-model slot at the model that is loaded right now (the previous one is already unloaded)."""
+        self.runner_url, self.runner_label, self.runner_qwen = url, label, qwen
+        self.runner_timeout, self.runner_tokens = timeout, max_tokens
+        self.runner_deadline = time.time() + stage_minutes * 60 if stage_minutes else 0.0
+        self.runner_fails = 0
+
+    def clear_runner(self):
+        self.runner_url, self.runner_deadline = None, 0.0
 
     # ---------------------------------------------------------------- guard
     @staticmethod
@@ -165,9 +183,11 @@ class Finder:
     # ---------------------------------------------------------------- queue
     def queue(self, need_vision=False, runner_ok=False) -> list[Cand]:
         q: list[Cand] = []
-        if runner_ok and self.runner_url and not need_vision and self.runner_fails < self.runner_max_fails:
-            q.append(Cand("runner", self.runner_label, "local-open-model", runner=True, url=self.runner_url))
-        for p in PROVIDER_ORDER:
+        in_time = not self.runner_deadline or time.time() < self.runner_deadline
+        if runner_ok and self.runner_url and not need_vision and self.runner_fails < self.runner_max_fails and in_time:
+            q.append(Cand("runner", self.runner_label, "local-open-model", runner=True, url=self.runner_url,
+                          qwen=self.runner_qwen, timeout=self.runner_timeout, max_tokens=self.runner_tokens))
+        for p in self.providers:
             if p in self.blocked_provider or not has_usable_key(KEY_ENV[p]):
                 continue
             for c in self.discover(p):
@@ -198,13 +218,16 @@ class Finder:
         url = base.rstrip("/") + "/chat/completions"
         if c.runner:
             # Qwen3 on a CPU: no thinking mode, a hard cap on tokens, and a long timeout (150 s is far too short)
-            body["messages"][1]["content"] = (content if isinstance(content, str) else str(content)) + "\n/no_think"
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-            body["max_tokens"] = min(max_tokens, env_int("STUDIO_RUNNER_MAX_TOKENS", 3500))
-            body["top_p"], body["top_k"] = 0.8, 20
+            if c.qwen:
+                body["messages"][1]["content"] = (content if isinstance(content, str) else str(content)) + "\n/no_think"
+                body["chat_template_kwargs"] = {"enable_thinking": False}
+                body["top_p"], body["top_k"] = 0.8, 20
+            else:
+                body["top_p"], body["top_k"] = 0.95, 64          # Gemma 3 recommended sampling
+            body["max_tokens"] = min(max_tokens, c.max_tokens or env_int("STUDIO_RUNNER_MAX_TOKENS", 3500))
             if json_mode:
                 body["response_format"] = {"type": "json_object"}
-            d = http_json(url, method="POST", headers=extra, body=body, timeout=max(timeout, env_int("STUDIO_RUNNER_TIMEOUT", 900)))
+            d = http_json(url, method="POST", headers=extra, body=body, timeout=max(timeout, c.timeout or env_int("STUDIO_RUNNER_TIMEOUT", 900)))
         else:
             d = with_keys(KEY_ENV[c.provider], lambda k: http_json(
                 url, method="POST", headers={**self._headers(k), **extra}, body=body, timeout=timeout))

@@ -308,11 +308,16 @@ def main(argv=None):
     ap.add_argument("--category", default=env("STUDIO_CATEGORY", ""))
     ap.add_argument("--scenes", type=int, default=env_int("STUDIO_SCENES", 7))
     ap.add_argument("--out", default=env("STUDIO_OUT", "output/studio"))
+    ap.add_argument("--mode", default=env("STUDIO_VIDEO_MODE", ""), help="storybook | modern (library pipeline with the 3 local models); empty = legacy pipeline")
     ap.add_argument("--no-qc", action="store_true")
     ap.add_argument("--use-say", action="store_true", default=truthy("STUDIO_USE_SAY", True))
     a = ap.parse_args(argv)
     if not a.topic:
         raise SystemExit("topic is required (--topic or STUDIO_TOPIC)")
+    if a.mode.strip() and a.mode.strip().lower() not in ("legacy", "0", "off"):
+        from studio import library_pipeline, modes
+        a.mode = modes.resolve(a.mode)
+        return library_pipeline.run(a)
     for b in ("ffmpeg", "ffprobe"):
         if not shutil.which(b):
             raise SystemExit(f"{b} not found")

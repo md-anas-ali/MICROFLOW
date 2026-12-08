@@ -94,11 +94,13 @@ def main():
         die(2, "empty topic")
     enc, names = encrypt_bundle(key)
     job = "mf" + time.strftime("%y%m%d%H%M%S") + secrets.token_hex(2)
+    mode = os.environ.get("MICROFLOW_VIDEO_MODE", os.environ.get("STUDIO_VIDEO_MODE", "storybook")).strip().lower()[:24]
     payload = {"job_id": job, "topic": topic, "category": a.category[:120], "scenes": str(a.scenes), "bundle": enc,
-               "runner_model": os.environ.get("STUDIO_RUNNER_MODEL", "0")}
+               "runner_model": os.environ.get("STUDIO_RUNNER_MODEL", "0"), "video_mode": mode,
+               "local_models": os.environ.get("STUDIO_LOCAL_MODELS", "1")}
     if len(json.dumps(payload)) > 60000:
         die(2, "payload too large")
-    log(f"sending {len(names)} encrypted value(s) ({', '.join(n.split('_')[0] for n in names)}); dispatching {job}")
+    log(f"sending {len(names)} encrypted value(s) ({', '.join(n.split('_')[0] for n in names)}); dispatching {job} (video_mode={mode})")
     gh("POST", f"/repos/{repo}/dispatches", token, {"event_type": "studio_video", "client_payload": payload})
     t0, run = time.time(), None
     while time.time() - t0 < a.timeout:
