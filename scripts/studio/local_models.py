@@ -209,19 +209,24 @@ def _check_size(spec: ModelSpec, dest: Path, want: int | None) -> Path:
 
 # ------------------------------------------------------------------ runtime ----
 def ensure_llama(workdir: Path) -> Path:
-    arc = workdir / R.ARCHIVE
-    if not arc.exists():
-        log("models", f"downloading llama.cpp {R.TAG}")
-        R._download(R.URL, arc, 300)
-    if R._sha(arc) != R.SHA256:
-        arc.unlink(missing_ok=True)
-        raise ModelUnavailable("llama.cpp archive hash mismatch")
-    bindir = workdir / "llama"
-    if not any(bindir.rglob("llama-server")) if bindir.exists() else True:
+    home = R.llama_home(workdir)                 # cached folder (STUDIO_LLAMA_DIR) survives the work-dir wipe
+    bindir = home / f"llama-{R.TAG}"
+    server = next(bindir.rglob("llama-server"), None) if bindir.exists() else None
+    if server is None:
+        arc = home / R.ARCHIVE
+        if not arc.exists():
+            log("models", f"downloading llama.cpp {R.TAG}")
+            R._download(R.URL, arc, 300)
+        if R._sha(arc) != R.SHA256:
+            arc.unlink(missing_ok=True)
+            raise ModelUnavailable("llama.cpp archive hash mismatch")
         bindir.mkdir(parents=True, exist_ok=True)
         with tarfile.open(arc, "r:gz") as t:
             R._safe_extract(t, bindir)
-    server = next(bindir.rglob("llama-server"))
+        arc.unlink(missing_ok=True)
+        server = next(bindir.rglob("llama-server"))
+    else:
+        log("models", f"llama.cpp {R.TAG} found in cache - no download")
     server.chmod(0o755)
     return server
 
