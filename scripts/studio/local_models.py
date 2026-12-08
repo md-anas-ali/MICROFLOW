@@ -1,8 +1,11 @@
 """The 3 local open models (GGUF Q4_K_M) kept in YOUR GitHub Releases and run with llama.cpp on the Actions runner.
 
-  gemma   Gemma-3-12B-it   Bangla script + character dialogue
-  qwen14  Qwen3-14B        storyboard, scene split, camera zoom, SFX plan
-  qwen8   Qwen3-8B         scene programs (SVG + Remotion animation, composed from the ready-made libraries)
+  gemma   Gemma-3-4B-it    Bangla script + character dialogue
+  qwen14  Qwen3-8B         storyboard, scene split, camera zoom, SFX plan / visual planning
+  qwen8   Qwen3-4B         scene programs (SVG + Remotion animation, composed from the ready-made libraries)
+
+(The keys "gemma" / "qwen14" / "qwen8" are kept unchanged on purpose: the pipeline, the workflows and the upload
+ script refer to the model by these keys. Only the model behind each key was swapped for a smaller, CPU-faster one.)
 
 Release layout (created by .github/workflows/upload-models.yml or scripts/models/upload_models.sh):
   tag STUDIO_MODELS_TAG (default "models-v1"), for each model file F:
@@ -53,12 +56,12 @@ class ModelSpec:
 
 
 SPECS: dict[str, ModelSpec] = {
-    "gemma": ModelSpec("gemma", "gemma-3-12b-it-q4_k_m", "gemma-3-12b-it-Q4_K_M.gguf", "ggml-org/gemma-3-12b-it-GGUF",
-                       10.5, 6_800_000_000, 8_600_000_000, False, 6144, 1500),
-    "qwen14": ModelSpec("qwen14", "qwen3-14b-q4_k_m", "Qwen3-14B-Q4_K_M.gguf", "Qwen/Qwen3-14B-GGUF",
-                        11.5, 8_200_000_000, 10_200_000_000, True, 6144, 1800),
-    "qwen8": ModelSpec("qwen8", "qwen3-8b-q4_k_m", "Qwen3-8B-Q4_K_M.gguf", "Qwen/Qwen3-8B-GGUF",
-                       7.5, 4_500_000_000, 5_800_000_000, True, 8192, 1500),
+    "gemma": ModelSpec("gemma", "gemma-3-4b-it-q4_k_m", "gemma-3-4b-it-Q4_K_M.gguf", "ggml-org/gemma-3-4b-it-GGUF",
+                       4.5, 2_200_000_000, 3_100_000_000, False, 6144, 900),
+    "qwen14": ModelSpec("qwen14", "qwen3-8b-q4_k_m", "Qwen3-8B-Q4_K_M.gguf", "Qwen/Qwen3-8B-GGUF",
+                        6.5, 4_500_000_000, 5_800_000_000, True, 6144, 1200),
+    "qwen8": ModelSpec("qwen8", "qwen3-4b-q4_k_m", "Qwen3-4B-Q4_K_M.gguf", "Qwen/Qwen3-4B-GGUF",
+                       4.5, 2_200_000_000, 3_100_000_000, True, 8192, 900),
 }
 
 
