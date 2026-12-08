@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { fetchIlllustrations } from "./fetch_illlustrations.mjs";
 
 globalThis.window = globalThis;                         // react-humaaans is a webpack UMD bundle that touches `window`
 const require = createRequire(import.meta.url);
@@ -109,6 +110,8 @@ const noScript = (s) => { if (/<script|on\w+=|javascript:|<image|<foreignObject/
 }
 
 // ---------------------------------------------------------------- user drop-in packs (Illlustrations.co etc.) ------------
+// Illlustrations.co (MIT) is downloaded automatically from github.com/realvjy/illlustrations; a failed download never breaks the build.
+try { await fetchIlllustrations(); } catch (e) { origErr("illlustrations download skipped:", String(e.message || e)); }
 catalog.dropin_note = "Any *.svg under assets/libs/dropin/<pack>/ is picked up automatically at run time (see assets/libs/dropin/README.md).";
 w("catalog.json", JSON.stringify(catalog, null, 1));
 console.error = origErr;
