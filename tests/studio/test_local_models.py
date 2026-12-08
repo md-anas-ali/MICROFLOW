@@ -119,9 +119,9 @@ class ServerLifecycle(unittest.TestCase):
             LM.mem_total_gb = orig
 
     def test_specs_are_the_three_requested_q4_k_m_models(self):
-        self.assertEqual(LM.SPECS["gemma"].filename, "gemma-3-12b-it-Q4_K_M.gguf")
-        self.assertEqual(LM.SPECS["qwen14"].filename, "Qwen3-14B-Q4_K_M.gguf")
-        self.assertEqual(LM.SPECS["qwen8"].filename, "Qwen3-8B-Q4_K_M.gguf")
+        self.assertEqual(LM.SPECS["gemma"].filename, "gemma-3-4b-it-Q4_K_M.gguf")
+        self.assertEqual(LM.SPECS["qwen14"].filename, "Qwen3-8B-Q4_K_M.gguf")
+        self.assertEqual(LM.SPECS["qwen8"].filename, "Qwen3-4B-Q4_K_M.gguf")
 
 
 if __name__ == "__main__":
