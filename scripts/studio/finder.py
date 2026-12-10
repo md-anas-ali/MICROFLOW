@@ -71,7 +71,7 @@ class Finder:
         self.blocked_model: set[str] = set()
         self.cache: dict[str, list[Cand]] = {}
         self.calls = 0
-        self.max_calls = env_int("STUDIO_MAX_AI_CALLS", 160)
+        self.max_calls = env_int("STUDIO_MAX_AI_CALLS", 300)
         self.usage: dict[str, int] = {}
         self.runner_url = runner_url
         self.runner_label = runner_label
@@ -240,8 +240,12 @@ class Finder:
 
     def ask(self, task: str, system: str, user: str, *, validate: Callable | None = None, json_mode: bool = True,
             images: list[bytes] | None = None, runner_ok: bool = False, max_attempts: int = 10,
-            max_tokens: int = 4096, timeout: int = 150):
-        """Return (parsed_or_text, label). `validate(obj)` may raise to reject an answer (then the next model is tried)."""
+            max_tokens: int = 4096, timeout: int = 150, repair_rounds: int = 0):
+        """Return (parsed_or_text, label). `validate(obj)` may raise ValueError to reject an answer.
+
+        repair_rounds > 0: a rejected answer is NOT thrown away blindly. The validator's message (what is wrong and where)
+        and the rejected answer are sent back to the SAME model, which must fix its own code; only when the repair rounds
+        are used up does the next model/provider get the task."""
         need_vision = bool(images)
         tried: list[str] = []
         for attempt in range(max_attempts):
@@ -257,10 +261,24 @@ class Finder:
             self.usage[c.provider] = self.usage.get(c.provider, 0) + 1
             t0 = time.time()
             try:
-                raw = self._call(c, system, user, images, json_mode, max_tokens, timeout)
-                obj = parse_json_loose(raw) if json_mode else raw
-                if validate:
-                    obj = validate(obj) or obj
+                prompt = user
+                for rnd in range(repair_rounds + 1):
+                    raw = self._call(c, system, prompt, images, json_mode, max_tokens, timeout)
+                    try:
+                        obj = parse_json_loose(raw) if json_mode else raw
+                        if validate:
+                            obj = validate(obj) or obj
+                        break
+                    except ValueError as ve:                       # includes JSONDecodeError, svgsafe.UnsafeSvg, scene_code.ArtError
+                        out_of_time = c.runner and self.runner_deadline and time.time() >= self.runner_deadline
+                        if rnd >= repair_rounds or out_of_time or self.calls >= self.max_calls:
+                            raise
+                        self.calls += 1
+                        self.usage[c.provider] = self.usage.get(c.provider, 0) + 1
+                        why = redact(str(ve))[:420]
+                        log("ai", f"{task}: {c.provider}/{c.model} answer rejected ({why[:160]}); sending the error back for repair {rnd + 1}/{repair_rounds}")
+                        prompt = (user + f"\n\nYOUR PREVIOUS ANSWER WAS REJECTED. Fix exactly this and return the complete corrected JSON object: {why}\n"
+                                  f"Previous answer (shortened): {str(raw)[:2400]}")
                 self.history.append({"task": task, "provider": c.provider, "model": c.model, "ok": True, "s": round(time.time() - t0, 1)})
                 log("ai", f"{task}: ok via {c.provider}/{c.model} ({c.evidence}) in {time.time() - t0:.1f}s")
                 return obj, f"{c.provider}/{c.model}"

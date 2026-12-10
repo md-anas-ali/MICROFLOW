@@ -1,20 +1,21 @@
-"""The 3 local open models (GGUF Q4_K_M) kept in YOUR GitHub Releases and run with llama.cpp on the Actions runner.
+"""ONE local open model: Qwen3-14B (GGUF Q4_K_M), kept in YOUR GitHub Releases and run with llama.cpp on the Actions runner.
 
-  gemma   Gemma-3-4B-it    Bangla script + character dialogue
-  qwen14  Qwen3-8B         storyboard, scene split, camera zoom, SFX plan / visual planning
-  qwen8   Qwen3-4B         scene programs (SVG + Remotion animation, composed from the ready-made libraries)
+  qwen14   Qwen3-14B   research + script + dialogue, storyboard + camera + SFX plan, character rigs and every scene's
+                       SVG / animation code - the whole video is written from scratch by this one model.
 
-(The keys "gemma" / "qwen14" / "qwen8" are kept unchanged on purpose: the pipeline, the workflows and the upload
- script refer to the model by these keys. Only the model behind each key was swapped for a smaller, CPU-faster one.)
+Free Gemini / Groq (STUDIO_BACKUP_PROVIDERS) are only the backup: they take over when the local model cannot be
+loaded, or when the local time budget is used up (so a run always finishes).
+
+The old keys "gemma" and "qwen8" are kept as ALIASES of "qwen14" so that old workflow inputs / env values still work.
 
 Release layout (created by .github/workflows/upload-models.yml or scripts/models/upload_models.sh):
   tag STUDIO_MODELS_TAG (default "models-v1"), for each model file F:
     F.part000 F.part001 ...   (every part < 2 GiB, GitHub's per-asset limit)
     F.manifest.json           {"file","bytes","sha256","parts":[{"name","bytes","sha256"}]}
 
-Memory / disk safety (16 GB RAM, ~14 GB disk runner):
-  * ONE model is loaded at a time. session() starts llama-server, yields, then KILLS it and waits until the RAM is
-    really free before the next model may load.
+Memory / disk safety (ubuntu-latest: 16 GB RAM; the workflow frees extra disk first):
+  * The model is loaded ONCE and stays loaded for the whole run (no reload between stages = no minutes wasted).
+    session() starts llama-server, yields, then KILLS it and waits until the RAM is really free.
   * Parts are appended to the model file one by one and deleted right after (peak disk = model + one part).
   * A model that needs more RAM than the machine has is refused up front (the caller then uses the backup providers).
 """
@@ -56,13 +57,17 @@ class ModelSpec:
 
 
 SPECS: dict[str, ModelSpec] = {
-    "gemma": ModelSpec("gemma", "gemma-3-4b-it-q4_k_m", "gemma-3-4b-it-Q4_K_M.gguf", "ggml-org/gemma-3-4b-it-GGUF",
-                       4.5, 2_200_000_000, 3_100_000_000, False, 6144, 900),
-    "qwen14": ModelSpec("qwen14", "qwen3-8b-q4_k_m", "Qwen3-8B-Q4_K_M.gguf", "Qwen/Qwen3-8B-GGUF",
-                        6.5, 4_500_000_000, 5_800_000_000, True, 6144, 1200),
-    "qwen8": ModelSpec("qwen8", "qwen3-4b-q4_k_m", "Qwen3-4B-Q4_K_M.gguf", "Qwen/Qwen3-4B-GGUF",
-                       4.5, 2_200_000_000, 3_100_000_000, True, 8192, 900),
+    # Qwen3-14B Q4_K_M is ~9.0 GB on disk (5 release parts of <1.9 GB); loaded it needs ~9.5 GB + KV cache (ctx 8192 ~ 1.3 GB).
+    "qwen14": ModelSpec("qwen14", "qwen3-14b-q4_k_m", "Qwen3-14B-Q4_K_M.gguf", "Qwen/Qwen3-14B-GGUF",
+                        11.5, 8_300_000_000, 9_900_000_000, True, 8192, 1800),
 }
+ALIASES = {"gemma": "qwen14", "qwen8": "qwen14", "qwen": "qwen14", "all": "qwen14"}   # old names -> the one model
+MODEL_KEY = "qwen14"
+
+
+def canon(key: str) -> str:
+    """Old model keys (gemma / qwen8) resolve to the single model."""
+    return ALIASES.get(key, key)
 
 
 class ModelUnavailable(PipelineError):
@@ -292,7 +297,7 @@ def stop_server(r: Runner, wait_s: int = 45) -> None:
 
 
 class Manager:
-    """Loads the three models strictly one after another."""
+    """Loads the single local model (once) and unloads it at the end."""
 
     def __init__(self, workdir: Path):
         self.work = workdir
@@ -301,6 +306,7 @@ class Manager:
 
     def usable(self, key: str) -> str | None:
         """None if the model may be tried, else the reason it is skipped."""
+        key = canon(key)
         if key in self.disabled:
             return self.disabled[key]
         spec = SPECS[key]
@@ -312,6 +318,7 @@ class Manager:
     @contextlib.contextmanager
     def session(self, key: str) -> Iterator[Runner | None]:
         """Yield a loaded Runner, or None when the model cannot be used (caller falls back to the backup providers)."""
+        key = canon(key)
         spec = SPECS[key]
         why = self.usable(key)
         if why:
