@@ -1,8 +1,11 @@
 name: Studio Video (all-in-one AI video)
 
-# Whole video on a GitHub runner with 3 LOCAL open models (llama.cpp, GGUF Q4_K_M, kept in YOUR Releases):
-#   Gemma-3-12B  script + dialogue  ->  Qwen3-14B  storyboard / camera / SFX plan  ->  Qwen3-8B  scene programs
-# Models load ONE AT A TIME (the previous one is fully unloaded). Free Gemini / Groq are only the backup.
+# Whole video on a GitHub runner with ONE local model: Qwen3-14B (llama.cpp, GGUF Q4_K_M, kept in YOUR Releases).
+# ZERO STOCK: the model writes the script AND draws every background, character, prop and animation as SVG code from scratch.
+# No stock image, no Open Peeps / Humaaans / Illlustrations / icon library is downloaded or used.
+#   script (hook + drama) -> storyboard -> character rigs -> scene code -> still-frame preflight -> render -> QC
+# A drawing that fails (bad SVG, renderer crash, blank frame) is sent back to the model together with the exact error.
+# The model is loaded ONCE. Free Gemini / Groq are only the backup (a stage whose local time budget is used up goes to them).
 # Triggers:
 #   * repository_dispatch "studio_video"  - sent by MacroFlow (keys arrive ENCRYPTED in client_payload.bundle)
 #   * workflow_dispatch                   - manual test; keys come from repository secrets
@@ -20,7 +23,7 @@ on:
         required: true
         type: string
       video_mode:
-        description: 'Video mode: storybook = Open Peeps/Open Doodles + paper texture; modern = Humaaans/Lucide + bubbles, maps, charts; legacy = old pipeline'
+        description: 'Video mode (art direction for the AI, no stock art): storybook = hand-drawn look + paper texture; modern = clean flat vector + bubbles, cards, charts; legacy = old pipeline'
         required: false
         type: choice
         options: ['storybook', 'modern', 'legacy']
@@ -31,7 +34,7 @@ on:
         default: '4'
         type: string
       local_models:
-        description: '1 = the 3 local models (slow on CPU, free); 0 = Gemini/Groq only'
+        description: '1 = local Qwen3-14B (slow on CPU, free); 0 = Gemini/Groq only'
         required: false
         type: choice
         options: ['1', '0']
@@ -66,6 +69,10 @@ jobs:
       STUDIO_MODELS_REPO: ${{ github.repository }}
       STUDIO_MODELS_TAG: ${{ vars.STUDIO_MODELS_TAG || 'models-v1' }}
       STUDIO_BACKUP_PROVIDERS: google,groq
+      STUDIO_STAGE_MIN_SCRIPT: '35'
+      STUDIO_STAGE_MIN_BOARD: '25'
+      STUDIO_STAGE_MIN_RIGS: '40'
+      STUDIO_STAGE_MIN_SCENES: '120'
       GH_TOKEN: ${{ github.token }}
       MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
       STUDIO_LLAMA_DIR: ${{ github.workspace }}/.cache/llama
@@ -78,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space (models are big)
+      - name: Free disk space (the model is ~9 GB)
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h / | tail -1; free -g | sed -n 2p; nproc
@@ -128,10 +135,6 @@ jobs:
             echo "node_modules restored from cache - skipping npm ci"
           fi
           npx remotion browser ensure
-
-      - name: Illlustrations.co art pack (auto-download, MIT)
-        continue-on-error: true
-        run: node tools/asset_builder/fetch_illlustrations.mjs
 
       - name: Cache Bangla fonts
         uses: actions/cache@v4
