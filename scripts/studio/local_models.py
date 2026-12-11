@@ -1,23 +1,22 @@
-"""ONE local open model: Qwen3-14B (GGUF Q4_K_M), kept in YOUR GitHub Releases and run with llama.cpp on the Actions runner.
+"""LAST-RESORT local model: Qwen3-4B (GGUF Q4_K_M, ~2.5 GB), run with llama.cpp on the Actions runner.
 
-  qwen14   Qwen3-14B   research + script + dialogue, storyboard + camera + SFX plan, character rigs and every scene's
-                       SVG / animation code - the whole video is written from scratch by this one model.
+The cloud tiers (Gemini, Groq, Cerebras, Mistral, OpenRouter :free, Cloudflare) do the work. This model is started LAZILY and
+only when every one of them is exhausted (see Finder.ask / Finder.set_local), so a normal run never downloads or loads it.
+The big Qwen3-14B that used to hang the runner is gone. The small model is limited by design: it only gets short text tasks
+(research, script, storyboard); drawing code (characters, scenes) stays with the code-drawn fallback unless STUDIO_LOCAL_ART=1.
 
-Free Gemini / Groq (STUDIO_BACKUP_PROVIDERS) are only the backup: they take over when the local model cannot be
-loaded, or when the local time budget is used up (so a run always finishes).
-
-The old keys "gemma" and "qwen8" are kept as ALIASES of "qwen14" so that old workflow inputs / env values still work.
+The old keys "qwen14", "gemma" and "qwen8" are kept as ALIASES of "qwen4" so old workflow inputs / env values still work.
 
 Release layout (created by .github/workflows/upload-models.yml or scripts/models/upload_models.sh):
   tag STUDIO_MODELS_TAG (default "models-v1"), for each model file F:
     F.part000 F.part001 ...   (every part < 2 GiB, GitHub's per-asset limit)
     F.manifest.json           {"file","bytes","sha256","parts":[{"name","bytes","sha256"}]}
+  If the release copy is missing, the file is downloaded from Hugging Face instead (STUDIO_MODEL_HF_FALLBACK, default on).
 
-Memory / disk safety (ubuntu-latest: 16 GB RAM; the workflow frees extra disk first):
-  * The model is loaded ONCE and stays loaded for the whole run (no reload between stages = no minutes wasted).
-    session() starts llama-server, yields, then KILLS it and waits until the RAM is really free.
+Memory / disk safety (ubuntu-latest: 16 GB RAM; the 4B model needs ~4 GB):
+  * start() launches llama-server once and stop() KILLS it and waits until the RAM is really free.
   * Parts are appended to the model file one by one and deleted right after (peak disk = model + one part).
-  * A model that needs more RAM than the machine has is refused up front (the caller then uses the backup providers).
+  * A model that needs more RAM than the machine has is refused up front (the caller then fails the task cleanly).
 """
 from __future__ import annotations
 
@@ -57,12 +56,12 @@ class ModelSpec:
 
 
 SPECS: dict[str, ModelSpec] = {
-    # Qwen3-14B Q4_K_M is ~9.0 GB on disk (5 release parts of <1.9 GB); loaded it needs ~9.5 GB + KV cache (ctx 8192 ~ 1.3 GB).
-    "qwen14": ModelSpec("qwen14", "qwen3-14b-q4_k_m", "Qwen3-14B-Q4_K_M.gguf", "Qwen/Qwen3-14B-GGUF",
-                        11.5, 8_300_000_000, 9_900_000_000, True, 8192, 1800),
+    # Qwen3-4B Q4_K_M is ~2.5 GB on disk (2 release parts of <1.9 GB); loaded it needs ~3 GB + KV cache (ctx 8192 ~ 1.2 GB).
+    "qwen4": ModelSpec("qwen4", "qwen3-4b-q4_k_m", "Qwen3-4B-Q4_K_M.gguf", "Qwen/Qwen3-4B-GGUF",
+                       4.5, 2_000_000_000, 3_300_000_000, True, 8192, 240),
 }
-ALIASES = {"gemma": "qwen14", "qwen8": "qwen14", "qwen": "qwen14", "all": "qwen14"}   # old names -> the one model
-MODEL_KEY = "qwen14"
+ALIASES = {"qwen14": "qwen4", "gemma": "qwen4", "qwen8": "qwen4", "qwen": "qwen4", "all": "qwen4"}   # old names -> the one model
+MODEL_KEY = "qwen4"
 
 
 def canon(key: str) -> str:
@@ -124,7 +123,7 @@ def fetch_release_asset(name: str, out: Path) -> None:
     token = env("GH_TOKEN") or env("GITHUB_TOKEN")
     if shutil.which("gh") and token:
         r = subprocess.run(["gh", "release", "download", tag, "-R", repo, "-p", name, "-O", str(out), "--clobber"],
-                           capture_output=True, text=True, env={**os.environ, "GH_TOKEN": token}, timeout=3600)
+                           capture_output=True, text=True, env={**os.environ, "GH_TOKEN": token}, timeout=env_int("STUDIO_MODEL_DL_MAX_S", 900))
         if r.returncode == 0 and out.exists():
             return
         err = (r.stderr or "")[-200:]
@@ -134,7 +133,7 @@ def fetch_release_asset(name: str, out: Path) -> None:
     url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
     req = urllib.request.Request(url, headers={"User-Agent": "microflow-studio", **({"Authorization": "Bearer " + token} if token else {})})
     try:
-        with urllib.request.urlopen(req, timeout=600) as r, open(out, "wb") as f:
+        with urllib.request.urlopen(req, timeout=60) as r, open(out, "wb") as f:
             shutil.copyfileobj(r, f, 1 << 22)
     except urllib.error.HTTPError as e:
         raise ModelUnavailable(f"release asset {name}: HTTP {e.code}") from e
@@ -145,7 +144,7 @@ def _hf_fallback(spec: ModelSpec, dest: Path) -> None:
     log("models", f"release copy missing; downloading {spec.filename} from Hugging Face (fallback)")
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "microflow-studio"})
-    with urllib.request.urlopen(req, timeout=900) as r, open(tmp, "wb") as f:
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f, 1 << 22)
     tmp.replace(dest)
 
@@ -258,7 +257,7 @@ def start_server(spec: ModelSpec, model: Path, server: Path, port: int = PORT) -
         proc = subprocess.Popen(base + extra, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                 env={**os.environ, "LD_LIBRARY_PATH": str(server.parent)})
         t0 = time.time()
-        while time.time() - t0 < env_int("STUDIO_LOCAL_START_TIMEOUT", 600):
+        while time.time() - t0 < env_int("STUDIO_LOCAL_START_TIMEOUT", 180):
             time.sleep(2)
             if proc.poll() is not None:
                 last = (proc.stderr.read() or "")[-300:] if proc.stderr else ""
@@ -315,33 +314,40 @@ class Manager:
             return f"needs ~{spec.ram_gb:.0f} GB RAM, this machine has {total:.1f} GB"
         return None
 
-    @contextlib.contextmanager
-    def session(self, key: str) -> Iterator[Runner | None]:
-        """Yield a loaded Runner, or None when the model cannot be used (caller falls back to the backup providers)."""
+    def start(self, key: str) -> Runner | None:
+        """Download (if needed) and start the model. Returns the loaded Runner, or None when it cannot be used."""
         key = canon(key)
         spec = SPECS[key]
         why = self.usable(key)
         if why:
             self.disabled[key] = why
-            log("models", f"{spec.label}: skipped - {why}; backup providers will be used")
-            yield None
-            return
-        runner: Runner | None = None
+            log("models", f"{spec.label}: skipped - {why}")
+            return None
         try:
             for other in SPECS.values():                       # free disk: only the model in use stays
                 if other.key != key:
                     (self.work / other.filename).unlink(missing_ok=True)
             model = fetch_model(spec, self.work)
             self.server = self.server or ensure_llama(self.work)
-            runner = start_server(spec, model, self.server)
+            return start_server(spec, model, self.server)
         except ModelUnavailable as e:
             self.disabled[key] = str(e)
-            log("models", f"{spec.label}: not available - {e}; backup providers will be used")
+            log("models", f"{spec.label}: not available - {e}")
         except Exception as e:  # noqa: BLE001 - a local model must never break the run
             self.disabled[key] = f"{type(e).__name__}: {str(e)[:120]}"
-            log("models", f"{spec.label}: failed to start ({self.disabled[key]}); backup providers will be used")
+            log("models", f"{spec.label}: failed to start ({self.disabled[key]})")
+        return None
+
+    @staticmethod
+    def stop(runner: Runner | None) -> None:
+        if runner:
+            stop_server(runner)
+
+    @contextlib.contextmanager
+    def session(self, key: str) -> Iterator[Runner | None]:
+        """Yield a loaded Runner, or None when the model cannot be used (caller falls back to the cloud providers)."""
+        runner = self.start(key)
         try:
             yield runner
         finally:
-            if runner:
-                stop_server(runner)
+            self.stop(runner)

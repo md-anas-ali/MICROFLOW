@@ -1,4 +1,4 @@
-"""Prompts of the single-model (Qwen3-14B) zero-asset pipeline. English instructions, Bangla output. Every answer is ONE JSON object.
+"""Prompts of the zero-asset pipeline (written for the free cloud models: Gemini / Llama-70B / Qwen3-32B class). English instructions, Bangla output. Every answer is ONE JSON object.
 
   research     verified facts (no invention)
   script       a story people WANT to hear: 3-second hook, drama, emotion, living dialogue, payoff
@@ -50,7 +50,10 @@ CRAFT = """HOW TO WRITE A SCRIPT PEOPLE CANNOT STOP LISTENING TO (follow all of 
 5. SHOW, DON'T LECTURE. Use concrete things the eye and ear can catch (the smell of wet soil, a cracked phone screen, a pot boiling over) instead of abstract words. One new fact per middle scene, delivered as a discovery, never as a lesson.
 6. RHYTHM. Mix very short lines with one longer line; end key lines on the strongest word. No filler, no repeated information, no moral lecture.
 7. THE LAST SCENE pays off the hook with a twist or a hard truth, then ends with ONE question that makes people comment, ideally echoing the very first line (so the video loops).
-8. HONESTY. The drama comes from how it is told. Facts stay exactly as in the verified list."""
+8. MYSTERY. In scene 1 or 2 plant ONE unexplained detail that the listener must solve (a strange sound at night, a locked box, a sentence a character refuses to finish, something that should not be there). Hint at it again in the middle (\"কিন্তু ওটা কী ছিল...?\") and explain it only in the payoff. Never explain it early.
+9. FEELING WORDS AND SOUND WORDS. Bangla is rich in feeling: use physical, spoken-Bangla expressions that the ear believes (বুক ধড়ফড় করছে, গা ছমছম করছে, গলা শুকিয়ে গেল, চুপ, ফিসফিস, ধপ করে, হঠাৎ). Use them where the character really feels it, one or two per scene, never as decoration.
+10. THE FACES MUST CHANGE. Every dialogue line gets the emotion the character truly has in that moment, and across the story the characters go through at least 3 different emotions (for example thinking -> surprised -> scared -> sad -> laughing). A character never stays neutral for a whole scene.
+11. HONESTY. The drama comes from how it is told. Facts stay exactly as in the verified list."""
 
 
 def script(topic: str, mode: str, rs: dict, scenes: int, wmin: int, wmax: int, bans: list[str]) -> tuple[str, str]:
@@ -107,7 +110,8 @@ Return JSON:
    "ambient": "one of: none, {', '.join(sfx.AMBIENT)}"}}]}}
 Rules: exactly {scenes} scenes in order. Actors of one scene stand at least 0.25 apart in x. A character looks the same in every scene.
 Make the scenes visually DIFFERENT from each other (time of day, place, camera) and let light and colour follow the emotion curve of the script (warm for heart, cold or dark for tension, bright for the payoff).
-1-3 sfx per scene, only where the story really has that sound. Palette colours are 6-digit hex and fit the look. No real people, logos or copyrighted characters."""
+SOUND: every scene gets 2-3 sfx cues - one when the scene opens (whoosh / pop / footsteps / impact) and one exactly on its emotional peak (heartbeat or rise for tension, ding or coin for a discovery, thunder or impact for a shock, pop for a laugh) - plus an 'ambient' loop that fits the place (birds, wind, rain, water, crowd, fire). Only use a sound the story really has.
+Palette colours are 6-digit hex and fit the look. No real people, logos or copyrighted characters."""
     return SYS, user
 
 
@@ -172,21 +176,22 @@ Actors already placed by the director (x,y = where the feet are, as fractions of
 Narration/dialogue of the scene (Bangla, for meaning and emotion only; NEVER draw text into an svg): {narration[:420]}
 {prev_line}
 
-BACKGROUND (key 'background', 3-5 layers, canvas viewBox 0 0 540 960, everything inside 0..540 x 0..960):
+BACKGROUND (key 'background', 4-6 layers, canvas viewBox 0 0 540 960, everything inside 0..540 x 0..960). It must look RICH and cinematic, like a finished storybook / motion-graphics frame, never a flat colour with two shapes:
  layer 1 sky/wall: a <linearGradient> from the palette + a soft <radialGradient> light source (sun, moon, lamp, window glow);
  layer 2 sky details that move: clouds, stars, birds, dust (anim drift/flicker);
  layer 3 far: hills, skyline, mountains in HAZY lighter colours (depth 0.2);
  layer 4 mid: trees, houses, shelves, furniture with 3 tones each (light side, base, shadow) (depth 0.45, anim sway for plants);
- layer 5 ground/foreground: ground gradient, texture strokes, grass/floor lines, a few close shapes (depth 0.8).
- Keep the area x 150..390, y 560..720 calm (the characters stand there) and the bottom 22% (y>750) low-contrast (subtitles). 30-70 shapes in total, with vector details: highlights, shadows, small windows, leaves, cracks, ripples. At most two <filter> with feGaussianBlur for glow / soft shadow.
+ layer 5 ground: ground gradient, texture strokes, grass/floor lines, a path or a table, small stones/leaves (depth 0.7);
+ layer 6 foreground framing (optional but great): dark soft shapes at the edges - leaves, a window frame, a doorway, grass tufts - that frame the scene and add depth (depth 0.95).
+ Keep the area x 150..390, y 560..720 calm (the characters stand there) and the bottom 22% (y>750) low-contrast (subtitles). 50-100 shapes in total, with vector details: highlights, rim light, long shadows, lit windows, leaves, cracks, ripples, light rays, mist near the ground. Let LIGHT and COLOUR carry the feeling of the beat: warm golden light for heart, cold blue/green dim light with long shadows and mist for mystery and tension, bright saturated colour for the payoff. At most three <filter> with feGaussianBlur for glow / soft shadow / mist.
 PROPS (key 'props', 0-6): draw each requested prop yourself on a 200x200 canvas (viewBox 0 0 200 200, object centred, ground at y=190), 10-25 shapes with shading; place with x,y (centre, fractions of the screen), h (height fraction 0.1-0.4), z 'back' (behind the actors) or 'front', from (0-0.9 = when it appears), anim.
-ACTING (key 'actors'): per actor: enter ({', '.join(ENTERS)}), gesture true/false (the arm moves while the actor speaks), emotions = 1-4 keys {{at 0..1, emotion}} that follow the story beats of the narration (emotion one of: {', '.join(EMOTIONS)}).
+ACTING (key 'actors'): per actor: enter ({', '.join(ENTERS)}), gesture true (the arm moves while the actor speaks), emotions = 2-4 keys {{at 0..1, emotion}} that follow the story beats of the narration, so the FACE changes during the scene (emotion one of: {', '.join(EMOTIONS)}). Never leave an actor on one expression for the whole scene.
 INFO CARDS (key 'cards', only when graphic is cards; or key 'chart' {{kind bar|line, labels (<=6, Bangla), values}} when graphic is chart): short Bangla title (<=24 chars) and value, colour, meter 0-1, x 0.2-0.8, y 0.1-0.4, from.
 CAMERA (key 'camera'): 2-4 keys {{at 0..1, zoom 1.0-1.4, x 0.35-0.65, y 0.35-0.65}}: a slow motivated move (push in on emotion, pull out to reveal, drift toward the important thing).
 EFFECTS (key 'fx'): particles one of {', '.join(PARTICLES)}, intensity 0-1, vignette 0-0.6, light one of {', '.join(LIGHTS)}.
 Animations 'anim' {{kind, amp, hz, deg, dist, delay, from}}: kind one of {', '.join(ANIMS)} (drift = slow horizontal loop, sway = rotate a little, bob/float = move up and down, flicker = opacity twinkle, pulse = scale, slide_in/wipe use 'from' left|right|up|down).
 SVG rules: allowed tags only: {ALLOWED_TAGS}. No text, image, style, class, script, animate. Single quotes for attributes. ids unique and short. Paths: smooth curves (Q/C), one decimal at most.
-Size: keep all svg together under about 7000 characters: rich but economical.
+Size: keep all svg together under about 9000 characters: rich but economical - detail through many small simple shapes and gradients, not through long paths.
 Return JSON in this shape (shape only, do not copy the content): {MINI}{fix}"""
     return CODE_SYS, user
 

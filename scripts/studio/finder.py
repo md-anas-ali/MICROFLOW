@@ -1,13 +1,23 @@
 """Free Model Finder + Provider Finder + Controller (one reusable instance for every AI step).
 
-Order of attempts for every task:
-  1. RUNNER model  - an open GGUF model served by llama.cpp on this very GitHub runner (only for tasks marked
-                     runner_ok, and only when STUDIO_RUNNER_MODEL=1). Output must pass the task's validator.
-  2. PROVIDERS     - free-tier API providers, keys read from the environment (the MacroFlow Service/Global
-                     Environment values arrive here through the encrypted bundle). Order: google, groq, openrouter,
-                     mistral, cloudflare, cerebras, sambanova, together, huggingface, deepinfra.
-A model/provider that fails (HTTP error, timeout, empty, invalid output, rate limit) is put on cooldown and the next
-one is tried automatically. Everything is bounded by max_attempts per call and STUDIO_MAX_AI_CALLS per run.
+SIX CLOUD TIERS first, in this fixed order (a tier is skipped when it has no key or its limit is used up):
+  1 Google Gemini    gemini-2.5-flash, gemini-2.5-flash-lite
+  2 Groq             llama-3.3-70b-versatile, qwen/qwen3-32b
+  3 Cerebras         llama-3.3-70b, qwen-3-32b
+  4 Mistral AI       free chat models
+  5 OpenRouter       ONLY verified ":free" models whose live price is $0 (biggest first)
+  6 Cloudflare       @cf/qwen/qwen3-30b-a3b-fp8, @cf/meta/llama-3.3-70b-instruct-fp8-fast
+  7 LAST RESORT      a small local Qwen3-4B (Q4_K_M, llama.cpp on the runner) - started LAZILY, only when tiers 1-6 are all
+                     exhausted, and only for tasks that ask for it (runner_ok). It is never loaded when the cloud works.
+
+Anti-hang rules (all configurable, all bounded):
+  * every cloud call has a HARD wall-clock limit of STUDIO_CALL_TIMEOUT seconds (default 60)
+  * one task (ask) may spend at most STUDIO_TASK_BUDGET seconds on cloud tiers (default 200), then it goes to the last resort / fails
+  * the whole run may spend STUDIO_AI_BUDGET_MIN minutes (default 20) on AI; after that every ask fails fast and the pipeline
+    uses its code-drawn fallbacks
+  * a model that answers badly is asked to repair its answer at most STUDIO_REPAIR_ROUNDS times (default 1)
+  * rate-limited models rest (Retry-After is honoured); if the soonest one is back within STUDIO_COOLDOWN_WAIT seconds the
+    controller waits for it instead of loading the local model
 
 ZERO-BILLING LOCK: a model is used only when freeness is PROVED by one of
   live-price    the provider's own live catalogue prices every field at 0 (OpenRouter, Together, SambaNova)
@@ -25,11 +35,14 @@ import time
 import urllib.error
 from typing import Callable
 
-from .common import (PipelineError, add_secret, env, env_int, has_usable_key, http_json, log, parse_json_loose, redact,
-                     split_keys, with_keys)
+from .common import (PipelineError, add_secret, env, env_int, has_usable_key, http_json, key_wait, log, parse_json_loose,
+                     redact, split_keys, with_keys)
 
-PROVIDER_ORDER = ["google", "groq", "openrouter", "mistral", "cloudflare", "cerebras", "sambanova", "together",
-                  "huggingface", "deepinfra"]
+CLOUD_TIERS = ["google", "groq", "cerebras", "mistral", "openrouter", "cloudflare"]
+# the four extra providers only run when you NAME them in STUDIO_BACKUP_PROVIDERS (they are not part of the six tiers)
+PROVIDER_ORDER = CLOUD_TIERS + ["sambanova", "together", "huggingface", "deepinfra"]
+LOCAL_TIER = len(CLOUD_TIERS) + 1
+TIER = {p: (i + 1 if i < len(CLOUD_TIERS) else LOCAL_TIER + 1 + i - len(CLOUD_TIERS)) for i, p in enumerate(PROVIDER_ORDER)}   # extras (opt-in) rank after the local model
 KEY_ENV = {"google": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY",
            "mistral": "MISTRAL_API_KEY", "cloudflare": "CLOUDFLARE_API_TOKEN", "cerebras": "CEREBRAS_API_KEY",
            "sambanova": "SAMBANOVA_API_KEY", "together": "TOGETHER_API_KEY", "huggingface": "HF_TOKEN",
@@ -38,19 +51,34 @@ BASE = {"groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrou
         "mistral": "https://api.mistral.ai/v1", "cerebras": "https://api.cerebras.ai/v1",
         "sambanova": "https://api.sambanova.ai/v1", "together": "https://api.together.ai/v1",
         "huggingface": "https://router.huggingface.co/v1", "deepinfra": "https://api.deepinfra.com/v1/openai"}
-# documented free-tier model families (preference order). Intersected with what the provider lists live.
+GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta"
+# documented free-tier model families (preference order). Intersected with what the provider lists live, so a model the
+# provider retired is simply skipped. The LAST entry of Groq / Cerebras is a safety net in case the two named ones go away.
 DOCUMENTED = {
-    "google": ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite"],
-    "groq": ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b", "openai/gpt-oss-20b",
-             "llama-3.1-8b-instant"],
+    "google": ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+    "groq": ["llama-3.3-70b-versatile", "qwen/qwen3-32b", "openai/gpt-oss-120b"],
     "mistral": [r"^open-mistral-nemo$", r"^mistral-small-\d{4}$", r"^ministral-8b-\d{4}$"],
-    "cerebras": ["llama-3.3-70b", "gpt-oss-120b", "qwen-3-32b", "llama3.1-8b"],
-    "cloudflare": ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct"],
+    "cerebras": ["llama-3.3-70b", "qwen-3-32b", "gpt-oss-120b"],
+    "cloudflare": ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
 }
 FORBIDDEN = re.compile(r"(^|[/\-_.:\s])(auto|default|best|latest|pro|premium|paid)([/\-_.:\s]|$)", re.I)
 ROUTER_DENY = {"openrouter/free", "openrouter/auto", "openrouter/auto-beta"}
 HARNESS_ONLY = re.compile(r"^thinkingmachines/", re.I)
 LIVE_PRICE_PROVIDERS = {"openrouter", "together", "sambanova"}
+NOT_CHAT = re.compile(r"(embed|guard|moderat|whisper|tts|rerank|image|vision-only|lyria|veo|ocr|safety)", re.I)
+DAILY = re.compile(r"(per\s*day|daily|requestsperday|tokens per day|\btpd\b|\brpd\b)", re.I)
+
+
+def _size_b(model_id: str) -> float:
+    """Rough parameter count in billions from an id like 'meta-llama/llama-3.3-70b-instruct:free' (0 when unknown)."""
+    m = re.findall(r"(\d+(?:\.\d+)?)b(?![a-z])", model_id.lower())
+    return max((float(x) for x in m), default=0.0)
+
+
+def _text_of(content) -> str:
+    if isinstance(content, list):
+        return "".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and not p.get("thought"))
+    return str(content or "")
 
 
 class Cand:
@@ -63,6 +91,10 @@ class Cand:
     def key(self):
         return f"{self.provider}|{self.model}"
 
+    @property
+    def tier(self) -> int:
+        return LOCAL_TIER if self.runner else TIER.get(self.provider, 99)
+
 
 class Finder:
     def __init__(self, runner_url: str | None = None, runner_label: str = "runner"):
@@ -70,26 +102,41 @@ class Finder:
         self.blocked_provider: dict[str, str] = {}  # provider -> reason (whole run)
         self.blocked_model: set[str] = set()
         self.cache: dict[str, list[Cand]] = {}
+        self.discover_retry: dict[str, float] = {}  # provider -> earliest time to retry a failed discovery
+        self.bad_streak: dict[str, int] = {}      # model -> consecutive answers that failed validation
         self.calls = 0
         self.max_calls = env_int("STUDIO_MAX_AI_CALLS", 300)
         self.usage: dict[str, int] = {}
+        # ---- anti-hang limits
+        self.call_cap = max(1, env_int("STUDIO_CALL_TIMEOUT", 60))
+        self.local_cap = max(30, env_int("STUDIO_LOCAL_CALL_TIMEOUT", 240))
+        self.task_budget = env_int("STUDIO_TASK_BUDGET", 200)
+        self.t_start = time.time()
+        self.ai_deadline = self.t_start + env_int("STUDIO_AI_BUDGET_MIN", 20) * 60
+        self.max_repair = max(0, env_int("STUDIO_REPAIR_ROUNDS", 1))
+        self.cooldown_wait = env_int("STUDIO_COOLDOWN_WAIT", 20)
+        self.wait_left = env_int("STUDIO_COOLDOWN_WAIT_TOTAL", 120)
+        # ---- last-resort local model (tier 7): lazily started, see _start_local()
         self.runner_url = runner_url
         self.runner_label = runner_label
         self.runner_qwen = True                   # Qwen3 needs /no_think; Gemma must not get it
-        self.runner_timeout = 0                   # seconds per completion on the runner (0 = STUDIO_RUNNER_TIMEOUT)
-        self.runner_deadline = 0.0                # epoch seconds; after it the local model is skipped for this stage
-        self.runner_tokens = 0                    # per-answer token cap for the runner (0 = STUDIO_RUNNER_MAX_TOKENS)
-        self.runner_fails = 0                     # runner answers that failed (timeout / bad SVG / bad JSON)
-        self.runner_max_fails = env_int("STUDIO_RUNNER_MAX_FAILS", 4)
-        allowed = [x.strip() for x in env("STUDIO_BACKUP_PROVIDERS").split(",") if x.strip()]
-        self.providers = [p for p in PROVIDER_ORDER if not allowed or p in allowed]
+        self.runner_timeout = 0                   # seconds per completion on the runner (0 = STUDIO_LOCAL_CALL_TIMEOUT)
+        self.runner_deadline = 0.0                # epoch seconds; after it the local model is skipped (0 = no deadline)
+        self.runner_tokens = 0                    # per-answer token cap for the runner (0 = STUDIO_LOCAL_MAX_TOKENS)
+        self.runner_fails = 0                     # runner answers that failed (timeout / bad JSON)
+        self.runner_max_fails = env_int("STUDIO_RUNNER_MAX_FAILS", 2)
+        self.local_factory: Callable | None = None   # () -> loaded runner (url, spec) or None
+        self.local_stopper: Callable | None = None
+        self.local_tried = False
         self.history: list[dict] = []
+        allowed = [x.strip() for x in env("STUDIO_BACKUP_PROVIDERS").split(",") if x.strip()]
+        self.providers = [p for p in PROVIDER_ORDER if p in allowed] if allowed else list(CLOUD_TIERS)
         for p, k in KEY_ENV.items():
             add_secret(env(k))
 
     # ------------------------------------------------------- local model slot
     def set_runner(self, url: str, label: str, *, qwen: bool, timeout: int = 0, max_tokens: int = 0, stage_minutes: int = 0):
-        """Point the local-model slot at the model that is loaded right now (the previous one is already unloaded)."""
+        """Point the local-model slot at the model that is loaded right now."""
         self.runner_url, self.runner_label, self.runner_qwen = url, label, qwen
         self.runner_timeout, self.runner_tokens = timeout, max_tokens
         self.runner_deadline = time.time() + stage_minutes * 60 if stage_minutes else 0.0
@@ -97,6 +144,34 @@ class Finder:
 
     def clear_runner(self):
         self.runner_url, self.runner_deadline = None, 0.0
+
+    def set_local(self, factory: Callable, stopper: Callable | None = None):
+        """Register how to start the last-resort local model. Nothing is loaded until every cloud tier is exhausted."""
+        self.local_factory, self.local_stopper, self.local_tried = factory, stopper, False
+
+    def _start_local(self) -> bool:
+        if self.local_tried or not self.local_factory or self.runner_url:
+            return False
+        self.local_tried = True
+        log("finder", "every cloud tier is exhausted -> starting the LAST-RESORT local model (tier 7)")
+        try:
+            r = self.local_factory()
+        except Exception as e:  # noqa: BLE001 - a local model must never break the run
+            log("finder", f"local model could not start ({type(e).__name__}: {redact(str(e))[:120]})")
+            return False
+        if not r:
+            return False
+        self.set_runner(r.url, r.spec.label, qwen=r.spec.qwen, timeout=min(r.spec.timeout, self.local_cap),
+                        max_tokens=env_int("STUDIO_LOCAL_MAX_TOKENS", 2500))
+        return True
+
+    def stop_local(self):
+        if self.local_stopper and self.runner_url:
+            try:
+                self.local_stopper()
+            except Exception as e:  # noqa: BLE001
+                log("finder", f"local model stop failed ({type(e).__name__})")
+        self.clear_runner()
 
     # ---------------------------------------------------------------- guard
     @staticmethod
@@ -117,20 +192,25 @@ class Finder:
     def discover(self, p: str) -> list[Cand]:
         if p in self.cache:
             return self.cache[p]
+        if self.discover_retry.get(p, 0) > time.time():
+            return []
         out: list[Cand] = []
         try:
             out = self._discover(p)
-        except Exception as e:  # noqa: BLE001 - discovery failure only skips this provider for now
-            log("finder", f"{p}: discovery failed ({type(e).__name__}: {str(e)[:100]}); provider skipped this run")
+        except Exception as e:  # noqa: BLE001 - discovery failure only skips this provider for a while
+            self.discover_retry[p] = time.time() + 90
+            log("finder", f"tier {TIER[p]} {p}: discovery failed ({type(e).__name__}: {redact(str(e))[:100]}); retry in 90 s")
+            return []
         out = [c for c in out if not self.free_guard(c.provider, c.model)]
         self.cache[p] = out
-        log("finder", f"{p}: {len(out)} verified-free model(s)" + (f" -> {out[0].model}" if out else ""))
+        log("finder", f"tier {TIER[p]} {p}: {len(out)} verified-free model(s)" + (f" -> {', '.join(c.model for c in out[:3])}" if out else ""))
         return out
 
     def _pick_documented(self, p, live_ids, vision_ids=()):
         want = [w for w in (env(f"STUDIO_{p.upper()}_MODELS").split(",") if env(f"STUDIO_{p.upper()}_MODELS") else DOCUMENTED.get(p, [])) if w]
         picked, seen = [], set()
         for w in want:
+            w = w.strip()
             for mid in live_ids:
                 if mid in seen:
                     continue
@@ -143,8 +223,10 @@ class Finder:
         if not split_keys(env(KEY_ENV[p])):
             return []
         override = [m.strip() for m in env(f"STUDIO_{p.upper()}_MODELS").split(",") if m.strip()]
+        dt = min(20, self.call_cap)
         if p == "google":
-            d = with_keys(KEY_ENV[p], lambda k: http_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=" + k, timeout=20))
+            gb = env("STUDIO_BASE_GOOGLE") or GOOGLE_BASE
+            d = with_keys(KEY_ENV[p], lambda k: http_json(f"{gb}/models?pageSize=200&key=" + k, timeout=dt))
             ids = [m["name"].split("/", 1)[1] for m in d.get("models", [])
                    if "generateContent" in (m.get("supportedGenerationMethods") or [])]
             return self._pick_documented(p, ids, vision_ids=set(ids))   # every Gemini text model accepts images
@@ -152,22 +234,25 @@ class Finder:
             if not env("CLOUDFLARE_ACCOUNT_ID"):
                 return []
             ids = override or DOCUMENTED["cloudflare"]
-            url = f"https://api.cloudflare.com/client/v4/accounts/{env('CLOUDFLARE_ACCOUNT_ID')}/ai/v1"
+            url = env("STUDIO_BASE_CLOUDFLARE") or f"https://api.cloudflare.com/client/v4/accounts/{env('CLOUDFLARE_ACCOUNT_ID')}/ai/v1"
             return [Cand(p, m, "documented-free-allocation(no-overage)", url=url) for m in ids]
         if p in ("huggingface", "deepinfra"):
             return [Cand(p, m, "user-named") for m in override]
         d = with_keys(KEY_ENV[p], lambda k: http_json((env(f"STUDIO_BASE_{p.upper()}") or BASE[p]) + "/models",
-                                                       headers=self._headers(k), timeout=25))
+                                                       headers=self._headers(k), timeout=dt))
         rows = d.get("data", d if isinstance(d, list) else [])
         if p == "openrouter":
             res = []
             for m in rows:
                 pr = m.get("pricing") or {}
                 zero = bool(pr) and all(float(v or 0) == 0 for v in pr.values() if str(v).replace(".", "", 1).replace("-", "", 1).isdigit())
-                mods = ((m.get("architecture") or {}).get("input_modalities") or [])
-                if m.get("id", "").endswith(":free") and zero:
-                    res.append(Cand(p, m["id"], "live-price-zero", vision="image" in mods))
-            res.sort(key=lambda c: (not c.vision, c.model))   # vision-capable first, then stable order
+                arch = m.get("architecture") or {}
+                mods = (arch.get("input_modalities") or [])
+                outs = (arch.get("output_modalities") or ["text"])
+                mid = m.get("id", "")
+                if mid.endswith(":free") and zero and "text" in outs and "image" not in outs and not NOT_CHAT.search(mid):
+                    res.append(Cand(p, mid, "live-price-zero", vision="image" in mods))
+            res.sort(key=lambda c: (-_size_b(c.model), c.model))   # biggest (best) free model first, stable order
             return res[:12]
         if p in ("together", "sambanova"):
             res = []
@@ -181,82 +266,133 @@ class Finder:
         return self._pick_documented(p, ids)
 
     # ---------------------------------------------------------------- queue
-    def queue(self, need_vision=False, runner_ok=False) -> list[Cand]:
+    def _usable(self, c: Cand, need_vision: bool) -> bool:
+        if need_vision and not c.vision:
+            return False
+        if c.key in self.blocked_model or self.cooldown.get(c.key, 0) > time.time():
+            return False
+        return has_usable_key(KEY_ENV[c.provider], c.model)
+
+    def queue(self, need_vision=False, runner_ok=False, skip=(), full=False) -> list[Cand]:
+        """Candidates for the next attempt: the models of the FIRST cloud tier that still has an untried usable model
+        (discovery of later tiers is lazy, so a healthy tier 1 costs no extra HTTP calls). `full=True` lists every tier.
+        The local last-resort model comes after all cloud tiers and only when the caller allows it."""
         q: list[Cand] = []
-        in_time = not self.runner_deadline or time.time() < self.runner_deadline
-        if runner_ok and self.runner_url and not need_vision and self.runner_fails < self.runner_max_fails and in_time:
-            q.append(Cand("runner", self.runner_label, "local-open-model", runner=True, url=self.runner_url,
-                          qwen=self.runner_qwen, timeout=self.runner_timeout, max_tokens=self.runner_tokens))
         for p in self.providers:
             if p in self.blocked_provider or not has_usable_key(KEY_ENV[p]):
                 continue
-            for c in self.discover(p):
-                if need_vision and not c.vision:
-                    continue
-                if c.key in self.blocked_model or self.cooldown.get(c.key, 0) > time.time():
-                    continue
-                q.append(c)
+            cands = [c for c in self.discover(p) if c.key not in skip and self._usable(c, need_vision)]
+            q.extend(cands)
+            if cands and not full:
+                return q
+        if runner_ok and self.runner_url and not need_vision and self.runner_fails < self.runner_max_fails \
+                and (not self.runner_deadline or time.time() < self.runner_deadline) and "runner|" + self.runner_label not in skip:
+            q.append(Cand("runner", self.runner_label, "local-open-model-last-resort", runner=True, url=self.runner_url,
+                          qwen=self.runner_qwen, timeout=self.runner_timeout, max_tokens=self.runner_tokens))
         return q
+
+    def _resting(self, need_vision: bool) -> dict[str, float]:
+        """{model key: seconds until usable again} for cloud models that are only RESTING (rate-limited), not dead or blocked."""
+        out: dict[str, float] = {}
+        now = time.time()
+        for p in self.providers:
+            if p in self.blocked_provider or not split_keys(env(KEY_ENV[p])):
+                continue
+            for c in self.cache.get(p, []):
+                if (need_vision and not c.vision) or c.key in self.blocked_model:
+                    continue
+                w = max(self.cooldown.get(c.key, 0) - now, key_wait(KEY_ENV[p], c.model), 0.0)
+                if 0 < w < float("inf"):
+                    out[c.key] = w
+        return out
 
     # ----------------------------------------------------------------- call
     def _call(self, c: Cand, system: str, user: str, images: list[bytes] | None, json_mode: bool, max_tokens: int, timeout: int):
+        eff = max(1, min(timeout, self.call_cap))
         if c.provider == "google":
             parts = [{"text": user}] + [{"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(b).decode()}} for b in (images or [])]
-            body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}],
-                    "generationConfig": {"temperature": 0.6, "maxOutputTokens": max_tokens,
-                                         **({"responseMimeType": "application/json"} if json_mode else {})}}
-            d = with_keys(KEY_ENV["google"], lambda k: http_json(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{c.model}:generateContent?key={k}",
-                method="POST", body=body, timeout=timeout))
-            return d["candidates"][0]["content"]["parts"][0]["text"]
-        base = c.url or env(f"STUDIO_BASE_{c.provider.upper()}") or BASE[c.provider]
-        content = user if not images else [{"type": "text", "text": user}] + [
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b).decode()}} for b in images]
-        body = {"model": c.model, "temperature": 0.6, "max_tokens": max_tokens,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
-        extra = {"X-Title": "microflow-studio"} if c.provider == "openrouter" else {}
-        url = base.rstrip("/") + "/chat/completions"
-        if c.runner:
-            # Qwen3 on a CPU: no thinking mode, a hard cap on tokens, and a long timeout (150 s is far too short)
-            if c.qwen:
-                body["messages"][1]["content"] = (content if isinstance(content, str) else str(content)) + "\n/no_think"
-                body["chat_template_kwargs"] = {"enable_thinking": False}
-                body["top_p"], body["top_k"] = 0.8, 20
-            else:
-                body["top_p"], body["top_k"] = 0.95, 64          # Gemma 3 recommended sampling
-            body["max_tokens"] = min(max_tokens, c.max_tokens or env_int("STUDIO_RUNNER_MAX_TOKENS", 3500))
-            if json_mode:
-                body["response_format"] = {"type": "json_object"}
-            d = http_json(url, method="POST", headers=extra, body=body, timeout=max(timeout, c.timeout or env_int("STUDIO_RUNNER_TIMEOUT", 900)))
+            gen = {"temperature": 0.7, "maxOutputTokens": max_tokens, **({"responseMimeType": "application/json"} if json_mode else {})}
+            budget = env_int("STUDIO_GEMINI_THINKING", 0)         # 0 = thinking off: faster, and no tokens lost before the JSON
+            if budget >= 0 and c.model.startswith("gemini-2.5"):
+                gen["thinkingConfig"] = {"thinkingBudget": budget}
+            body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}], "generationConfig": gen}
+            gb = env("STUDIO_BASE_GOOGLE") or GOOGLE_BASE
+            d = with_keys(KEY_ENV["google"], lambda k: http_json(f"{gb}/models/{c.model}:generateContent?key={k}",
+                                                                 method="POST", body=body, timeout=eff, total_timeout=eff), scope=c.model)
+            txt = "".join(str(p.get("text", "")) for p in d["candidates"][0]["content"]["parts"] if not p.get("thought"))
         else:
-            d = with_keys(KEY_ENV[c.provider], lambda k: http_json(
-                url, method="POST", headers={**self._headers(k), **extra}, body=body, timeout=timeout))
-        txt = d["choices"][0]["message"]["content"]
-        if c.runner and txt:
-            txt = re.sub(r"<think>.*?</think>", "", str(txt), flags=re.S).strip()
-        if not txt or not str(txt).strip():
+            base = c.url or env(f"STUDIO_BASE_{c.provider.upper()}") or BASE[c.provider]
+            utext = user
+            if (c.runner and c.qwen) or (not c.runner and "qwen" in c.model.lower()):
+                utext = user + "\n/no_think"                       # Qwen3 soft switch: answer now, no long reasoning
+            content = utext if not images else [{"type": "text", "text": utext}] + [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b).decode()}} for b in images]
+            body = {"model": c.model, "temperature": 0.7, "max_tokens": max_tokens,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+            extra = {"X-Title": "microflow-studio"} if c.provider == "openrouter" else {}
+            url = base.rstrip("/") + "/chat/completions"
+            if c.runner:
+                # a small local Qwen3 on a CPU: no thinking mode, a hard cap on tokens, and its own (longer) timeout
+                if c.qwen:
+                    body["chat_template_kwargs"] = {"enable_thinking": False}
+                    body["top_p"], body["top_k"] = 0.8, 20
+                else:
+                    body["top_p"], body["top_k"] = 0.95, 64          # Gemma 3 recommended sampling
+                body["max_tokens"] = min(max_tokens, c.max_tokens or env_int("STUDIO_LOCAL_MAX_TOKENS", 2500))
+                if json_mode:
+                    body["response_format"] = {"type": "json_object"}
+                leff = min(c.timeout or self.local_cap, self.local_cap)
+                d = http_json(url, method="POST", headers=extra, body=body, timeout=leff, total_timeout=leff)
+            else:
+                d = with_keys(KEY_ENV[c.provider], lambda k: http_json(
+                    url, method="POST", headers={**self._headers(k), **extra}, body=body, timeout=eff, total_timeout=eff), scope=c.model)
+            txt = _text_of(d["choices"][0]["message"].get("content"))
+        txt = re.sub(r"<think>.*?</think>", "", str(txt), flags=re.S).strip()
+        if "<think>" in txt:
+            raise ValueError("the model used all its tokens thinking and gave no answer")
+        if not txt:
             raise ValueError("empty answer")
         return txt
 
     def ask(self, task: str, system: str, user: str, *, validate: Callable | None = None, json_mode: bool = True,
             images: list[bytes] | None = None, runner_ok: bool = False, max_attempts: int = 10,
-            max_tokens: int = 4096, timeout: int = 150, repair_rounds: int = 0):
+            max_tokens: int = 4096, timeout: int = 60, repair_rounds: int = 0):
         """Return (parsed_or_text, label). `validate(obj)` may raise ValueError to reject an answer.
 
-        repair_rounds > 0: a rejected answer is NOT thrown away blindly. The validator's message (what is wrong and where)
-        and the rejected answer are sent back to the SAME model, which must fix its own code; only when the repair rounds
-        are used up does the next model/provider get the task."""
+        Walks the tiers in order (see the module docstring). repair_rounds > 0: a rejected answer is sent back to the SAME
+        model together with the validator's message (capped by STUDIO_REPAIR_ROUNDS); only when that fails does the next
+        model/tier get the task. runner_ok=True allows the last-resort local model for this task."""
+        if time.time() > self.ai_deadline:
+            raise PipelineError(f"{task}: the AI time budget of this run is used up")
         need_vision = bool(images)
+        repair_rounds = min(repair_rounds, self.max_repair)
         tried: list[str] = []
-        for attempt in range(max_attempts):
+        t_task = time.time()
+        waited = 0.0
+        attempts = 0
+        while attempts < max_attempts:
             if self.calls >= self.max_calls:
                 raise PipelineError(f"AI call budget exhausted ({self.max_calls}) during {task}")
-            q = self.queue(need_vision, runner_ok)
-            q = [c for c in q if c.key not in tried]
+            q = self.queue(need_vision, runner_ok, skip=tried)
+            if time.time() - t_task > self.task_budget:               # cloud tiers had their time: only the local last resort is left
+                q = [c for c in q if c.runner]
             if not q:
+                resting = self._resting(need_vision)
+                wait = min(resting.values()) if resting else None
+                if (wait is not None and wait <= self.cooldown_wait and waited + wait <= self.cooldown_wait
+                        and self.wait_left >= wait and time.time() - t_task + wait < self.task_budget):
+                    log("finder", f"{task}: all tiers resting, the nearest is back in {wait:.0f}s - waiting instead of loading the local model")
+                    time.sleep(wait + 0.5)
+                    waited += wait
+                    self.wait_left -= int(wait + 1)
+                    tried = [k for k in tried if not (k in resting and resting[k] <= wait + 0.5)]   # those are back: they may be tried again
+                    continue
+                if runner_ok and not need_vision and self._start_local():
+                    continue
                 break
             c = q[0]
             tried.append(c.key)
+            attempts += 1
             self.calls += 1
             self.usage[c.provider] = self.usage.get(c.provider, 0) + 1
             t0 = time.time()
@@ -270,8 +406,7 @@ class Finder:
                             obj = validate(obj) or obj
                         break
                     except ValueError as ve:                       # includes JSONDecodeError, svgsafe.UnsafeSvg, scene_code.ArtError
-                        out_of_time = c.runner and self.runner_deadline and time.time() >= self.runner_deadline
-                        if rnd >= repair_rounds or out_of_time or self.calls >= self.max_calls:
+                        if rnd >= repair_rounds or time.time() > self.ai_deadline or self.calls >= self.max_calls or time.time() - t_task > self.task_budget:
                             raise
                         self.calls += 1
                         self.usage[c.provider] = self.usage.get(c.provider, 0) + 1
@@ -279,25 +414,36 @@ class Finder:
                         log("ai", f"{task}: {c.provider}/{c.model} answer rejected ({why[:160]}); sending the error back for repair {rnd + 1}/{repair_rounds}")
                         prompt = (user + f"\n\nYOUR PREVIOUS ANSWER WAS REJECTED. Fix exactly this and return the complete corrected JSON object: {why}\n"
                                   f"Previous answer (shortened): {str(raw)[:2400]}")
-                self.history.append({"task": task, "provider": c.provider, "model": c.model, "ok": True, "s": round(time.time() - t0, 1)})
-                log("ai", f"{task}: ok via {c.provider}/{c.model} ({c.evidence}) in {time.time() - t0:.1f}s")
+                self.bad_streak.pop(c.key, None)
+                self.history.append({"task": task, "provider": c.provider, "model": c.model, "tier": c.tier, "ok": True, "s": round(time.time() - t0, 1)})
+                log("ai", f"{task}: ok via tier {c.tier} {c.provider}/{c.model} ({c.evidence}) in {time.time() - t0:.1f}s")
                 return obj, f"{c.provider}/{c.model}"
             except urllib.error.HTTPError as e:
                 code = e.code
                 if c.runner:
                     self.runner_fails += 1
-                self._penalize(c, code)
-                self.history.append({"task": task, "provider": c.provider, "model": c.model, "ok": False, "err": f"HTTP {code}"})
-                log("ai", f"{task}: {c.provider}/{c.model} HTTP {code}; next model/provider")
-            except Exception as e:  # noqa: BLE001 - any failure -> next candidate
+                self._penalize(c, code, e)
+                self.history.append({"task": task, "provider": c.provider, "model": c.model, "tier": c.tier, "ok": False, "err": f"HTTP {code}"})
+                log("ai", f"{task}: tier {c.tier} {c.provider}/{c.model} HTTP {code}; next model/tier")
+            except ValueError as e:        # the model answered, but the answer was unusable: the model is healthy, do not bench it for long
                 if c.runner:
                     self.runner_fails += 1
-                self.cooldown[c.key] = time.time() + (30 if c.runner else 120)
-                self.history.append({"task": task, "provider": c.provider, "model": c.model, "ok": False, "err": type(e).__name__})
-                log("ai", f"{task}: {c.provider}/{c.model} failed ({type(e).__name__}: {redact(str(e))[:140]}); next")
+                n = self.bad_streak.get(c.key, 0) + 1
+                self.bad_streak[c.key] = n
+                if n >= 3:
+                    self.cooldown[c.key] = time.time() + 120
+                    self.bad_streak[c.key] = 0
+                self.history.append({"task": task, "provider": c.provider, "model": c.model, "tier": c.tier, "ok": False, "err": "invalid answer"})
+                log("ai", f"{task}: tier {c.tier} {c.provider}/{c.model} gave an unusable answer ({redact(str(e))[:120]}); next")
+            except Exception as e:  # noqa: BLE001 - timeout / connection / anything else -> next candidate
+                if c.runner:
+                    self.runner_fails += 1
+                self.cooldown[c.key] = time.time() + (30 if c.runner else 60)
+                self.history.append({"task": task, "provider": c.provider, "model": c.model, "tier": c.tier, "ok": False, "err": type(e).__name__})
+                log("ai", f"{task}: tier {c.tier} {c.provider}/{c.model} failed ({type(e).__name__}: {redact(str(e))[:140]}); next")
         raise PipelineError(f"{task}: no free model produced a valid answer (tried {len(tried)}: {', '.join(tried[-6:])})")
 
-    def _penalize(self, c: Cand, code: int):
+    def _penalize(self, c: Cand, code: int, err: urllib.error.HTTPError | None = None):
         if code in (401, 403):
             if c.runner:
                 self.blocked_model.add(c.key)
@@ -306,10 +452,26 @@ class Finder:
         elif code in (402, 404):
             self.blocked_model.add(c.key)         # 402 = would be billed: never retry this model
         elif code == 429:
-            self.cooldown[c.key] = time.time() + 90
+            wait = 60.0
+            try:
+                ra = err.headers.get("Retry-After") if err is not None else None
+                if ra and str(ra).strip().replace(".", "", 1).isdigit():
+                    wait = max(15.0, min(float(ra), 900.0))
+                body = err.read(800).decode("utf-8", "replace") if err is not None else ""
+                if DAILY.search(body):
+                    wait = max(wait, 1800.0)                # a DAILY limit will not be back in a minute
+            except Exception:  # noqa: BLE001
+                pass
+            self.cooldown[c.key] = time.time() + wait
+        elif code in (400, 413):
+            self.cooldown[c.key] = time.time() + 45   # request too large for this model's limit right now / unsupported option
         else:
-            self.cooldown[c.key] = time.time() + 150
+            self.cooldown[c.key] = time.time() + 90
 
     def report(self) -> dict:
-        return {"calls": self.calls, "per_provider": self.usage, "blocked_providers": self.blocked_provider,
-                "history": self.history[-60:]}
+        tiers = {}
+        for h in self.history:
+            t = tiers.setdefault(f"tier{h.get('tier', '?')}:{h['provider']}", {"ok": 0, "failed": 0})
+            t["ok" if h["ok"] else "failed"] += 1
+        return {"calls": self.calls, "per_provider": self.usage, "per_tier": tiers, "blocked_providers": self.blocked_provider,
+                "local_last_resort_started": bool(self.local_tried and self.runner_url), "history": self.history[-60:]}

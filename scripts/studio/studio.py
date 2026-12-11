@@ -6,7 +6,7 @@
   -> final video + thumbnail + metadata + honest QC report.
 
 Outputs (in --out): final.mp4, thumb_src.jpg, thumb.jpg, studio_meta.json, qc_report.json, bgm_credit.txt
-Caps: STUDIO_SCENE_RETRIES (default 2 regenerations per scene), STUDIO_MAX_AI_CALLS (160), per-call max_attempts.
+Caps: STUDIO_SCENE_RETRIES (default 1, hard maximum 1 regeneration per scene), STUDIO_MAX_AI_CALLS (160), per-call max_attempts.
 """
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ class Studio:
     def __init__(self, args, rfp, finder: Finder, work: Path, out: Path):
         self.a, self.rfp, self.f, self.work, self.out = args, rfp, finder, work, out
         self.n = args.scenes
-        self.retries = env_int("STUDIO_SCENE_RETRIES", 2)
+        self.retries = max(0, min(env_int("STUDIO_SCENE_RETRIES", 1), 1))      # QC repair: at most ONE regeneration per scene
         self.report = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "stages": {}, "scenes": [], "limits": []}
 
     # ---- stages
@@ -204,7 +204,7 @@ class Studio:
         thumb = w / "thumb_raw.jpg" if idx == 0 else None
         cmd = [sys.executable, str(self.rfp.RENDERER), "--idx", str(idx), "--total", str(self.n), "--scene-json", str(sj),
                "--audio", str(aud), "--duration", f"{dur:.3f}", "--out", str(anim)] + (["--thumb", str(thumb)] if thumb else [])
-        r = subprocess.run(cmd, capture_output=True, text=True, env=self.rfp.render_env(), timeout=900)
+        r = subprocess.run(cmd, capture_output=True, text=True, env=self.rfp.render_env(), timeout=env_int("STUDIO_SCENE_RENDER_TIMEOUT", 900))
         if r.returncode != 0 or not anim.exists():
             raise PipelineError(f"render scene {idx + 1} failed: {(r.stderr or r.stdout)[-300:]}")
         seg = w / f"seg_{idx}.mp4"

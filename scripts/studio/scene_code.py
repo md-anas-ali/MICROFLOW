@@ -29,7 +29,7 @@ LIGHTS = ("none", "warm", "cool", "golden", "night")
 ENTERS = ("none", "slide_left", "slide_right", "pop", "drop")
 ANIMS = ("none", "float", "sway", "pulse", "spin", "bob", "drift", "flicker", "pop", "fade_in", "slide_in", "wipe")
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
-MAX_BG, MAX_PROPS, MAX_CARDS = 5, 6, 3
+MAX_BG, MAX_PROPS, MAX_CARDS = 6, 6, 3
 MIN_BG_NODES = 14
 
 
@@ -209,7 +209,7 @@ def build_scene(obj: Any, *, sb: dict, palette: dict, scene_idx: int, actor_ids:
     if isinstance(raw_bg, dict):
         raw_bg = raw_bg.get("layers")
     if not isinstance(raw_bg, list) or not raw_bg:
-        raise ArtError("'background' must be a list of 3-5 SVG layers [{svg, depth, anim}] drawn on a 540x960 canvas: sky gradient, far shapes, mid shapes, ground, foreground details")
+        raise ArtError("'background' must be a list of 4-6 SVG layers [{svg, depth, anim}] drawn on a 540x960 canvas: sky gradient, far shapes, mid shapes, ground, foreground details")
     bg: list[dict] = []
     for i, L in enumerate(raw_bg[:MAX_BG]):
         if not isinstance(L, dict):

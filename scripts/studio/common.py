@@ -52,15 +52,28 @@ def split_keys(raw: str) -> list[str]:
     return out
 
 
-def has_usable_key(name: str) -> bool:
+def _kid(key: str, scope: str = "") -> str:
+    return f"{scope}\x00{key}" if scope else key
+
+
+# `scope` = a model id. A rate limit (429) or a server error (5xx) is remembered per (key, model): Gemini, Groq and Cerebras
+# count their free-tier limits per model, so gemini-2.5-flash being busy must not also lock gemini-2.5-flash-lite.
+# A rejected key (401/402/403) is dead for every model.
+def key_wait(name: str, scope: str = "") -> float:
+    """Seconds until a key of env var `name` may be used for `scope` (0 = usable now, inf = every key is dead)."""
     now = time.time()
-    return any(k not in _KEY_DEAD and _KEY_COOL.get(k, 0) <= now for k in split_keys(os.environ.get(name, "")))
+    waits = [max(0.0, _KEY_COOL.get(_kid(k, scope), 0) - now) for k in split_keys(os.environ.get(name, "")) if k not in _KEY_DEAD]
+    return min(waits) if waits else float("inf")
 
 
-def usable_keys(name: str) -> list[str]:
+def has_usable_key(name: str, scope: str = "") -> bool:
+    return key_wait(name, scope) <= 0
+
+
+def usable_keys(name: str, scope: str = "") -> list[str]:
     """Keys of env var `name` that may be used right now, rotated so that load is spread across them."""
     now = time.time()
-    ok = [k for k in split_keys(os.environ.get(name, "")) if k not in _KEY_DEAD and _KEY_COOL.get(k, 0) <= now]
+    ok = [k for k in split_keys(os.environ.get(name, "")) if k not in _KEY_DEAD and _KEY_COOL.get(_kid(k, scope), 0) <= now]
     if len(ok) > 1:
         i = _KEY_RR.get(name, 0) % len(ok)
         _KEY_RR[name] = i + 1
@@ -68,23 +81,30 @@ def usable_keys(name: str) -> list[str]:
     return ok
 
 
-def key_failed(key: str, code: int) -> None:
+def key_failed(key: str, code: int, scope: str = "") -> None:
     if code in (401, 402, 403):
         _KEY_DEAD.add(key)
     elif code == 429 or code >= 500:
-        n = _KEY_STRIKES.get(key, 0) + 1
-        _KEY_STRIKES[key] = n
-        _KEY_COOL[key] = time.time() + min(60 * 2 ** (n - 1), 1800)   # 1, 2, 4 ... max 30 minutes
+        kid = _kid(key, scope)
+        n = _KEY_STRIKES.get(kid, 0) + 1
+        _KEY_STRIKES[kid] = n
+        _KEY_COOL[kid] = time.time() + min(30 * 2 ** (n - 1), 1800)   # 30 s, 1, 2, 4 ... max 30 minutes
 
 
-def with_keys(name: str, fn):
+def key_ok(key: str, scope: str = "") -> None:
+    _KEY_STRIKES.pop(_kid(key, scope), None)
+
+
+def with_keys(name: str, fn, scope: str = ""):
     """Call fn(key) with each usable key of env var `name` until one works.
     HTTP 401/402/403/429/5xx (and Gemini's 400 'API key not valid') move on to the next key; any other error is raised.
     When every key failed, the last HTTPError is raised so existing `except HTTPError` handlers keep working."""
     last: Exception | None = None
-    for key in usable_keys(name):
+    for key in usable_keys(name, scope):
         try:
-            return fn(key)
+            res = fn(key)
+            key_ok(key, scope)
+            return res
         except urllib.error.HTTPError as e:
             if e.code == 400:
                 try:
@@ -97,7 +117,7 @@ def with_keys(name: str, fn):
                     continue
                 raise
             if e.code in (401, 402, 403, 429) or e.code >= 500:
-                key_failed(key, e.code)
+                key_failed(key, e.code, scope)
                 last = e
                 continue
             raise
@@ -144,15 +164,27 @@ class PipelineError(RuntimeError):
     pass
 
 
-def http_json(url, *, method="GET", headers=None, body=None, timeout=120):
+def http_json(url, *, method="GET", headers=None, body=None, timeout=120, total_timeout=None):
+    """JSON over HTTP. `timeout` is the socket timeout; `total_timeout` (default = timeout) is a hard wall-clock limit for the
+    WHOLE answer, so a server that drips bytes slowly can never keep a job waiting past it."""
     data = None
     h = {"User-Agent": "microflow-studio/1.0", **(headers or {})}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         h.setdefault("Content-Type", "application/json")
+    cap = float(total_timeout or timeout)
+    t0 = time.monotonic()
     req = urllib.request.Request(url, data=data, method=method, headers=h)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    chunks: list[bytes] = []
+    with urllib.request.urlopen(req, timeout=min(float(timeout), cap)) as r:
+        while True:
+            if time.monotonic() - t0 > cap:
+                raise TimeoutError(f"no complete answer within {cap:.0f}s")
+            part = r.read1(65536) if hasattr(r, "read1") else r.read(4096)     # returns as soon as ANY bytes arrive, so the deadline is checked often
+            if not part:
+                break
+            chunks.append(part)
+    return json.loads(b"".join(chunks).decode("utf-8", "replace"))
 
 
 def http_bytes(url, *, method="GET", headers=None, body=None, timeout=180) -> bytes:

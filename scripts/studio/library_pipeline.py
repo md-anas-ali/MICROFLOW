@@ -1,19 +1,20 @@
-"""Zero-asset pipeline: ONE local model (Qwen3-14B) writes the script AND all the art code. No stock image, no library asset.
+"""Zero-asset pipeline: free CLOUD models (6 tiers) write the script AND all the art code. No stock image, no library asset.
 
-  script       research + hook-driven emotional Bangla script + living dialogue          (Qwen3-14B)
+  script       research + hook-driven emotional / mysterious Bangla script + living dialogue
   voices       Edge-TTS, one distinct Bangla voice per character
-  storyboard   scene split, staging, camera, SFX plan, art direction                      (Qwen3-14B)
-  rigs         every character drawn from scratch: body, head, arm, 8 expressions, mouth, blink   (Qwen3-14B)
-  scene code   every scene: layered gradient background, vector props, acting, info cards, camera path, effects (Qwen3-14B)
+  storyboard   scene split, staging, camera, SFX plan, art direction
+  rigs         every character drawn from scratch: body, head, arm, 8 expressions, mouth, blink
+  scene code   every scene: layered gradient background, vector props, acting, info cards, camera path, effects
   preflight    ONE still frame of every scene is rendered by Remotion first; a crash or a blank/flat picture is sent back to
                the model with the exact error, and the model fixes its own code (bounded)
   render       Remotion (Chromium) per scene; a scene whose render fails is sent back the same way
-  QC           pixel + audio; only failing scenes are rewritten and re-rendered
+  QC           pixel + audio; only failing scenes are rewritten and re-rendered - AT MOST ONCE (STUDIO_SCENE_RETRIES is capped at 1)
   final        BGM mix, thumbnail, metadata
 
-The model is loaded ONCE and stays loaded for the whole run. Free Gemini / Groq (STUDIO_BACKUP_PROVIDERS) take over for a stage
-when the local model cannot load or its time budget for that stage is used up. If even they cannot produce a usable drawing, the
-scene is drawn by CODE (procedural.py) - still no stock asset - and the report says so.
+AI routing (see finder.py): Gemini -> Groq -> Cerebras -> Mistral -> OpenRouter :free -> Cloudflare Workers AI; when ALL of them are
+exhausted, and only then, a small local Qwen3-4B is started as the last resort (never the old 14B). If even that cannot produce a
+usable drawing, the scene is drawn by CODE (procedural.py) - still no stock asset - and the report says so.
+Every cloud call is cut off after STUDIO_CALL_TIMEOUT seconds (60), so no step can hang for hours.
 """
 from __future__ import annotations
 
@@ -35,6 +36,13 @@ from studio import audio_mix, casting, modes, procedural, prompts_lib, qc, scene
 from studio.common import PipelineError, env, env_int, log, truthy, write_json                              # noqa: E402
 from studio.finder import Finder                                                                           # noqa: E402
 from studio.local_models import MODEL_KEY, Manager                                                         # noqa: E402
+
+MAX_QC_RETRIES = 1                       # hard ceiling: a scene is repaired at most ONCE, whatever the environment says
+
+
+def qc_retries() -> int:
+    """How many times a failing scene may be rewritten: STUDIO_SCENE_RETRIES, but NEVER more than MAX_QC_RETRIES (1)."""
+    return max(0, min(env_int("STUDIO_SCENE_RETRIES", MAX_QC_RETRIES), MAX_QC_RETRIES))
 
 BN = re.compile(r"[\u0980-\u09FF]")
 HEXCOL = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -97,6 +105,12 @@ def script_validator(n: int, wmin: int, wmax: int):
             raise ValueError("the script starts with a greeting/intro: start inside the drama or with a shocking question instead")
         if n >= 4 and talk_scenes < max(2, n // 2):
             raise ValueError(f"only {talk_scenes} scenes have dialogue: make the characters talk to each other in at least {max(2, n // 2)} scenes")
+        emos = {d["emotion"] for s in sc for d in s["dialogue"] if d["emotion"] != "neutral"}
+        if n >= 4 and len(emos) < 3:
+            raise ValueError(f"the dialogue shows only {len(emos)} different feelings: the characters must visibly feel at least 3 different emotions (e.g. surprised, scared, sad, laughing, angry, thinking) across the story")
+        spoken_all = " ".join([s["narration"]] + [d["text"] for s in sc for d in s["dialogue"]])
+        if n >= 4 and len(re.findall(r"[?!]|\.\.\.|…", spoken_all)) < max(2, n // 2):
+            raise ValueError("the spoken text is too flat: use ? ! and ... so the voice can act (questions, gasps, pauses)")
         for k in ("title", "description", "thumbText"):
             if not str(o.get(k, "")).strip():
                 raise ValueError(f"missing {k}")
@@ -107,7 +121,11 @@ def script_validator(n: int, wmin: int, wmax: int):
     return v
 
 
-def board_validator(n: int, cast_ids: list[str], mode: str):
+BEAT_SFX = {"hook": "impact", "curiosity": "whoosh", "tension": "heartbeat", "surprise": "rise", "heart": "ding", "payoff": "pop"}
+SETTING_AMBIENT = {"rural_day": "birds", "rural_dusk": "wind", "night": "wind", "river": "water", "field": "wind", "city": "crowd"}
+
+
+def board_validator(n: int, cast_ids: list[str], mode: str, beats: list[str] | None = None):
     base = modes.MODES[mode]["palette"]
 
     def v(o):
@@ -134,7 +152,19 @@ def board_validator(n: int, cast_ids: list[str], mode: str):
             s["graphic"] = s.get("graphic") if s.get("graphic") in ("none", "cards", "chart") else "none"
             s["sfx_plan"] = [{"cue": p["cue"], "at": SC._num(p.get("at"), 0.0, 1.0, 0.0), "gain": SC._num(p.get("gain"), 0.2, 0.8, 0.45)}
                              for p in (s.get("sfx_plan") or []) if isinstance(p, dict) and p.get("cue") in prompts_lib.SFX_NOW][:3]
-            s["ambient"] = s.get("ambient") if s.get("ambient") in prompts_lib.sfx.AMBIENT else None
+            s["ambient"] = s.get("ambient") if s.get("ambient") in prompts_lib.sfx.AMBIENT else SETTING_AMBIENT.get(s["setting"])
+            # a living soundscape: at least two cues per scene (a scene opener + a cue on its emotional beat), filled in by code if the model forgot
+            have = {p["cue"] for p in s["sfx_plan"]}
+            beat = (beats[i] if beats and i < len(beats) else "") or ""
+            if len(s["sfx_plan"]) < 2:
+                if i == 0 and "impact" not in have:
+                    s["sfx_plan"].append({"cue": "impact", "at": 0.0, "gain": 0.5})
+                elif "whoosh" not in have and i > 0:
+                    s["sfx_plan"].append({"cue": "whoosh", "at": 0.0, "gain": 0.35})
+                bc = BEAT_SFX.get(beat)
+                if bc and bc not in {p["cue"] for p in s["sfx_plan"]}:
+                    s["sfx_plan"].append({"cue": bc, "at": 0.55, "gain": 0.45})
+            s["sfx_plan"] = s["sfx_plan"][:3]
             s["on_screen"] = str(s.get("on_screen") or "")[:30]
         return o
     return v
@@ -145,6 +175,20 @@ class _NullCtx:
         return None
 
     def __exit__(self, *a):
+        return False
+
+
+class _LocalGuard:
+    """The local last-resort model is started lazily by the Finder; whatever happens, it is stopped when the run ends."""
+
+    def __init__(self, finder: Finder):
+        self.f = finder
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *a):
+        self.f.stop_local()
         return False
 
 
@@ -159,20 +203,18 @@ class Pipeline:
         self.report = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": self.mode, "stages": {}, "scenes": [], "limits": [], "models": {},
                        "assets": {"stock_or_library_assets_used": 0}}
 
-    # ---- which model answers the next stage: the loaded local model (with a time budget), else the free backups
-    def stage(self, name: str, fn, minutes: int):
-        if self.mgr is None or not truthy("STUDIO_LOCAL_MODELS", True):
-            self.report["models"][name] = "backup providers only" if self.mgr is not None else "as configured"
-            return fn()
-        r = self.runner
-        if r:
-            self.f.set_runner(r.url, r.spec.label, qwen=r.spec.qwen, timeout=r.spec.timeout,
-                              max_tokens=env_int("STUDIO_LOCAL_MAX_TOKENS", 5000), stage_minutes=env_int(f"STUDIO_STAGE_MIN_{name.upper()}", minutes))
-            self.report["models"][name] = r.spec.label
-        else:
-            self.f.clear_runner()
-            self.report["models"][name] = "backup providers (local model unavailable)"
+    # ---- which model answers a stage: the cloud tiers decide (finder.py); the local model is only a lazy last resort
+    def stage(self, name: str, fn, minutes: int = 0):
+        self.report["models"][name] = "cloud tiers 1-6 (local Qwen3-4B only as last resort)" if self.local_on() else "cloud tiers 1-6"
         return fn()
+
+    def local_on(self) -> bool:
+        return self.mgr is not None and truthy("STUDIO_LOCAL_MODELS", True)
+
+    @staticmethod
+    def art_local() -> bool:
+        """The 4B last-resort model may also write drawing code only when asked (it is slow and weak at it)."""
+        return truthy("STUDIO_LOCAL_ART", False)
 
     # ---- stage: script
     def stage_script(self):
@@ -182,14 +224,14 @@ class Pipeline:
             if not isinstance(o, dict) or len([x for x in o.get("facts", []) if isinstance(x, dict)]) < 3:
                 raise ValueError("need at least 3 facts")
         try:
-            rs, who = self.f.ask("research", sysm, user, validate=rv, runner_ok=True, max_attempts=6, max_tokens=1800, repair_rounds=1)
+            rs, who = self.f.ask("research", sysm, user, validate=rv, runner_ok=True, max_attempts=8, max_tokens=1800, repair_rounds=1)
             self.report["stages"]["research"] = who
         except PipelineError as e:
             self.report["limits"].append("research skipped: " + str(e)[:140])
             rs = {"angle": self.a.topic, "facts": []}
         wmin, wmax = env_int("STUDIO_WORDS_MIN", self.n * 16), env_int("STUDIO_WORDS_MAX", self.n * 30)
         sysm, user = prompts_lib.script(self.a.topic, self.mode, rs, self.n, wmin, wmax, [])
-        obj, who = self.f.ask("script", sysm, user, validate=script_validator(self.n, wmin, wmax), runner_ok=True, max_attempts=10, max_tokens=3800, repair_rounds=2)
+        obj, who = self.f.ask("script", sysm, user, validate=script_validator(self.n, wmin, wmax), runner_ok=True, max_attempts=12, max_tokens=3800, repair_rounds=2)
         self.report["stages"]["script"] = who
         return rs, obj
 
@@ -209,7 +251,7 @@ class Pipeline:
     def stage_board(self, script_obj):
         cast_info = [{"id": c["id"], "name": c.get("name", ""), "tags": c["tags"], "look": c["look"]} for c in script_obj["cast"]]
         sysm, user = prompts_lib.storyboard(self.a.topic, self.mode, script_obj, cast_info, self.n)
-        obj, who = self.f.ask("storyboard", sysm, user, validate=board_validator(self.n, [c["id"] for c in cast_info], self.mode), runner_ok=True, max_attempts=8, max_tokens=5000, repair_rounds=2)
+        obj, who = self.f.ask("storyboard", sysm, user, validate=board_validator(self.n, [c["id"] for c in cast_info], self.mode, beats=[s.get("beat", "") for s in script_obj["scenes"]]), runner_ok=True, max_attempts=10, max_tokens=5000, repair_rounds=2)
         self.report["stages"]["storyboard"] = who
         return obj
 
@@ -226,7 +268,7 @@ class Pipeline:
                 return rig
             try:
                 sysm, user = prompts_lib.rig_body(c, self.mode, pal)
-                rig, who = self.f.ask("rig_body", sysm, user, validate=vb, runner_ok=True, max_attempts=6, max_tokens=4200, repair_rounds=2)
+                rig, who = self.f.ask("rig_body", sysm, user, validate=vb, runner_ok=self.art_local(), max_attempts=8, max_tokens=4200, repair_rounds=2)
                 self.report["stages"].setdefault("rigs", {})[cid] = who
             except PipelineError as e:
                 self.report["limits"].append(f"character {cid}: no model produced a usable drawing, drawn by code instead ({str(e)[:90]})")
@@ -239,7 +281,7 @@ class Pipeline:
                     return SC.build_rig(raw, cid, tags, idx)
                 try:
                     sysm, user = prompts_lib.rig_faces(c, rig["skin"], holder["raw"].get("hair") or "#241611")
-                    rig, who = self.f.ask("rig_faces", sysm, user, validate=vf, runner_ok=True, max_attempts=5, max_tokens=3600, repair_rounds=2)
+                    rig, who = self.f.ask("rig_faces", sysm, user, validate=vf, runner_ok=self.art_local(), max_attempts=8, max_tokens=3600, repair_rounds=2)
                     self.report["stages"].setdefault("faces", {})[cid] = who
                 except PipelineError as e:
                     self.report["limits"].append(f"character {cid}: expressions drawn by code ({str(e)[:90]})")
@@ -257,7 +299,7 @@ class Pipeline:
         dur = vo["dur"] + 0.4
         sysm, user = prompts_lib.scene_code(self.mode, pal, sb, board["style"]["mood"], narr, notes, dur, prev_hint, fix, prev)
         scene, who = self.f.ask("scene_code", sysm, user, validate=lambda o: SC.build_scene(o, sb=sb, palette=pal, scene_idx=i, actor_ids=ids),
-                                runner_ok=True, max_attempts=6, max_tokens=5000, repair_rounds=2)
+                                runner_ok=self.art_local(), max_attempts=8, max_tokens=5600, repair_rounds=2)
         self.report["stages"].setdefault("scene_code", {})[str(i + 1)] = who
         self.scene_src[i] = "ai"
         return scene
@@ -277,6 +319,33 @@ class Pipeline:
         return json.dumps({"background": [{"svg": l["svg"][:700], "depth": l["depth"]} for l in scene["bg"]], "props": [p["svg"][:300] for p in scene["props"]][:3],
                            "camera": scene["camera"]["keys"], "fx": scene["fx"]}, ensure_ascii=False)
 
+    # ---- acting: the face of a speaker follows the feeling the script gave that line
+    @staticmethod
+    def line_emotions(script_obj: dict, vo: dict, i: int) -> dict[str, list[tuple[float, str]]]:
+        """{actor id: [(second the line starts, emotion)]} from the script's dialogue and the real voice timeline."""
+        dl = script_obj["scenes"][i]["dialogue"]
+        lines = [ln for ln in vo["lines"] if ln["speaker"] != "narrator"]
+        out: dict[str, list[tuple[float, str]]] = {}
+        for d, ln in zip(dl, lines):
+            if d.get("emotion") in prompts_lib.EMOTIONS:
+                out.setdefault(d["speaker"], []).append((float(ln["start"]), d["emotion"]))
+        return out
+
+    @staticmethod
+    def merge_emotions(track: list[dict], said: list[tuple[float, str]], dur: float) -> list[dict]:
+        """Model-written expression keys + one key per spoken line (not neutral), time-sorted, no two equal neighbours."""
+        keys = list(track) + [{"t": round(max(0.0, min(t, dur - 0.2)), 3), "e": e} for t, e in said if e != "neutral"]
+        keys.sort(key=lambda k: k["t"])
+        out: list[dict] = []
+        for k in keys:
+            if out and out[-1]["e"] == k["e"]:
+                continue
+            if out and abs(out[-1]["t"] - k["t"]) < 0.25:
+                out[-1] = k                                  # two keys on top of each other: the later (the spoken one) wins
+                continue
+            out.append(k)
+        return out or [{"t": 0.0, "e": "neutral"}]
+
     # ---- scene + voice + audio -> renderer payload
     def finalize(self, i, scene, board, vo, script_obj):
         sb, pal = board["scenes"][i], board["style"]["palette"]
@@ -284,9 +353,11 @@ class Pipeline:
         sec = lambda f: round(SC._num(f, 0.0, 1.0, 0.0) * dur, 3)                                   # noqa: E731
         anim = lambda a: a                                                                          # noqa: E731
         actors = []
+        said = self.line_emotions(script_obj, vo, i)
         for a in scene["actors"]:
             rig = self.rigs[a["id"]]
             track = [{"t": sec(k["at"]), "e": k["emotion"]} for k in a["track"]] or [{"t": 0.0, "e": a["emotion"]}]
+            track = self.merge_emotions(track, said.get(a["id"], []), dur)
             actors.append({"id": a["id"], "x": a["x"], "y": a["y"], "h": a["h"], "flip": a["flip"], "enter": a["enter"], "gesture": a["gesture"], "emo": track, "rig": rig})
         props = [{**p, "from": sec(p["from"]), "to": min(dur, round(p["to"] * dur, 3)), "anim": anim(p["anim"])} for p in scene["props"]]
         cards = [{**c, "from": sec(c["from"])} for c in scene["cards"]]
@@ -329,7 +400,7 @@ class Pipeline:
         font = next((str(p) for p in fdir.glob("*Bengali*.ttf")), None) or next((str(p) for p in fdir.glob("*.ttf")), None)
         cmd = (["node", str(ROOT / "video_engine" / "render_lib.mjs"), "--jobs", str(jf), "--report", str(rep), "--bundle-dir", str(self.work / "bundle")]
                + (["--font", font] if font else []) + (["--draft"] if truthy("STUDIO_DRAFT") else []) + (["--stills"] if stills else []))
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=env_int("STUDIO_RENDER_TIMEOUT", 5400))
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=env_int("STUDIO_RENDER_TIMEOUT", 1500))
         log("render", (r.stderr or "")[-300:].strip().replace("\n", " | "))
         errs: dict[str, str] = {}
         try:
@@ -399,20 +470,25 @@ class Pipeline:
     # ---- main
     def run(self):
         w, out, n = self.work, self.out, self.n
-        use_local = self.mgr is not None and truthy("STUDIO_LOCAL_MODELS", True)
-        ctx = self.mgr.session(MODEL_KEY) if use_local else _NullCtx()
-        retries = env_int("STUDIO_SCENE_RETRIES", 2)
+        use_local = self.local_on()
+        if use_local:
+            holder: dict = {}
+
+            def _factory():
+                holder["r"] = self.mgr.start(MODEL_KEY)
+                return holder["r"]
+            self.f.set_local(_factory, lambda: self.mgr.stop(holder.pop("r", None)))
+        ctx = _LocalGuard(self.f) if use_local else _NullCtx()
+        retries = qc_retries()                                                                      # QC / repair rounds: at most ONE
         scenes: dict[int, dict] = {}
         info: dict[int, dict] = {}
         state = {"tries": {i: 0 for i in range(n)}, "qc": {}}
         with ctx as r:
             self.runner = r
-            if use_local and not r:
-                self.report["limits"].append(f"local model not used ({self.mgr.disabled.get(MODEL_KEY, '?')[:120]}); backup providers did every stage")
-            rs, script_obj = self.stage("script", self.stage_script, 35)
+            rs, script_obj = self.stage("script", self.stage_script)
             vo = self.voices(script_obj)
-            board = self.stage("board", lambda: self.stage_board(script_obj), 25)
-            self.stage("rigs", lambda: self.stage_rigs(script_obj, board), 40)
+            board = self.stage("board", lambda: self.stage_board(script_obj))
+            self.stage("rigs", lambda: self.stage_rigs(script_obj, board))
             write_json(out / "plan.json", {"research": rs, "script": script_obj, "storyboard": board, "rigs": {k: {kk: vv for kk, vv in v.items() if kk in ("source", "ai_faces", "skin")} for k, v in self.rigs.items()}})
 
             def build(i, fix="", prev=""):
@@ -482,8 +558,10 @@ class Pipeline:
                                 raise PipelineError("render failed")
                         except Exception as e:  # noqa: BLE001 - keep the previous clip and say so
                             self.report["limits"].append(f"scene {i + 1}: repair failed ({type(e).__name__}); previous clip kept")
-            self.stage("scenes", scenes_stage, 120)
-            self.f.clear_runner()
+            self.stage("scenes", scenes_stage)
+            if self.f.local_tried:
+                self.report["limits"].append("every cloud tier was exhausted at some point: the local Qwen3-4B last resort was started"
+                                             + ("" if self.f.runner_url else f" but could not be used ({self.mgr.disabled.get(MODEL_KEY, 'see log')[:100]})"))
         for i in range(n):
             q = state["qc"].get(i, {"pass": None, "issues": []})
             self.report["scenes"].append({"scene": i + 1, "art": self.scene_src.get(i, "ai"), "regenerations": state["tries"][i], "pass": q["pass"], "issues": q["issues"], "mix": info[i]["mix"]})
@@ -539,7 +617,7 @@ def run(args) -> int:
     from studio.common import register_secrets_from_env
     if load_into_environ(env("MF_BUNDLE_FILE")):
         log("bundle", "values loaded from the encrypted bundle (never printed)")
-    os.environ.setdefault("STUDIO_BACKUP_PROVIDERS", "google,groq")
+    os.environ.setdefault("STUDIO_BACKUP_PROVIDERS", "google,groq,cerebras,mistral,openrouter,cloudflare")
     register_secrets_from_env()
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     work = Path(env("MF_WORK_DIR") or Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "studio_work")
