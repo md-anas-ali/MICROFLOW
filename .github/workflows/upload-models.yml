@@ -1,7 +1,7 @@
 name: Upload models to Releases
 
 # Run ONCE (Actions > Upload models to Releases > Run workflow). GitHub's own fast network downloads the GGUF of the ONE
-# studio model - Qwen3-14B Q4_K_M (~9 GB) - from Hugging Face and uploads it to YOUR Release in parts below 2 GiB;
+# studio model - Qwen3-4B Q4_K_M (~2.5 GB, the last-resort local model) - from Hugging Face and uploads it to YOUR Release in parts below 2 GiB;
 # nothing big goes through your own internet. Re-run only to change the model or the tag.
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h / | tail -1
-      - name: Upload Qwen3-14B (Q4_K_M)
+      - name: Upload Qwen3-4B (Q4_K_M)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/models/upload_models.sh qwen14 "${{ github.repository }}" "${{ inputs.tag }}"
+        run: bash scripts/models/upload_models.sh qwen4 "${{ github.repository }}" "${{ inputs.tag }}"

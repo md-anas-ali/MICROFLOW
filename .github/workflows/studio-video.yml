@@ -1,15 +1,19 @@
 name: Studio Video (all-in-one AI video)
 
-# Whole video on a GitHub runner with ONE local model: Qwen3-14B (llama.cpp, GGUF Q4_K_M, kept in YOUR Releases).
+# Whole video on a GitHub runner. The AI work is done by FREE CLOUD APIs through a 6-tier router (scripts/studio/finder.py):
+#   1 Google Gemini (2.5-flash, 2.5-flash-lite)  2 Groq (llama-3.3-70b, qwen3-32b)  3 Cerebras (llama-3.3-70b, qwen-3-32b)
+#   4 Mistral free chat models  5 OpenRouter (verified :free / $0 only)  6 Cloudflare Workers AI (qwen3-30b-a3b, llama-3.3-70b)
+# When a tier's limit is used up, the next tier takes over automatically. Only when ALL six are exhausted does a small local
+# Qwen3-4B (Q4_K_M, llama.cpp) start as the very last resort - the heavy Qwen3-14B is gone, nothing is downloaded or loaded
+# while the cloud works.
 # ZERO STOCK: the model writes the script AND draws every background, character, prop and animation as SVG code from scratch.
-# No stock image, no Open Peeps / Humaaans / Illlustrations / icon library is downloaded or used.
-#   script (hook + drama) -> storyboard -> character rigs -> scene code -> still-frame preflight -> render -> QC
-# A drawing that fails (bad SVG, renderer crash, blank frame) is sent back to the model together with the exact error.
-# The model is loaded ONCE. Free Gemini / Groq are only the backup (a stage whose local time budget is used up goes to them).
+#   script (hook + mystery + drama) -> storyboard (+SFX plan) -> character rigs -> scene code -> still-frame preflight -> render -> QC
+# Anti-hang: every cloud call is cut off after 60 s; QC / repair runs at most ONCE; every step and the job have a timeout.
 # Triggers:
 #   * repository_dispatch "studio_video"  - sent by MacroFlow (keys arrive ENCRYPTED in client_payload.bundle)
 #   * workflow_dispatch                   - manual test; keys come from repository secrets
-# First run the workflow "Upload models to Releases" once (see STUDIO_MODELS_BN.md).
+# Optional once: run the workflow "Upload models to Releases" so the last-resort 4B model is served from your Releases
+# (otherwise it is fetched from Hugging Face only if it is ever needed).
 
 run-name: studio ${{ github.event.client_payload.job_id || inputs.topic || 'manual' }}
 
@@ -34,7 +38,7 @@ on:
         default: '4'
         type: string
       local_models:
-        description: '1 = local Qwen3-14B (slow on CPU, free); 0 = Gemini/Groq only'
+        description: '1 = allow the tiny local Qwen3-4B as the LAST resort (loaded only if every cloud tier is exhausted); 0 = cloud only'
         required: false
         type: choice
         options: ['1', '0']
@@ -56,7 +60,7 @@ concurrency:
 jobs:
   produce:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 50
     env:
       STUDIO_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
       STUDIO_CATEGORY: ${{ github.event.client_payload.category || '' }}
@@ -68,11 +72,15 @@ jobs:
       STUDIO_OUT: ${{ github.workspace }}/output/studio
       STUDIO_MODELS_REPO: ${{ github.repository }}
       STUDIO_MODELS_TAG: ${{ vars.STUDIO_MODELS_TAG || 'models-v1' }}
-      STUDIO_BACKUP_PROVIDERS: google,groq
-      STUDIO_STAGE_MIN_SCRIPT: '35'
-      STUDIO_STAGE_MIN_BOARD: '25'
-      STUDIO_STAGE_MIN_RIGS: '40'
-      STUDIO_STAGE_MIN_SCENES: '120'
+      # 6 cloud tiers, in priority order (the order is fixed in finder.py; this list only switches tiers on/off)
+      STUDIO_BACKUP_PROVIDERS: google,groq,cerebras,mistral,openrouter,cloudflare
+      # anti-hang
+      STUDIO_CALL_TIMEOUT: '60'
+      STUDIO_SCENE_RETRIES: '1'
+      STUDIO_REPAIR_ROUNDS: '1'
+      STUDIO_TASK_BUDGET: '200'
+      STUDIO_AI_BUDGET_MIN: '15'
+      STUDIO_RENDER_TIMEOUT: '1500'
       GH_TOKEN: ${{ github.token }}
       MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
       STUDIO_LLAMA_DIR: ${{ github.workspace }}/.cache/llama
@@ -82,15 +90,21 @@ jobs:
       PYTHONUNBUFFERED: '1'
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space (the model is ~9 GB)
+      - name: Runner info
+        timeout-minutes: 2
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h / | tail -1; free -g | sed -n 2p; nproc
 
       - name: Decrypt key bundle (values masked, never printed)
+        timeout-minutes: 3
         env:
           MF_BUNDLE_ENC: ${{ github.event.client_payload.bundle }}
           MF_BUNDLE_KEY: ${{ secrets.MF_BUNDLE_KEY }}
@@ -98,6 +112,7 @@ jobs:
         run: python3 scripts/studio/bundle.py
 
       - name: System packages
+        timeout-minutes: 8
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg libcairo2 libraqm0 libharfbuzz0b libfribidi0 fonts-dejavu-core fonts-noto-core
@@ -109,6 +124,7 @@ jobs:
           cache-dependency-path: scripts/requirements-pipeline.txt
 
       - name: Python packages
+        timeout-minutes: 8
         run: pip install -r scripts/requirements-pipeline.txt
 
       - uses: actions/setup-node@v4
@@ -128,6 +144,7 @@ jobs:
 
       - name: Remotion engine (npm ci + headless Chrome)
         working-directory: video_engine
+        timeout-minutes: 12
         run: |
           if [ "${{ steps.remotion-cache.outputs.cache-hit }}" != "true" ]; then
             npm ci --no-audit --no-fund
@@ -143,9 +160,11 @@ jobs:
           key: fonts-${{ runner.os }}-${{ hashFiles('scripts/vector_director/fetch_fonts.sh') }}
 
       - name: Bangla fonts
+        timeout-minutes: 5
         run: sh scripts/vector_director/fetch_fonts.sh "$GITHUB_WORKSPACE/.fonts"
 
       - name: Verify Raqm (Bangla shaping) and renderer
+        timeout-minutes: 5
         run: |
           python3 -c "from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 1)" || { echo '::error::no RAQM: Bangla would break'; exit 1; }
           python3 scripts/vector_director/renderer.py --selftest
@@ -154,10 +173,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/llama
-          # the pinned build tag is inside runner_llm.py; changing it changes this key
+          # only used by the last-resort local model; the pinned build tag is inside runner_llm.py
           key: llama-${{ runner.os }}-${{ hashFiles('scripts/studio/runner_llm.py') }}
 
       - name: Run studio pipeline
+        timeout-minutes: 38
         env:
           MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
           STUDIO_WORDS_MIN: ${{ github.event.client_payload.words_min || '' }}
