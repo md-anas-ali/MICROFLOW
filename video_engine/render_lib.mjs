@@ -4,6 +4,7 @@
 //   node render_lib.mjs --jobs jobs.json [--report report.json] [--bundle-dir DIR] [--font FILE] [--draft] [--stills]
 // jobs.json = [{ "program": "/tmp/p0.json", "out": "/tmp/anim_0.mp4" }, ...]            (video only; audio is muxed by Python)
 //   --stills : render ONE png per job instead (job.frame = frame number): the fast preflight that catches crashes and blank pictures
+//   MF_GL=swangle|angle|angle-egl|egl|vulkan : WebGL backend of headless Chrome (default swangle = SwiftShader on the CPU)
 //   --report : JSON {"jobs":[{"out","ok","error"}]}; the error text is sent back to the model so it can fix its own code
 //   --bundle-dir : the webpack bundle is built once into DIR and reused by every later call
 // Exit: 0 ok, 2 bad args, 3 a scene failed (the others are kept).
@@ -20,6 +21,10 @@ const jobsFile = get("--jobs"), font = get("--font"), reportFile = get("--report
 const draft = args.includes("--draft"), stills = args.includes("--stills");
 if (!jobsFile) { log("--jobs is required"); process.exit(2); }
 const jobs = JSON.parse(fs.readFileSync(jobsFile, "utf8"));
+// WebGL backend of headless Chrome. "swangle" = ANGLE on top of SwiftShader (CPU WebGL2): the only backend that works on a GitHub runner
+// without a GPU. MF_GL may override it, but only with a value Remotion knows (a typo would silently give a black canvas).
+const GL_MODES = ["swangle", "angle", "angle-egl", "egl", "vulkan"];
+const GL = GL_MODES.includes(process.env.MF_GL) ? process.env.MF_GL : "swangle";
 const browser = ["REMOTION_BROWSER_EXECUTABLE", "CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH"].map((k) => process.env[k]).find((p) => p && fs.existsSync(p));
 
 const { bundle } = await import("@remotion/bundler");
@@ -45,12 +50,12 @@ if (bundleDir && fs.existsSync(path.join(bundleDir, "index.html"))) {
 const results = []; let failed = 0;
 for (const [i, j] of jobs.entries()) {
   const browserLogs = [];
-  const onBrowserLog = (l) => { if (l && (/error|warn/i.test(String(l.type)) || /scene3d|THREE\./.test(String(l.text)))) browserLogs.push(String(l.text).slice(0, 600)); };
+  const onBrowserLog = (l) => { if (l && (/error|warn/i.test(String(l.type)) || /scene3d|mf-gl|THREE\./.test(String(l.text)))) browserLogs.push(String(l.text).slice(0, 600)); };
   try {
     const program = JSON.parse(fs.readFileSync(j.program, "utf8")); program.fontFile = fontName;
     const inputProps = { program };
     const is3d = program.kind === "explainer3d";
-    const chromiumOptions = is3d ? { gl: process.env.MF_GL || "swangle" } : undefined;   // WebGL without a GPU
+    const chromiumOptions = is3d ? { gl: GL, enableMultiProcessOnLinux: true } : undefined;   // WebGL without a GPU (SwiftShader)
     const timeoutInMilliseconds = is3d ? 240000 : undefined;                                // first frame compiles shaders on the CPU
     const composition = await selectComposition({ serveUrl, id: is3d ? "Explainer3D" : "CodeScene", inputProps, browserExecutable: browser, onBrowserLog, chromiumOptions, timeoutInMilliseconds });
     fs.mkdirSync(path.dirname(path.resolve(j.out)), { recursive: true });
@@ -62,7 +67,7 @@ for (const [i, j] of jobs.entries()) {
         crf: draft ? 30 : 20, scale: draft ? 0.5 : 1, concurrency: Math.max(1, Math.min(is3d ? Number(process.env.MF_3D_CONCURRENCY || 3) : 4, os.cpus().length)), x264Preset: draft ? "ultrafast" : "medium", browserExecutable: browser, onBrowserLog, chromiumOptions, timeoutInMilliseconds,
         onProgress: ({ renderedFrames }) => { if (renderedFrames % 120 === 0) log(`scene ${i + 1}/${jobs.length} frame ${renderedFrames}/${composition.durationInFrames}`); } });
     }
-    if (is3d) { const bad = browserLogs.filter((x) => /THREE\.WebGL(Program|Renderer|Shader)|Shader Error|\[scene3d\]|GL_INVALID|WebGL: INVALID/.test(x)); if (bad.length) throw new Error("WebGL/three.js reported errors: " + bad.slice(0, 2).join(" | ")); }
+    if (is3d) { const bad = browserLogs.filter((x) => /THREE\.WebGL(Program|Renderer|Shader)|Shader Error|\[scene3d\]|GL_INVALID|WebGL: INVALID|CONTEXT_LOST|BLANK_CANVAS/.test(x)); if (bad.length) throw new Error("WebGL/three.js reported errors: " + bad.slice(0, 2).join(" | ")); }
     log(`scene ${i + 1}/${jobs.length} ${stills ? "still" : "video"} done`);
     results.push({ out: j.out, ok: true, error: "" });
   } catch (e) {
