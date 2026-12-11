@@ -1,3 +1,5 @@
+> **নতুন:** `explainer3d` — ১০০% প্রসিডিউরাল Three.js 3D এক্সপ্লেইনার (কোনো রেডিমেড অ্যাসেট নেই)। বিস্তারিত: [README_3D_BN.md](README_3D_BN.md)
+
 # MicroFlow — trimmed build for `workflow.json`
 
 This is a stripped-down copy of MicroFlow kept to only what
