@@ -4,8 +4,9 @@
   -> per scene: DIRECTOR (camera path to named anchors, animation tracks, Bangla callouts, counters; all timed to WORDS)
               + ARTIST (Three.js code written from scratch) with the AUTO-FIX LOOP:
                     model writes code -> Node dry-run with the real three.js (lint, syntax, build, update at 3 times, anchors, tracks,
-                    NaN, triangle budget, determinism) -> the exact error goes back to the model -> repeat (STUDIO_3D_FIX_ROUNDS, default 4)
-  -> browser stills (3 per scene, WebGL via ANGLE/SwiftShader): renderer / shader errors and blank / black pictures go back the same way
+                    NaN, triangle budget, determinism) -> the exact error goes back to the model -> repeat (STUDIO_3D_FIX_ROUNDS, default 4; this is the Node dry-run, not the browser)
+  -> browser stills (3 per scene, WebGL via ANGLE/SwiftShader): renderer / shader errors and blank / black pictures go back the same way,
+     but at most ONCE (STUDIO_3D_PREFLIGHT_ROUNDS is capped at 1); if every scene is black the WebGL itself is broken -> stop with a clear error
   -> full render -> QC -> mix -> final.   A scene that still fails after the loop is drawn by CODE (scene3d.fallback_code): nothing breaks.
 AI order: Gemini 2.5 Flash -> Groq Llama-3.3-70B -> Cerebras (finder.py). No local model is ever started.
 """
@@ -94,6 +95,8 @@ class Pipeline3D(Pipeline):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.fix_rounds = max(0, env_int("STUDIO_3D_FIX_ROUNDS", 4))
+        # browser-still preflight: a scene is sent back to the model AT MOST ONCE (hard ceiling, whatever the environment says)
+        self.preflight_rounds = max(0, min(env_int("STUDIO_3D_PREFLIGHT_ROUNDS", 1), 1))
         self.draft = truthy("STUDIO_DRAFT")
         self.k = 0.5 if self.draft else 1.0
         self.scale = 1.0 if self.draft else max(0.4, min(1.0, float(env("STUDIO_3D_SCALE", "0.75") or 0.75)))
@@ -259,6 +262,15 @@ class Pipeline3D(Pipeline):
                 bad[i] = "the picture is blown out white: reduce emissive/K.glow intensity and light strength"
         return bad
 
+    ENV_BLACK = ("BLANK_CANVAS", "CONTEXT_LOST", "almost completely black")
+
+    def _gl_guard(self, bad: dict, total: int) -> None:
+        """EVERY scene black / context lost = the headless-Chrome WebGL is broken, not the AI code. Rewriting the scenes would only burn
+        LLM calls (and the code fallback would be black too), so stop with a clear message instead of a black video."""
+        if total and len(bad) == total and all(any(m in str(v) for m in self.ENV_BLACK) for v in bad.values()):
+            raise PipelineError(f"[preflight] 0/{total} scenes OK and all of them are black: the headless-Chrome WebGL (SwiftShader) is not drawing. "
+                                f"This is not a scene-code problem. Try MF_GL=angle (or swangle), lower STUDIO_3D_SCALE, then re-run. First error: {str(next(iter(bad.values())))[:300]}")
+
     def regenerate(self, i, msg, info):
         code = self.make_code(i, msg, self.code[i])
         if code is None:
@@ -283,7 +295,8 @@ class Pipeline3D(Pipeline):
         write_json(self.out / "plan.json", {"research": rs, "script": self.script_obj, "bible": self.bible, "directives": self.dir})
 
         bad = self.preflight3d(list(range(n)), info)
-        for rnd in range(self.fix_rounds):
+        self._gl_guard(bad, n)
+        for rnd in range(self.preflight_rounds):
             log("preflight", f"round {rnd + 1}: {n - len(bad)}/{n} scenes OK" + (f"; sent back {[b + 1 for b in bad]}" if bad else ""))
             if not bad:
                 break
@@ -291,6 +304,7 @@ class Pipeline3D(Pipeline):
                 self.fixlog.setdefault(i, []).append({"stage": "stills", "error": msg[:300]})
                 self.regenerate(i, msg, info)
             bad = self.preflight3d(list(bad), info)
+            self._gl_guard(bad, len(bad))
         for i in bad:
             self.use_fallback(i, bad[i]); info[i] = self.finalize3d(i)
 
