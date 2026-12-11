@@ -69,6 +69,8 @@ jobs:
       STUDIO_LOCAL_MODELS: ${{ github.event.client_payload.local_models || inputs.local_models || '0' }}
       # 3D explainer knobs (all optional)
       STUDIO_3D_FIX_ROUNDS: '4'      # auto-fix rounds per scene: error text goes back to the model
+      STUDIO_3D_PREFLIGHT_ROUNDS: '1'   # browser-still preflight: send a bad scene back at most ONCE
+      MF_GL: 'swangle'                  # headless Chrome WebGL = ANGLE + SwiftShader (CPU)
       STUDIO_3D_SCALE: '0.75'        # WebGL render scale (1 = full size; lower = faster on the CPU runner)
       STUDIO_3D_PROVIDERS: 'google,groq,cerebras'
       STUDIO_DRAFT: ${{ inputs.draft == '1' && '1' || '' }}
