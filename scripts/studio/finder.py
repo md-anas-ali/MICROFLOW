@@ -307,12 +307,12 @@ class Finder:
         return out
 
     # ----------------------------------------------------------------- call
-    def _call(self, c: Cand, system: str, user: str, images: list[bytes] | None, json_mode: bool, max_tokens: int, timeout: int):
+    def _call(self, c: Cand, system: str, user: str, images: list[bytes] | None, json_mode: bool, max_tokens: int, timeout: int, thinking: int | None = None):
         eff = max(1, min(timeout, self.call_cap))
         if c.provider == "google":
             parts = [{"text": user}] + [{"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(b).decode()}} for b in (images or [])]
             gen = {"temperature": 0.7, "maxOutputTokens": max_tokens, **({"responseMimeType": "application/json"} if json_mode else {})}
-            budget = env_int("STUDIO_GEMINI_THINKING", 0)         # 0 = thinking off: faster, and no tokens lost before the JSON
+            budget = thinking if thinking is not None else env_int("STUDIO_GEMINI_THINKING", 0)   # 0 = thinking off; the 3D code task asks for a budget
             if budget >= 0 and c.model.startswith("gemini-2.5"):
                 gen["thinkingConfig"] = {"thinkingBudget": budget}
             body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": parts}], "generationConfig": gen}
@@ -356,7 +356,7 @@ class Finder:
 
     def ask(self, task: str, system: str, user: str, *, validate: Callable | None = None, json_mode: bool = True,
             images: list[bytes] | None = None, runner_ok: bool = False, max_attempts: int = 10,
-            max_tokens: int = 4096, timeout: int = 60, repair_rounds: int = 0):
+            max_tokens: int = 4096, timeout: int = 60, repair_rounds: int = 0, thinking: int | None = None):
         """Return (parsed_or_text, label). `validate(obj)` may raise ValueError to reject an answer.
 
         Walks the tiers in order (see the module docstring). repair_rounds > 0: a rejected answer is sent back to the SAME
@@ -399,7 +399,7 @@ class Finder:
             try:
                 prompt = user
                 for rnd in range(repair_rounds + 1):
-                    raw = self._call(c, system, prompt, images, json_mode, max_tokens, timeout)
+                    raw = self._call(c, system, prompt, images, json_mode, max_tokens, timeout, thinking)
                     try:
                         obj = parse_json_loose(raw) if json_mode else raw
                         if validate:

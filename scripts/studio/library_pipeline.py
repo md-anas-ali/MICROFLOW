@@ -610,6 +610,9 @@ class Pipeline:
 
 
 def run(args) -> int:
+    if args.mode == "explainer3d":                                    # 100% procedural Three.js explainer: its own pipeline
+        from studio import pipeline3d
+        return pipeline3d.run(args)
     for b in ("ffmpeg", "ffprobe", "node"):
         if not shutil.which(b):
             raise SystemExit(f"{b} not found")
