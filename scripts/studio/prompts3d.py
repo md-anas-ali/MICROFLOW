@@ -7,6 +7,7 @@ import json
 from .prompts_lib import BORING_OPENERS  # noqa: F401  (re-exported for the validator)
 
 SYS_JSON = ("You are one member of a Bangla science-explainer video team. Return ONLY one valid JSON object. No markdown fences, no commentary. "
+            "Inside JSON string values NEVER use the double-quote character (use ‘ ’ or no quotes) and never put a line break inside a string. "
             "Never invent facts, numbers, names or quotes.")
 SYS_CODE = ("You are a senior real-time 3D technical artist who writes Three.js (r169) code from scratch for explainer videos. "
             "No external assets exist: no images, models, fonts or URLs. Return ONLY one ```js code block, nothing before or after it.")
@@ -82,7 +83,7 @@ Verified facts (use ONLY these as facts; do not invent numbers): {json.dumps(fac
 Myths to avoid: {json.dumps(rs.get('avoid', [])[:4], ensure_ascii=False)}
 
 HOW:
-1. Scene 1 hook: the first spoken line has at most 9 words and starts inside a surprising picture or question. Never a greeting, never the channel, never "আজকের ভিডিওতে".
+1. Scene 1 hook: the FIRST SENTENCE of scene 1 (up to its first ? ! or ।) has at most 9 words, then more sentences may follow and starts inside a surprising picture or question. Never a greeting, never the channel, never "আজকের ভিডিওতে".
 2. Build like a journey from outside to inside: whole object -> open it (exploded view) -> a part -> zoom deep into the smallest part -> what happens there (signal / particles) -> zoom back out to the big number or the payoff.
 3. Short spoken lines (4-9 words per sentence), one new idea per scene, concrete comparisons, a question now and then (? ! ... make the voice act). Last scene ends with ONE question for the comments.
 4. In the spoken text write numbers as Bengali WORDS, never digits. No English letters, no emoji.

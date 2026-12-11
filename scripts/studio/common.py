@@ -196,10 +196,45 @@ def http_bytes(url, *, method="GET", headers=None, body=None, timeout=180) -> by
         return r.read()
 
 
+def _repair_json(t: str) -> str:
+    """Typical model slips: an unescaped " inside a Bangla sentence (a quote that is not followed by , } ] or : cannot end a string)
+    and a trailing comma. The stray quote becomes a typographic quote."""
+    out, i, in_str = [], 0, False
+    while i < len(t):
+        c = t[i]
+        if in_str:
+            if c == "\\":
+                out.append(t[i:i + 2]); i += 2
+                continue
+            if c == '"':
+                j = i + 1
+                while j < len(t) and t[j] in " \t\r\n":
+                    j += 1
+                if (t[j] if j < len(t) else "") in (",", "}", "]", ":", ""):
+                    in_str = False; out.append(c)
+                else:
+                    out.append("\u201d")
+            else:
+                out.append(c)
+        else:
+            if c == '"':
+                in_str = True
+            out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
 def parse_json_loose(text: str):
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(text).strip())
     m = re.search(r"[\[{].*[\]}]", t, re.S)
-    return json.loads(m.group(0) if m else t)
+    body = m.group(0) if m else t
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        try:
+            return json.loads(body, strict=False)                         # raw newlines / tabs inside strings
+        except json.JSONDecodeError:
+            return json.loads(_repair_json(body), strict=False)
 
 
 def write_json(path: Path, obj) -> None:

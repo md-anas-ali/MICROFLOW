@@ -57,15 +57,15 @@ def script_validator(n: int, wmin: int, wmax: int):
             words += len(t.split())
         if not wmin <= words <= wmax:
             raise ValueError(f"total words {words} outside {wmin}-{wmax}")
-        first = sc[0]["narration"]
+        first = re.split(r"(?<=[।?!])\s+|\.\.\.\s*", sc[0]["narration"].strip())[0].strip()
         if len(first.split()) > 12:
-            raise ValueError("the FIRST spoken line must be a hook of at most 9 words")
+            raise ValueError(f"the FIRST SENTENCE of scene 1 has {len(first.split())} words: make it a hook of at most 9 words, ending with ? or ! or । (the rest of scene 1 follows as further sentences)")
         if any(first.startswith(b) for b in prompts_lib.BORING_OPENERS):
             raise ValueError("the script starts with a greeting/intro: start inside the picture or with a shocking question")
         for k in ("title", "description", "thumbText"):
             if not str(o.get(k, "")).strip():
                 raise ValueError(f"missing {k}")
-        o["cast"], o["hook"] = [], first.split("।")[0].strip() if "।" in first[:60] else first
+        o["cast"], o["hook"] = [], first
         o["title"], o["thumbText"] = str(o["title"]).strip()[:95], str(o["thumbText"]).strip()[:30]
         o["tags"] = [str(t) for t in (o.get("tags") or [])][:12] or ["বাংলা", "বিজ্ঞান"]
         return o
