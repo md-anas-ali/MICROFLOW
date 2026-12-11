@@ -55,7 +55,7 @@ GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta"
 # documented free-tier model families (preference order). Intersected with what the provider lists live, so a model the
 # provider retired is simply skipped. The LAST entry of Groq / Cerebras is a safety net in case the two named ones go away.
 DOCUMENTED = {
-    "google": ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+    "google": ["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
     "groq": ["llama-3.3-70b-versatile", "qwen/qwen3-32b", "openai/gpt-oss-120b"],
     "mistral": [r"^open-mistral-nemo$", r"^mistral-small-\d{4}$", r"^ministral-8b-\d{4}$"],
     "cerebras": ["llama-3.3-70b", "qwen-3-32b", "gpt-oss-120b"],

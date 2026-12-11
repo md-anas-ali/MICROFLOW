@@ -401,8 +401,15 @@ class Pipeline:
         cmd = (["node", str(ROOT / "video_engine" / "render_lib.mjs"), "--jobs", str(jf), "--report", str(rep), "--bundle-dir", str(self.work / "bundle")]
                + (["--font", font] if font else []) + (["--draft"] if truthy("STUDIO_DRAFT") else []) + (["--stills"] if stills else []))
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=env_int("STUDIO_RENDER_TIMEOUT", 1500))
-        log("render", (r.stderr or "")[-300:].strip().replace("\n", " | "))
+        log("render", (r.stderr or "")[-1800:].strip().replace("\n", " | "))
         errs: dict[str, str] = {}
+        if r.returncode == 4 or (r.returncode not in (0, 3) and not rep.exists()):
+            fatal = ""
+            try:
+                fatal = json.loads(rep.read_text(encoding="utf-8")).get("fatal", "")
+            except Exception:  # noqa: BLE001
+                pass
+            raise PipelineError("the renderer could not start (not a scene problem): " + (fatal or (r.stderr or r.stdout or "")[-1500:])[:1500])
         try:
             for j in json.loads(rep.read_text(encoding="utf-8")).get("jobs", []):
                 if not j.get("ok"):
