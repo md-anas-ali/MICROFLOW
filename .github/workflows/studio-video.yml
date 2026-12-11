@@ -27,11 +27,11 @@ on:
         required: true
         type: string
       video_mode:
-        description: 'Video mode (art direction for the AI, no stock art): storybook = hand-drawn look + paper texture; modern = clean flat vector + bubbles, cards, charts; legacy = old pipeline'
+        description: 'Video mode. explainer3d = 100% procedural Three.js 3D explainer (exploded view, micro-zoom, Bangla callouts; Gemini 2.5 Flash -> Groq -> Cerebras with an auto-fix loop). Others (no stock art): storybook = hand-drawn look + paper texture; modern = clean flat vector + bubbles, cards, charts; legacy = old pipeline'
         required: false
         type: choice
-        options: ['storybook', 'modern', 'legacy']
-        default: 'storybook'
+        options: ['explainer3d', 'storybook', 'modern', 'legacy']
+        default: 'explainer3d'
       scenes:
         description: 'Number of scenes (4 = test, 7 = ~50 s)'
         required: false
@@ -41,8 +41,8 @@ on:
         description: '1 = allow the tiny local Qwen3-4B as the LAST resort (loaded only if every cloud tier is exhausted); 0 = cloud only'
         required: false
         type: choice
-        options: ['1', '0']
-        default: '1'
+        options: ['0', '1']
+        default: '0'
       draft:
         description: '1 = half-size fast render (check the look first)'
         required: false
@@ -60,13 +60,17 @@ concurrency:
 jobs:
   produce:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 100
     env:
       STUDIO_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
       STUDIO_CATEGORY: ${{ github.event.client_payload.category || '' }}
       STUDIO_SCENES: ${{ github.event.client_payload.scenes || inputs.scenes || '7' }}
-      STUDIO_VIDEO_MODE: ${{ github.event.client_payload.video_mode || inputs.video_mode || 'storybook' }}
-      STUDIO_LOCAL_MODELS: ${{ github.event.client_payload.local_models || inputs.local_models || '1' }}
+      STUDIO_VIDEO_MODE: ${{ github.event.client_payload.video_mode || inputs.video_mode || 'explainer3d' }}
+      STUDIO_LOCAL_MODELS: ${{ github.event.client_payload.local_models || inputs.local_models || '0' }}
+      # 3D explainer knobs (all optional)
+      STUDIO_3D_FIX_ROUNDS: '4'      # auto-fix rounds per scene: error text goes back to the model
+      STUDIO_3D_SCALE: '0.75'        # WebGL render scale (1 = full size; lower = faster on the CPU runner)
+      STUDIO_3D_PROVIDERS: 'google,groq,cerebras'
       STUDIO_DRAFT: ${{ inputs.draft == '1' && '1' || '' }}
       STUDIO_RUNNER_MODEL: ${{ github.event.client_payload.runner_model || '0' }}
       STUDIO_OUT: ${{ github.workspace }}/output/studio
@@ -140,14 +144,14 @@ jobs:
           path: |
             video_engine/node_modules
             ~/.cache/puppeteer
-          key: remotion-${{ runner.os }}-${{ hashFiles('video_engine/package-lock.json') }}
+          key: remotion-${{ runner.os }}-${{ hashFiles('video_engine/package-lock.json', 'video_engine/package.json') }}
 
       - name: Remotion engine (npm ci + headless Chrome)
         working-directory: video_engine
         timeout-minutes: 12
         run: |
           if [ "${{ steps.remotion-cache.outputs.cache-hit }}" != "true" ]; then
-            npm ci --no-audit --no-fund
+            npm ci --no-audit --no-fund || npm install --no-audit --no-fund   # package.json gained three.js: lockfile may need regenerating
           else
             echo "node_modules restored from cache - skipping npm ci"
           fi
@@ -169,6 +173,11 @@ jobs:
           python3 -c "from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 1)" || { echo '::error::no RAQM: Bangla would break'; exit 1; }
           python3 scripts/vector_director/renderer.py --selftest
 
+      - name: Dry-run self-test of the 3D checker
+        working-directory: video_engine
+        timeout-minutes: 3
+        run: node --test test/scene3d.test.mjs
+
       - name: Cache llama.cpp binary
         uses: actions/cache@v4
         with:
@@ -177,7 +186,7 @@ jobs:
           key: llama-${{ runner.os }}-${{ hashFiles('scripts/studio/runner_llm.py') }}
 
       - name: Run studio pipeline
-        timeout-minutes: 38
+        timeout-minutes: 80
         env:
           MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
           STUDIO_WORDS_MIN: ${{ github.event.client_payload.words_min || '' }}
