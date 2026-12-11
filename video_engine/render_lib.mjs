@@ -33,7 +33,14 @@ if (bundleDir && fs.existsSync(path.join(bundleDir, "index.html"))) {
 } else {
   const publicDir = path.join(tmp, "public"); fs.mkdirSync(publicDir);
   if (font && fs.existsSync(font)) { fontName = "font" + path.extname(font); fs.copyFileSync(font, path.join(publicDir, fontName)); }
-  serveUrl = await bundle({ entryPoint: path.join(HERE, "src", "index.ts"), publicDir, rootDir: HERE, onProgress: () => {}, ...(bundleDir ? { outDir: bundleDir } : {}) });
+  try {
+    serveUrl = await bundle({ entryPoint: path.join(HERE, "src", "index.ts"), publicDir, rootDir: HERE, onProgress: () => {}, ...(bundleDir ? { outDir: bundleDir } : {}) });
+  } catch (e) {
+    const msg = String(e && e.stack ? e.stack : e).slice(0, 2400);
+    console.error("[render_lib] BUNDLE FAILED (webpack could not build the engine):\n" + msg);
+    if (reportFile) fs.writeFileSync(reportFile, JSON.stringify({ fatal: msg, jobs: [] }));
+    process.exit(4);
+  }
 }
 const results = []; let failed = 0;
 for (const [i, j] of jobs.entries()) {
