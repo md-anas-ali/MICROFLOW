@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Renders the zero-asset scene programs (composition "CodeScene": art written by the AI model, played by CodeScene.tsx).
+// Renders the zero-asset scene programs. program.kind === "explainer3d" -> composition "Explainer3D" (AI-written Three.js code, WebGL on the
+// CPU via ANGLE/SwiftShader); anything else -> the old "CodeScene" composition (not part of this build).
 //   node render_lib.mjs --jobs jobs.json [--report report.json] [--bundle-dir DIR] [--font FILE] [--draft] [--stills]
 // jobs.json = [{ "program": "/tmp/p0.json", "out": "/tmp/anim_0.mp4" }, ...]            (video only; audio is muxed by Python)
 //   --stills : render ONE png per job instead (job.frame = frame number): the fast preflight that catches crashes and blank pictures
@@ -37,25 +38,29 @@ if (bundleDir && fs.existsSync(path.join(bundleDir, "index.html"))) {
 const results = []; let failed = 0;
 for (const [i, j] of jobs.entries()) {
   const browserLogs = [];
-  const onBrowserLog = (l) => { if (l && /error|warn/i.test(String(l.type))) browserLogs.push(String(l.text).slice(0, 200)); };
+  const onBrowserLog = (l) => { if (l && (/error|warn/i.test(String(l.type)) || /scene3d|THREE\./.test(String(l.text)))) browserLogs.push(String(l.text).slice(0, 600)); };
   try {
     const program = JSON.parse(fs.readFileSync(j.program, "utf8")); program.fontFile = fontName;
     const inputProps = { program };
-    const composition = await selectComposition({ serveUrl, id: "CodeScene", inputProps, browserExecutable: browser, onBrowserLog });
+    const is3d = program.kind === "explainer3d";
+    const chromiumOptions = is3d ? { gl: process.env.MF_GL || "swangle" } : undefined;   // WebGL without a GPU
+    const timeoutInMilliseconds = is3d ? 240000 : undefined;                                // first frame compiles shaders on the CPU
+    const composition = await selectComposition({ serveUrl, id: is3d ? "Explainer3D" : "CodeScene", inputProps, browserExecutable: browser, onBrowserLog, chromiumOptions, timeoutInMilliseconds });
     fs.mkdirSync(path.dirname(path.resolve(j.out)), { recursive: true });
     if (stills) {
       const frame = Math.max(0, Math.min(composition.durationInFrames - 1, Number(j.frame) || Math.floor(composition.durationInFrames / 2)));
-      await renderStill({ composition, serveUrl, output: j.out, frame, inputProps, imageFormat: "png", browserExecutable: browser, overwrite: true, onBrowserLog });
+      await renderStill({ composition, serveUrl, output: j.out, frame, inputProps, imageFormat: "png", browserExecutable: browser, overwrite: true, onBrowserLog, chromiumOptions, timeoutInMilliseconds });
     } else {
       await renderMedia({ composition, serveUrl, codec: "h264", outputLocation: j.out, inputProps, muted: true, overwrite: true, pixelFormat: "yuv420p",
-        crf: draft ? 30 : 20, scale: draft ? 0.5 : 1, concurrency: Math.max(1, Math.min(4, os.cpus().length)), x264Preset: draft ? "ultrafast" : "medium", browserExecutable: browser, onBrowserLog,
+        crf: draft ? 30 : 20, scale: draft ? 0.5 : 1, concurrency: Math.max(1, Math.min(is3d ? Number(process.env.MF_3D_CONCURRENCY || 3) : 4, os.cpus().length)), x264Preset: draft ? "ultrafast" : "medium", browserExecutable: browser, onBrowserLog, chromiumOptions, timeoutInMilliseconds,
         onProgress: ({ renderedFrames }) => { if (renderedFrames % 120 === 0) log(`scene ${i + 1}/${jobs.length} frame ${renderedFrames}/${composition.durationInFrames}`); } });
     }
+    if (is3d) { const bad = browserLogs.filter((x) => /THREE\.WebGL(Program|Renderer|Shader)|Shader Error|\[scene3d\]|GL_INVALID|WebGL: INVALID/.test(x)); if (bad.length) throw new Error("WebGL/three.js reported errors: " + bad.slice(0, 2).join(" | ")); }
     log(`scene ${i + 1}/${jobs.length} ${stills ? "still" : "video"} done`);
     results.push({ out: j.out, ok: true, error: "" });
   } catch (e) {
     failed++;
-    const msg = (e && e.message ? e.message : String(e)).slice(0, 380) + (browserLogs.length ? " | browser: " + browserLogs.slice(-2).join(" | ") : "");
+    const msg = (e && e.message ? e.message : String(e)).slice(0, 900) + (browserLogs.length ? " | browser: " + browserLogs.slice(-3).join(" | ") : "");
     log(`scene ${i + 1} FAILED: ${msg}`);
     results.push({ out: j.out, ok: false, error: msg });
   }
