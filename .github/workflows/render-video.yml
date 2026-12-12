@@ -1,0 +1,114 @@
+name: Render Video Job
+
+# Triggered only by gh-render (scripts/gh_render/gh_render.py) on the Render side. Render installs nothing: TTS, Remotion studio
+# rendering, audio mastering and the Pillow fallback all run here (7 GB RAM runner). Scripts, inputs and manifest are read from a
+# temporary release tagged render-<job_id> and outputs are uploaded back to it.
+#
+# Optional repository secrets (Settings -> Secrets -> Actions) used by the TTS stage; without them Edge TTS is used:
+#   ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID, ELEVENLABS_VOICE_ID_FEMALE, ELEVENLABS_VOICE_ID_MALE
+on:
+  repository_dispatch:
+    types: [render_short]
+
+run-name: render ${{ github.event.client_payload.job_id }}
+
+concurrency:
+  group: render-video
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # read the job release and upload outputs to it; nothing else
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      JOB_TAG: render-${{ github.event.client_payload.job_id }}
+      ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+      ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
+      ELEVENLABS_VOICE_ID_FEMALE: ${{ secrets.ELEVENLABS_VOICE_ID_FEMALE }}
+      ELEVENLABS_VOICE_ID_MALE: ${{ secrets.ELEVENLABS_VOICE_ID_MALE }}
+      REMOTION_CHROME_MODE: headless-shell
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python (pip cache)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: scripts/requirements-pipeline.txt
+
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-cache
+          key: apt-${{ runner.os }}-v94-ffmpeg-fonts-chrome-libs
+
+      - name: Install ffmpeg, Bengali shaping libraries, Chrome libraries
+        run: |
+          mkdir -p ~/apt-cache/archives/partial
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq -o Dir::Cache::archives="$HOME/apt-cache/archives" \
+            ffmpeg fonts-noto-core libfribidi0 libharfbuzz0b libraqm0 libcairo2 \
+            libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 \
+            libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libxshmfence1
+          sudo chown -R "$USER" ~/apt-cache || true
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264 && echo "libx264 ok"
+
+      - name: Install Python packages (pillow, numpy, matplotlib, cairosvg, edge-tts)
+        run: |
+          python3 -m pip install -q -r scripts/requirements-pipeline.txt "matplotlib" "requests"
+          python3 -c "from PIL import features; assert features.check('raqm'), 'Pillow built without RAQM'; print('raqm ok')"
+          python3 -c "import cairosvg, numpy, matplotlib, edge_tts; print('python deps ok')"
+
+      - name: Bengali fonts (/tmp/fonts and /usr/share/fonts/custom)
+        run: |
+          sh scripts/vector_director/fetch_fonts.sh /tmp/fonts
+          sudo mkdir -p /usr/share/fonts/custom
+          sudo cp -f /tmp/fonts/*.ttf /usr/share/fonts/custom/
+          sudo fc-cache -f >/dev/null 2>&1 || true
+          ls /tmp/fonts | grep -E "NotoSansBengali-Bold.ttf|HindSiliguri-Bold.ttf"
+          fc-list | grep -q -i "NotoSansBengali" || echo "WARNING: NotoSansBengali not registered"
+
+      - name: Setup Node 20 (video engine)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: video_engine/package-lock.json
+
+      - name: Cache Remotion browser
+        uses: actions/cache@v4
+        with:
+          path: video_engine/node_modules/.remotion
+          key: remotion-chrome-${{ runner.os }}-${{ hashFiles('video_engine/package-lock.json') }}
+
+      - name: Install video engine (pinned Remotion stack)
+        working-directory: video_engine
+        run: npm ci --no-audit --no-fund --loglevel=error
+
+      - name: Link /workspace to the checkout (stable path used by the workflow)
+        run: |
+          sudo ln -sfn "$GITHUB_WORKSPACE" /workspace
+          test -f /workspace/video_engine/render_cli.mjs
+
+      - name: Typecheck + engine logic tests
+        working-directory: video_engine
+        run: |
+          npx tsc --noEmit
+          npm test
+
+      - name: Smoke render (Remotion, one scene, draft)
+        working-directory: video_engine
+        run: |
+          printf '%s' '{"idx":0,"durationSec":2,"aspect":"9:16","mode":"2d_story","background":"#101828","image":null,"lines":[{"text":"MICROFLOW","at":0}],"caption":"MICROFLOW","glow":["MICROFLOW"],"fontFamily":"Noto Sans Bengali"}' > /tmp/smoke.json
+          node render_cli.mjs --payload /tmp/smoke.json --out /tmp/smoke.mp4 --draft
+          ffprobe -v error -show_entries format=duration -of csv=p=0 /tmp/smoke.mp4
+
+      - name: Run job (live output below)
+        run: python3 -u scripts/gh_render/worker.py --tag "$JOB_TAG"

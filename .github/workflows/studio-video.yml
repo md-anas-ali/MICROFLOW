@@ -1,0 +1,261 @@
+name: Studio Video (all-in-one AI video)
+
+# Whole video on a GitHub runner. The AI work is done by FREE CLOUD APIs through a 6-tier router (scripts/studio/finder.py):
+#   1 Google Gemini (2.5-flash, 2.5-flash-lite)  2 Groq (llama-3.3-70b, qwen3-32b)  3 Cerebras (llama-3.3-70b, qwen-3-32b)
+#   4 Mistral free chat models  5 OpenRouter (verified :free / $0 only)  6 Cloudflare Workers AI (qwen3-30b-a3b, llama-3.3-70b)
+# When a tier's limit is used up, the next tier takes over automatically. Only when ALL six are exhausted does a small local
+# Qwen3-4B (Q4_K_M, llama.cpp) start as the very last resort - the heavy Qwen3-14B is gone, nothing is downloaded or loaded
+# while the cloud works.
+# ZERO STOCK: the model writes the script AND draws every background, character, prop and animation as SVG code from scratch.
+#   script (hook + mystery + drama) -> storyboard (+SFX plan) -> character rigs -> scene code -> still-frame preflight -> render -> QC
+# UNIVERSAL 3D ENGINE (video_mode = universal3d, the default): photoreal Blender instead of Three.js.
+#   auto-director picks the look (tech / nature / data / story) -> portable Blender + Poly Haven HDRI / PBR / glTF (CC0) + Openverse / Wikimedia sound are
+#   downloaded ONCE and cached (actions/cache) -> the model writes bpy code per scene -> Blender renders 3 test frames -> Gemini 2.5 Flash (vision) reviews them
+#   and the model fixes its own code -> EEVEE (DoF, shake, motion blur, bloom) -> Bangla callouts + karaoke -> grade -> hero thumbnail.
+#   No GPU on the runner: EEVEE runs on Mesa llvmpipe (xvfb); the planner lowers fps / resolution to fit render_min and ffmpeg interpolates back to 30 fps.
+# Anti-hang: every cloud call is cut off after 60 s; QC / repair runs at most ONCE; every step and the job have a timeout.
+# Triggers:
+#   * repository_dispatch "studio_video"  - sent by MacroFlow (keys arrive ENCRYPTED in client_payload.bundle)
+#   * workflow_dispatch                   - manual test; keys come from repository secrets
+# Optional once: run the workflow "Upload models to Releases" so the last-resort 4B model is served from your Releases
+# (otherwise it is fetched from Hugging Face only if it is ever needed).
+
+run-name: studio ${{ github.event.client_payload.job_id || inputs.topic || 'manual' }}
+
+on:
+  repository_dispatch:
+    types: [studio_video]
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: 'Topic (Bangla or English)'
+        required: true
+        type: string
+      video_mode:
+        description: 'Video mode. explainer3d = 100% procedural Three.js 3D explainer (exploded view, micro-zoom, Bangla callouts; Gemini 2.5 Flash -> Groq -> Cerebras with an auto-fix loop). Others (no stock art): storybook = hand-drawn look + paper texture; modern = clean flat vector + bubbles, cards, charts; legacy = old pipeline'
+        required: false
+        type: choice
+        options: ['universal3d', 'explainer3d', 'storybook', 'modern', 'legacy']
+        default: 'universal3d'
+      style:
+        description: 'universal3d only: look. auto = the AI auto-director decides from the topic (tech = dark studio exploded view, nature = daylight photoreal environment, data = 3D infographic, story = emotional cinematic)'
+        required: false
+        type: choice
+        options: ['auto', 'tech', 'nature', 'data', 'story']
+        default: 'auto'
+      render_min:
+        description: 'universal3d only: Blender render budget in minutes (the planner lowers fps / resolution to fit)'
+        required: false
+        default: '70'
+        type: string
+      scenes:
+        description: 'Number of scenes (4 = test, 7 = ~50 s)'
+        required: false
+        default: '4'
+        type: string
+      local_models:
+        description: '1 = allow the tiny local Qwen3-4B as the LAST resort (loaded only if every cloud tier is exhausted); 0 = cloud only'
+        required: false
+        type: choice
+        options: ['0', '1']
+        default: '0'
+      draft:
+        description: '1 = half-size fast render (check the look first)'
+        required: false
+        type: choice
+        options: ['0', '1']
+        default: '0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-video
+  cancel-in-progress: false
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      STUDIO_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
+      STUDIO_CATEGORY: ${{ github.event.client_payload.category || '' }}
+      STUDIO_SCENES: ${{ github.event.client_payload.scenes || inputs.scenes || '7' }}
+      STUDIO_VIDEO_MODE: ${{ github.event.client_payload.video_mode || inputs.video_mode || 'universal3d' }}
+      STUDIO_LOCAL_MODELS: ${{ github.event.client_payload.local_models || inputs.local_models || '0' }}
+      # 3D explainer knobs (all optional)
+      # universal3d (Blender) knobs, all optional
+      STUDIO_STYLE: ${{ (github.event.client_payload.style || inputs.style) != 'auto' && (github.event.client_payload.style || inputs.style) || '' }}
+      STUDIO_BLENDER_RENDER_MIN: ${{ github.event.client_payload.render_min || inputs.render_min || '70' }}
+      STUDIO_BLENDER_FIX_ROUNDS: '3'     # self-review rounds per scene (Blender error or Gemini-vision critique goes back to the model)
+      STUDIO_BLENDER_W: '720'            # render width (height 16:9 vertical); output is always 1080x1920
+      STUDIO_BLENDER_SAMPLES: '24'
+      STUDIO_BLENDER_INTERP: 'blend'     # dup | blend | mci : how the lower render fps is brought back to 30
+      STUDIO_BLENDER_DIR: ${{ github.workspace }}/.cache/blender
+      STUDIO_ASSET_DIR: ${{ github.workspace }}/.cache/assets
+      STUDIO_3D_FIX_ROUNDS: '4'      # auto-fix rounds per scene: error text goes back to the model
+      STUDIO_3D_PREFLIGHT_ROUNDS: '1'   # browser-still preflight: send a bad scene back at most ONCE
+      MF_GL: 'swangle'                  # headless Chrome WebGL = ANGLE + SwiftShader (CPU)
+      STUDIO_3D_SCALE: '0.75'        # WebGL render scale (1 = full size; lower = faster on the CPU runner)
+      STUDIO_3D_PROVIDERS: 'google,groq,cerebras'
+      STUDIO_DRAFT: ${{ inputs.draft == '1' && '1' || '' }}
+      STUDIO_RUNNER_MODEL: ${{ github.event.client_payload.runner_model || '0' }}
+      STUDIO_OUT: ${{ github.workspace }}/output/studio
+      STUDIO_MODELS_REPO: ${{ github.repository }}
+      STUDIO_MODELS_TAG: ${{ vars.STUDIO_MODELS_TAG || 'models-v1' }}
+      # 6 cloud tiers, in priority order (the order is fixed in finder.py; this list only switches tiers on/off)
+      STUDIO_BACKUP_PROVIDERS: google,groq,cerebras,mistral,openrouter,cloudflare
+      # anti-hang
+      STUDIO_CALL_TIMEOUT: '60'
+      STUDIO_SCENE_RETRIES: '1'
+      STUDIO_REPAIR_ROUNDS: '1'
+      STUDIO_TASK_BUDGET: '200'
+      STUDIO_AI_BUDGET_MIN: '15'
+      STUDIO_RENDER_TIMEOUT: '1500'
+      GH_TOKEN: ${{ github.token }}
+      MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
+      STUDIO_LLAMA_DIR: ${{ github.workspace }}/.cache/llama
+      MICROFLOW_HD: '1'
+      MICROFLOW_FPS: '30'
+      MICROFLOW_FFMPEG_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner info
+        timeout-minutes: 2
+        run: |
+          df -h / | tail -1; free -g | sed -n 2p; nproc
+
+      - name: Decrypt key bundle (values masked, never printed)
+        timeout-minutes: 3
+        env:
+          MF_BUNDLE_ENC: ${{ github.event.client_payload.bundle }}
+          MF_BUNDLE_KEY: ${{ secrets.MF_BUNDLE_KEY }}
+          MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
+        run: python3 scripts/studio/bundle.py
+
+      - name: System packages
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libcairo2 libraqm0 libharfbuzz0b libfribidi0 fonts-dejavu-core fonts-noto-core \
+            xvfb libegl1 libgl1 libgl1-mesa-dri libglx-mesa0 libxi6 libxkbcommon0 libxrender1 libxfixes3 libxxf86vm1 libsm6 libgomp1 xz-utils   # Blender (EEVEE on Mesa llvmpipe)
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: scripts/requirements-pipeline.txt
+
+      - name: Python packages
+        timeout-minutes: 8
+        run: pip install -r scripts/requirements-pipeline.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: video_engine/package-lock.json
+
+      - name: Cache Remotion engine (node_modules + headless Chrome)
+        id: remotion-cache
+        if: env.STUDIO_VIDEO_MODE != 'universal3d'
+        uses: actions/cache@v4
+        with:
+          path: |
+            video_engine/node_modules
+            ~/.cache/puppeteer
+          key: remotion-${{ runner.os }}-${{ hashFiles('video_engine/package-lock.json', 'video_engine/package.json') }}
+
+      - name: Remotion engine (npm ci + headless Chrome)
+        if: env.STUDIO_VIDEO_MODE != 'universal3d'
+        working-directory: video_engine
+        timeout-minutes: 12
+        run: |
+          if [ "${{ steps.remotion-cache.outputs.cache-hit }}" != "true" ]; then
+            npm ci --no-audit --no-fund || npm install --no-audit --no-fund   # package.json gained three.js: lockfile may need regenerating
+          else
+            echo "node_modules restored from cache - skipping npm ci"
+          fi
+          npx remotion browser ensure
+
+      - name: Cache Bangla fonts
+        uses: actions/cache@v4
+        with:
+          path: .fonts
+          key: fonts-${{ runner.os }}-${{ hashFiles('scripts/vector_director/fetch_fonts.sh') }}
+
+      - name: Bangla fonts
+        timeout-minutes: 5
+        run: sh scripts/vector_director/fetch_fonts.sh "$GITHUB_WORKSPACE/.fonts"
+
+      - name: Verify Raqm (Bangla shaping) and renderer
+        timeout-minutes: 5
+        run: |
+          python3 -c "from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 1)" || { echo '::error::no RAQM: Bangla would break'; exit 1; }
+          python3 scripts/vector_director/renderer.py --selftest
+
+      - name: Dry-run self-test of the 3D checker
+        if: env.STUDIO_VIDEO_MODE != 'universal3d'
+        working-directory: video_engine
+        timeout-minutes: 3
+        run: node --test test/scene3d.test.mjs
+
+      - name: Cache portable Blender (downloaded once, then restored)
+        if: env.STUDIO_VIDEO_MODE == 'universal3d'
+        uses: actions/cache@v4
+        with:
+          path: .cache/blender
+          key: blender-${{ runner.os }}-4.2.3-${{ hashFiles('scripts/studio/blender_assets.py') }}
+          restore-keys: blender-${{ runner.os }}-4.2.3-
+
+      - name: Cache Poly Haven (HDRI / PBR / models) and CC0 sound
+        if: env.STUDIO_VIDEO_MODE == 'universal3d'
+        uses: actions/cache@v4
+        with:
+          path: .cache/assets
+          key: assets-${{ runner.os }}-v1-${{ github.run_id }}        # a new key per run: new downloads are saved, old ones restored
+          restore-keys: assets-${{ runner.os }}-v1-
+
+      - name: Blender (download once + start check) and offline engine tests
+        if: env.STUDIO_VIDEO_MODE == 'universal3d'
+        timeout-minutes: 25
+        run: |
+          python3 scripts/studio/blender_assets.py --blender
+          (cd tests/studio && python3 -m unittest test_blender_engine)
+
+      - name: Cache llama.cpp binary
+        uses: actions/cache@v4
+        with:
+          path: .cache/llama
+          # only used by the last-resort local model; the pinned build tag is inside runner_llm.py
+          key: llama-${{ runner.os }}-${{ hashFiles('scripts/studio/runner_llm.py') }}
+
+      - name: Run studio pipeline
+        timeout-minutes: 280
+        env:
+          MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
+          STUDIO_WORDS_MIN: ${{ github.event.client_payload.words_min || '' }}
+          STUDIO_WORDS_MAX: ${{ github.event.client_payload.words_max || '' }}
+        run: python3 scripts/studio/studio.py
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-${{ github.event.client_payload.job_id || github.run_number }}
+          path: output/studio/
+          retention-days: 2
+          if-no-files-found: warn
+
+      - name: Remove any leftover key file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mf.env.json"
