@@ -1023,7 +1023,7 @@ def main():
                     last[o.name], lastkey[o.name] = cur, f
             CAM.keyframe_insert("location", frame=f)
             CAM.keyframe_insert("rotation_quaternion", frame=f)
-            CAM.data.keyframe_insert("angle", frame=f)
+            CAM.data.keyframe_insert("lens", frame=f)   # "angle" is derived from lens and cannot be keyframed (Blender 4.x)
             CAM.data.dof.keyframe_insert("focus_distance", frame=f)
             for nme in path:
                 path[nme].append(screen_of(nme))
