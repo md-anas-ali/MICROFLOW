@@ -26,8 +26,16 @@ MODES = {
         "bgm": "ambient cinematic",
         "default_bg": "plain",
     },
+    "universal3d": {
+        "label": "Universal 3D Engine (photoreal Blender: tech / nature / data / story)",
+        "look": "photorealistic Blender 3D chosen by the auto-director: dark studio exploded views, daylight environments, 3D infographics or emotional cinematic scenes; CC0 HDRI + PBR assets, DoF, motion blur, bloom, Bangla callouts",
+        "palette": {"bg_top": "#06121a", "bg_bottom": "#0b1f2a", "accent": "#38bdf8", "accent2": "#fb923c", "ink": "#e6f1f7", "light": "#ffffff", "bg": "#06121a"},
+        "filters": {"paper": False, "warm": False},
+        "bgm": "ambient cinematic",
+        "default_bg": "plain",
+    },
 }
-ALIASES = {"3d": "explainer3d", "explainer3d": "explainer3d", "explainer": "explainer3d", "mode3": "explainer3d", "mode 3": "explainer3d", "3": "explainer3d", "1": "storybook", "story": "storybook", "storybook": "storybook", "mode1": "storybook", "mode 1": "storybook", "storybook mode": "storybook",
+ALIASES = {"universal3d": "universal3d", "universal": "universal3d", "blender": "universal3d", "blender3d": "universal3d", "photoreal": "universal3d", "4": "universal3d", "3d": "explainer3d", "explainer3d": "explainer3d", "explainer": "explainer3d", "mode3": "explainer3d", "mode 3": "explainer3d", "3": "explainer3d", "1": "storybook", "story": "storybook", "storybook": "storybook", "mode1": "storybook", "mode 1": "storybook", "storybook mode": "storybook",
            "2": "modern", "modern": "modern", "motion": "modern", "mode2": "modern", "mode 2": "modern", "modern motion mode": "modern", "modern_motion": "modern"}
 
 

@@ -617,6 +617,9 @@ class Pipeline:
 
 
 def run(args) -> int:
+    if args.mode == "universal3d":                                    # photoreal Blender engine (auto-director: tech / nature / data / story)
+        from studio import pipeline_blender
+        return pipeline_blender.run(args)
     if args.mode == "explainer3d":                                    # 100% procedural Three.js explainer: its own pipeline
         from studio import pipeline3d
         return pipeline3d.run(args)
