@@ -1,0 +1,83 @@
+"""The five AI sub-engines. Each owns its prompt, its validator and its budget; all share ONE router
+(Gemini -> Groq -> Cerebras -> Mistral -> OpenRouter -> Cloudflare -> local Qwen3-4B as the last resort)."""
+from __future__ import annotations
+
+from ..core import PipelineError, env_int
+from ..story import direction, prompts, validators
+from ..render import code_lab
+from .router import Finder
+
+
+class Agent:
+    def __init__(self, router: Finder, report: dict, lang):
+        self.router, self.report, self.lang = router, report, lang
+
+    def ask(self, task: str, pair: tuple, key: str | None = None, **kw):
+        kw.setdefault("runner_ok", True)
+        result, who = self.router.ask(task, *pair, **kw)
+        stages = self.report["stages"]
+        if key is None:
+            stages[task] = who
+        else:
+            stages.setdefault(task, {})[key] = who
+        return result
+
+
+class ScriptWriter(Agent):
+    def classify(self, topic):
+        return self.ask("classify", prompts.classify(topic, self.lang), validate=validators.style_validator, max_attempts=6, max_tokens=700, repair_rounds=1)
+
+    def research(self, topic):
+        return self.ask("research", prompts.research(topic, self.lang), validate=validators.research_validator, max_attempts=8, max_tokens=1800, repair_rounds=1)
+
+    def write(self, topic, research, n, wmin, wmax, style, lessons):
+        return self.ask("script", prompts.script(topic, research, n, wmin, wmax, style, self.lang, lessons),
+                        validate=validators.script_validator(n, wmin, wmax, self.lang), max_attempts=12, max_tokens=4200, repair_rounds=2)
+
+
+class SceneDirector(Agent):
+    def world(self, topic, script, style, base_palette):
+        n = len(script["scenes"])
+        return self.ask("world", prompts.bible(topic, script, style, self.lang), validate=validators.bible_validator(n, base_palette),
+                        max_attempts=8, max_tokens=2600, repair_rounds=1)
+
+    def direct(self, i, n, topic, scene, words, bible, dur, style):
+        pair = prompts.director(i, n, topic, scene["narration"], [w["w"] for w in words], scene["show"], scene["numbers"], bible, dur, style, self.lang)
+        return self.ask("director", pair, key=str(i + 1), validate=lambda o: direction.normalize_directives(o, words, dur, self.lang),
+                        max_attempts=8, max_tokens=3000, repair_rounds=1)
+
+
+class CodeGenerator(Agent):
+    @staticmethod
+    def _validate(raw):
+        code = code_lab.extract_py(raw)
+        errors = code_lab.py_lint(code)
+        if errors:
+            raise ValueError("; ".join(errors))
+        return code
+
+    def write(self, i, pair):
+        return self.ask("scene_code", pair, key=str(i + 1), json_mode=False, validate=self._validate, max_attempts=10, max_tokens=12000,
+                        thinking=env_int("ENGINE_3D_THINKING", 1024))
+
+
+class VisionCritic(Agent):
+    """Needs a vision model (Gemini, or a free OpenRouter vision model). Without one the pixel checks decide alone."""
+    available = True
+
+    def review(self, i, pair, frames):
+        if not self.available:
+            return None
+        try:
+            return self.ask("vision_qc", pair, key=str(i + 1), images=frames, runner_ok=False, validate=code_lab.critic_validator,
+                            max_attempts=4, max_tokens=900, repair_rounds=1, timeout=90)
+        except PipelineError as e:
+            self.available = False
+            self.report["limits"].append(f"vision self-review unavailable ({str(e)[:80]}); pixel checks only")
+            return None
+
+
+class ThumbnailDesigner(Agent):
+    def design(self, topic, title, draft, briefs):
+        return self.ask("thumbnail", prompts.thumbnail(topic, title, draft, briefs, self.lang),
+                        validate=validators.thumbnail_validator(len(briefs), self.lang), max_attempts=6, max_tokens=500, repair_rounds=1)

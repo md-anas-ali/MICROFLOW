@@ -1,0 +1,64 @@
+"""What the engine learns from every run: lessons (what went wrong and how it was fixed), proven scene recipes and render facts.
+
+Safety: nothing stored here is ever executed. Lessons and recipes only become part of a PROMPT; whatever the model then
+writes still has to pass the same sandbox lint, Blender run and quality checks as any other code."""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from ..core import redact
+
+MIN_RECIPE_SCORE, MAX_RECIPES_PER_STYLE, MAX_LESSONS = 8, 8, 60
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z]{4,}", text.lower()))
+
+
+class Memory:
+    def __init__(self, path: Path):
+        self.path = path
+        self.data = {"version": 1, "runs": 0, "lessons": {}, "recipes": [], "render": {}}
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("version") == 1:
+                self.data.update(loaded)
+        except (OSError, ValueError):
+            pass
+
+    def lesson(self, style: str, kind: str, advice: str) -> None:
+        advice = redact(" ".join(str(advice).split()))[:200]
+        if not advice:
+            return
+        item = self.data["lessons"].setdefault(f"{style}:{kind}", {"advice": advice, "count": 0})
+        item.update(advice=advice, count=item["count"] + 1, run=self.data["runs"])
+
+    def lessons_block(self, style: str) -> str:
+        items = sorted((v for k, v in self.data["lessons"].items() if k.startswith(style + ":")), key=lambda v: (-v["count"], -v.get("run", 0)))[:8]
+        return "" if not items else "LESSONS FROM EARLIER RUNS (avoid repeating these):\n" + "\n".join(f"- {v['advice']}" for v in items)
+
+    def add_recipe(self, style: str, brief: str, code: str, score: int) -> None:
+        if score < MIN_RECIPE_SCORE:
+            return
+        same = [r for r in self.data["recipes"] if r["style"] == style and r["code"] != code]
+        same.append({"style": style, "brief": redact(brief)[:400], "code": redact(code)[:9000], "score": score, "run": self.data["runs"]})
+        same.sort(key=lambda r: (-r["score"], -r["run"]))
+        self.data["recipes"] = [r for r in self.data["recipes"] if r["style"] != style] + same[:MAX_RECIPES_PER_STYLE]
+
+    def reference_block(self, style: str, brief: str) -> str:
+        words = _tokens(brief)
+        pool = [r for r in self.data["recipes"] if r["style"] == style]
+        if not pool:
+            return ""
+        best = max(pool, key=lambda r: (len(words & _tokens(r["brief"])), r["score"]))
+        return ("A PROVEN SCENE from an earlier video (reuse its techniques and level of detail, NOT its subject):\n"
+                f"```python\n{best['code'][:6000]}\n```")
+
+    def save(self) -> None:
+        self.data["runs"] += 1
+        keep = sorted(self.data["lessons"].items(), key=lambda kv: (-kv[1].get("run", 0), -kv[1]["count"]))[:MAX_LESSONS]
+        self.data["lessons"] = dict(keep)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=1), encoding="utf-8")

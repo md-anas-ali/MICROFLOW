@@ -1,0 +1,100 @@
+{
+  "name": "Universal AI Video",
+  "nodes": [
+    {
+      "id": "n1",
+      "name": "Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "n2",
+      "name": "Video Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Change the topic / language here (bn, en, hi, es ...)\nreturn [{ json: { topic: 'microSD কার্ড কীভাবে এত তথ্য রাখে?', language: 'bn' } }];"
+      }
+    },
+    {
+      "id": "n3",
+      "name": "Video Engine",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "retryOnFail": false,
+      "parameters": {
+        "binary": "video-engine",
+        "args": [
+          "--topic",
+          "{{ $json.topic }}",
+          "--language",
+          "{{ $json.language }}",
+          "--out",
+          "/tmp/video"
+        ],
+        "timeoutSeconds": 15000
+      }
+    },
+    {
+      "id": "n4",
+      "name": "Read Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "if (Number($json.exitCode) !== 0) throw new Error('VIDEO_ENGINE_FAILED: ' + String($json.stderr || '').slice(-600));\nconst meta = JSON.parse(String($readFileText('/tmp/video/video_meta.json')));\nreturn [{ json: Object.assign(meta, { videoFile: '/tmp/video/final.mp4', thumbnailFile: '/tmp/video/thumb.jpg' }) }];"
+      }
+    }
+  ],
+  "connections": {
+    "Schedule": {
+      "main": [
+        [
+          {
+            "node": "Video Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Video Request": {
+      "main": [
+        [
+          {
+            "node": "Video Engine",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Video Engine": {
+      "main": [
+        [
+          {
+            "node": "Read Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

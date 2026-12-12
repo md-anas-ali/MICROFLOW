@@ -1,0 +1,87 @@
+"""Validators of model answers. A ValueError is sent back to the model as a repair instruction."""
+from __future__ import annotations
+
+import re
+
+from ..languages import Language
+from .direction import _name
+
+HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def script_validator(n: int, wmin: int, wmax: int, lang: Language):
+    def v(o):
+        if not isinstance(o, dict):
+            raise ValueError("not an object")
+        sc = o.get("scenes")
+        if not isinstance(sc, list) or len(sc) != n:
+            raise ValueError(f"need exactly {n} scenes")
+        words = 0
+        for i, s in enumerate(sc):
+            t = str(s.get("narration", "")).strip()
+            if not t or not lang.matches(t):
+                raise ValueError(f"scene {i + 1}: narration missing or not written in {lang.name}")
+            if re.search(r"\d", t):
+                raise ValueError(f"scene {i + 1}: digits in spoken text (write numbers as {lang.name} words)")
+            s["narration"], s["show"] = t, str(s.get("show") or "")[:400]
+            s["keywords"] = [k for k in (str(x).strip() for x in (s.get("keywords") or [])) if k and k in t][:3]
+            s["numbers"] = [{"value": x["value"], "label": str(x.get("label") or "")[:26]} for x in (s.get("numbers") or [])[:1]
+                            if isinstance(x, dict) and isinstance(x.get("value"), (int, float)) and not isinstance(x.get("value"), bool) and x["value"] >= 0]
+            words += len(t.split())
+        if not wmin <= words <= wmax:
+            raise ValueError(f"total words {words} outside {wmin}-{wmax}")
+        first = re.split(r"(?<=[।?!.؟۔])\s+|\.\.\.\s*", sc[0]["narration"])[0].strip()
+        if len(first.split()) > 14:
+            raise ValueError(f"the FIRST SENTENCE has {len(first.split())} words: make it a hook of at most 10 words")
+        if any(first.lower().startswith(b) for b in lang.banned_openers):
+            raise ValueError("the script starts with a greeting/intro: start with a surprising picture or question")
+        for k in ("title", "description", "thumbText"):
+            if not str(o.get(k, "")).strip():
+                raise ValueError(f"missing {k}")
+        o["hook"], o["title"], o["thumbText"] = first, str(o["title"]).strip()[:95], str(o["thumbText"]).strip()[:30]
+        o["tags"] = [str(t) for t in (o.get("tags") or [])][:12]
+        return o
+    return v
+
+
+def bible_validator(n: int, base: dict):
+    def v(o):
+        if not isinstance(o, dict) or not isinstance(o.get("parts"), list) or len(o["parts"]) < 3:
+            raise ValueError("need at least 3 parts")
+        st = o.get("style") if isinstance(o.get("style"), dict) else {}
+        pal = dict(base)
+        pal.update({k: x for k, x in (st.get("palette") or {}).items() if k in ("bg", "accent", "accent2", "ink") and isinstance(x, str) and HEX.match(x)})
+        o["style"] = {"palette": pal, "mood": str(st.get("mood", ""))[:140]}
+        o["parts"] = [{"name": _name(p.get("name")) or f"part{j}", "what": str(p.get("what", ""))[:140], "size": str(p.get("size", ""))[:40],
+                       "color": p.get("color") if HEX.match(str(p.get("color", ""))) else "#445566", "material": str(p.get("material", "metal"))[:12]}
+                      for j, p in enumerate(o["parts"][:9]) if isinstance(p, dict)]
+        sc = [x for x in (o.get("scenes") or []) if isinstance(x, dict)][:n]
+        o["scenes"] = sc + [{"focus": "", "shot": "overview"}] * (n - len(sc))
+        o["subject"] = str(o.get("subject", ""))[:200]
+        return o
+    return v
+
+
+def research_validator(o):
+    if not isinstance(o, dict) or len([x for x in o.get("facts", []) if isinstance(x, dict)]) < 3:
+        raise ValueError("need at least 3 facts")
+
+
+def style_validator(o):
+    from .styles import STYLES
+    if not isinstance(o, dict) or str(o.get("style", "")).lower() not in STYLES:
+        raise ValueError("style must be one of " + "|".join(STYLES))
+    return o
+
+
+def thumbnail_validator(n: int, lang: Language):
+    def v(o):
+        if not isinstance(o, dict) or not lang.matches(str(o.get("headline", ""))):
+            raise ValueError(f"headline must be written in {lang.name}")
+        try:
+            scene, moment = int(o.get("scene", 1)) - 1, float(o.get("moment", 0.5))
+        except (TypeError, ValueError):
+            raise ValueError("scene and moment must be numbers") from None
+        return {"headline": str(o["headline"]).strip()[:30], "scene": max(0, min(n - 1, scene)), "moment": max(0.1, min(0.9, moment)),
+                "side": "right" if o.get("side") == "right" else "left", "accent": o["accent"] if HEX.match(str(o.get("accent", ""))) else None}
+    return v

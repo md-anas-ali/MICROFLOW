@@ -270,7 +270,7 @@ func tailString(s string, n int) string {
 
 // maxNodeTimeoutSeconds caps parameters.timeoutSeconds so a typo can never leave
 // a child process running for hours.
-const maxNodeTimeoutSeconds = 1800
+const maxNodeTimeoutSeconds = 21600 // a video-engine node waits for a whole GitHub run
 
 // nodeTimeoutOverride reads parameters.timeoutSeconds (number or numeric string).
 // Invalid, zero or negative values are ignored (the default timeout stays).

@@ -1,0 +1,377 @@
+"""The Universal Engine: one pipeline for every kind of video.
+
+  restore memory + assets -> classify look (tech | nature | data | story) -> research -> script -> narration (word timings)
+  -> CC0 assets -> shared 3D world -> per scene: direct -> write Blender code -> probe -> pixel + vision QC -> fix
+  -> render -> sound -> compose (callouts, subtitles) -> master -> AI-designed thumbnail -> learn -> publish to Releases
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from . import languages
+from .ai import agents
+from .ai.router import Finder
+from .assets import library
+from .audio import mastering, soundscape, voice
+from .core import PipelineError, env, env_int, log, truthy, write_json
+from .design import thumbnail
+from .evolution.memory import Memory
+from .evolution.releases import ReleaseStore
+from .quality import checks
+from .render import code_lab, overlay
+from .story import direction, prompts, styles, validators
+
+BLENDER_SCENE = Path(__file__).resolve().parent / "render" / "blender_scene.py"
+GL_HINTS = ("opengl", "gpu", "egl", "glx", "eevee", "context", "libgl", "display", "failed to create", "gpu_")
+W, H, FPS = 1080, 1920, 30
+BASE_PALETTES = {"tech": ("#04080c", "#38bdf8", "#fb923c", "#e6f1f7"), "nature": ("#9cc4e8", "#3f8f4e", "#f5b83d", "#ffffff"),
+                 "data": ("#0c1626", "#22d3ee", "#f472b6", "#ffffff"), "story": ("#1b1208", "#ffb36b", "#9ec5ff", "#fff3e0")}
+PALETTE_KEYS = ("bg", "accent", "accent2", "ink")
+
+
+class UniversalEngine:
+    def __init__(self, options, router: Finder, work: Path, out: Path):
+        self.o, self.router, self.work, self.out = options, router, work, out
+        self.n, self.lang = options.scenes, languages.get(options.language)
+        self.report = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "language": self.lang.code, "stages": {}, "scenes": [], "limits": []}
+        args = (router, self.report, self.lang)
+        self.writer, self.director = agents.ScriptWriter(*args), agents.SceneDirector(*args)
+        self.coder, self.critic, self.thumbs = agents.CodeGenerator(*args), agents.VisionCritic(*args), agents.ThumbnailDesigner(*args)
+        self.critic.available = truthy("ENGINE_CRITIC", True)
+
+        self.draft = truthy("ENGINE_DRAFT")
+        self.fix_rounds = max(0, env_int("ENGINE_FIX_ROUNDS", 3))
+        self.probe_w, self.probe_h, self.probe_samples = 540, 960, 10
+        self.frame_s: float | None = None
+        self.renderer = (env("ENGINE_BLENDER_ENGINE", "EEVEE") or "EEVEE").upper()
+        self.style, self.assets, self.pal, self.hints = "tech", {}, {}, {"hdri": [], "models": []}
+        self.directives, self.code, self.scores, self.screen_path, self.source, self.fixlog = {}, {}, {}, {}, {}, {}
+        self.credits: list[str] = []
+
+        self.memory_path = work / "memory" / "engine-memory.json"
+        self.store = ReleaseStore(work)
+        self.store.restore(self.memory_path, library.asset_dir())
+        self.memory = Memory(self.memory_path)
+        self.exe: Path = library.ensure_blender()
+        self.polyhaven = library.PolyHaven(env("ENGINE_POLYHAVEN_RES", "1k"))
+        self.audio_library = library.AudioFetcher() if truthy("ENGINE_ONLINE_AUDIO", True) else None
+
+    # ------------------------------------------------------------------------- blender ----
+    def blender(self, prog: dict, name: str, timeout: int) -> tuple[dict, str]:
+        program_file, report_file = self.work / f"{name}.json", self.work / f"{name}_report.json"
+        write_json(program_file, prog)
+        report_file.unlink(missing_ok=True)
+        cmd = [str(self.exe), "-b", "--factory-startup", "--python", str(BLENDER_SCENE), "--", str(program_file), str(report_file)]
+        if prog.get("engine", "EEVEE") != "CYCLES" and not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+            cmd = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24"] + cmd
+        # model-written code runs inside Blender: give it an environment without keys or tokens
+        safe = {k: v for k, v in os.environ.items() if not re.search(r"KEY|TOKEN|SECRET|PASS|CRED|AUTH|BUNDLE", k, re.I)}
+        safe.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", MESA_GL_VERSION_OVERRIDE="4.5", MESA_GLSL_VERSION_OVERRIDE="450", PYTHONUNBUFFERED="1")
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=safe)
+            tail = ((r.stdout or "") + (r.stderr or ""))[-900:]
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "errors": [f"render: Blender timed out after {timeout}s (scene too heavy: fewer objects, fewer segments)"]}, "timeout"
+        if report_file.exists():
+            try:
+                return json.loads(report_file.read_text(encoding="utf-8")), tail
+            except ValueError:
+                pass
+        return {"ok": False, "errors": ["blender produced no report: " + tail[-500:]]}, tail
+
+    def duration(self, i: int) -> float:
+        return round(self.voices[i]["dur"] + 0.4, 3)
+
+    def program(self, i: int, code: str, mode: str, **kw) -> dict:
+        d = self.directives[i]
+        prog = {"mode": mode, "w": self.probe_w, "h": self.probe_h, "fps": FPS, "durationSec": self.duration(i), "samples": self.probe_samples,
+                "engine": self.renderer, "motion_blur": False, "style": self.run_style, "palette": self.pal, "code": code, "tracks": d["tracks"],
+                "camera": d["camera"], "callouts": d["callouts"], "requiredAnchors": d["requiredAnchors"], "requiredTracks": d["requiredTracks"],
+                "assets": self.assets, "out_dir": str(self.work / f"b_{i}"), "times": [], "seed": i + 1, **kw}
+        Path(prog["out_dir"]).mkdir(parents=True, exist_ok=True)
+        return prog
+
+    def overlay_program(self, i: int) -> dict:
+        d = self.directives[i]
+        return {"lang": self.lang.code, "callouts": d["callouts"], "counters": d["counters"], "subs": voice.subtitle_chunks(self.voices[i]["lines"]),
+                "keywords": self.script["scenes"][i]["keywords"], "palette": self.pal, "brand": env("ENGINE_BRAND"), "screen_path": self.screen_path.get(i, {})}
+
+    def probe_times(self, i: int) -> list[float]:
+        dur, times = self.duration(i), []
+        wanted = [(c["from"] + c["to"]) / 2 for c in self.directives[i]["callouts"][:2]] + [dur * f for f in (0.2, 0.5, 0.85)]
+        for t in (round(x, 2) for x in wanted):
+            if 0.1 < t < dur - 0.1 and all(abs(t - x) > 0.6 for x in times):
+                times.append(t)
+        return sorted(times)[:3] or [round(dur * 0.5, 2)]
+
+    def probe(self, i: int, code: str) -> dict:
+        prog = self.program(i, code, "probe", times=self.probe_times(i))
+        timeout = env_int("ENGINE_PROBE_TIMEOUT", 600)
+        rep, tail = self.blender(prog, f"probe_{i}", timeout)
+        message = " ".join(rep.get("errors", []) + [tail]).lower()
+        if self.renderer != "CYCLES" and not rep.get("ok") and any(h in message for h in GL_HINTS) and not any("line " in e for e in rep.get("errors", [])):
+            log("blender", "EEVEE has no usable OpenGL here: switching to Cycles (CPU)")
+            self.report["limits"].append("EEVEE could not start; Cycles (CPU) used instead")
+            self.renderer, self.probe_samples = "CYCLES", 8
+            prog.update(engine="CYCLES", samples=8)
+            rep, tail = self.blender(prog, f"probe_{i}", timeout)
+        rep["_times"] = prog["times"]
+        return rep
+
+    # ------------------------------------------------------------------------- stages ----
+    def choose_style(self) -> None:
+        forced, info = (self.o.style or env("ENGINE_STYLE")).lower(), {}
+        if forced in styles.STYLES:
+            style = forced
+        else:
+            try:
+                info = self.writer.classify(self.o.topic)
+                style = str(info["style"]).lower()
+            except PipelineError as e:
+                style = styles.classify_keywords(f"{self.o.topic} {self.o.category}")
+                self.report["limits"].append(f"AI classifier unavailable, keyword rule chose '{style}' ({str(e)[:70]})")
+        self.style = style
+        self.report["style"] = style
+        picked = info.get("palette") if isinstance(info.get("palette"), dict) else {}
+        self.pal = {k: (picked[k] if validators.HEX.match(str(picked.get(k, ""))) else BASE_PALETTES[style][j]) for j, k in enumerate(PALETTE_KEYS)}
+        self.run_style = styles.run_style(style, self.pal["accent"], self.pal["bg"])
+        if self.draft:
+            self.run_style["dof"] = True
+        self.hints = {"hdri": [str(x) for x in info.get("hdri_words") or []][:4], "models": [str(x).lower() for x in info.get("model_words") or []][:3]}
+        log("style", f"{style}: {styles.STYLES[style]['label']}")
+
+    def gather_assets(self) -> None:
+        """Poly Haven (CC0) HDRI, PBR textures and models; every miss degrades to a procedural equivalent."""
+        st, found = styles.STYLES[self.style], {"hdri": None, "textures": {}, "models": {}}
+        if truthy("ENGINE_POLYHAVEN", True):
+            hdri = self.polyhaven.hdri(self.hints["hdri"] + st["hdri"]["queries"], st["hdri"]["key"])
+            found["hdri"] = str(hdri) if hdri else None
+            for kind, words in list(st.get("textures", {}).items())[:3]:
+                if maps := self.polyhaven.texture(words, fallback_key=f"tex_{kind}"):
+                    found["textures"][kind] = {k: str(v) for k, v in maps.items()}
+            if self.style in ("nature", "story"):
+                for name in list(dict.fromkeys(self.hints["models"] + st.get("models", [])[:2]))[:4]:
+                    if path := self.polyhaven.model([name]):
+                        found["models"][name] = str(path)
+        self.assets = found
+        self.report["assets"] = {"external_cc0": self.polyhaven.used, "hdri": bool(found["hdri"]), "textures": sorted(found["textures"]), "models": sorted(found["models"])}
+        if not found["hdri"]:
+            self.report["limits"].append("no Poly Haven HDRI reachable: procedural world used")
+
+    def write_script(self) -> None:
+        try:
+            self.research = self.writer.research(self.o.topic)
+        except PipelineError as e:
+            self.report["limits"].append("research skipped: " + str(e)[:140])
+            self.research = {"angle": self.o.topic, "facts": []}
+        wmin, wmax = env_int("ENGINE_WORDS_MIN", self.n * 14), env_int("ENGINE_WORDS_MAX", self.n * 28)
+        self.script = self.writer.write(self.o.topic, self.research, self.n, wmin, wmax, self.style, self.memory.lessons_block("script"))
+        if not self.script["tags"]:
+            self.script["tags"] = ["shorts", self.lang.name]
+
+    def record_voices(self) -> None:
+        self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang) for i, s in enumerate(self.script["scenes"])]
+
+    def design_world(self) -> None:
+        try:
+            self.world = self.director.world(self.o.topic, self.script, self.style, dict(self.pal))
+        except PipelineError as e:
+            self.report["limits"].append("3D world: default subject used (" + str(e)[:100] + ")")
+            self.world = validators.bible_validator(self.n, dict(self.pal))({"parts": [{"name": "body"}, {"name": "layer_a"}, {"name": "layer_b"}]})
+        for k in ("accent", "accent2", "ink"):
+            self.pal[k] = self.world["style"]["palette"][k]
+        self.run_style = styles.run_style(self.style, self.pal["accent"], self.pal["bg"])
+
+    def direct_scene(self, i: int) -> None:
+        words, dur = [w for line in self.voices[i]["lines"] for w in line["words"]], self.duration(i)
+        try:
+            self.directives[i] = self.director.direct(i, self.n, self.o.topic, self.script["scenes"][i], words, self.world, dur, self.style)
+        except PipelineError as e:
+            self.report["limits"].append(f"scene {i + 1}: director failed, slow orbit used ({str(e)[:90]})")
+            self.directives[i] = direction.normalize_directives({}, words, dur, self.lang)
+
+    def review(self, i: int, rep: dict, pixel: list[str]) -> dict | None:
+        if not self.critic.available or not rep.get("stills"):
+            return None
+        stills = [Path(p) for p in rep["stills"]]
+        try:
+            frames = overlay.composite_stills(stills, rep["_times"][:len(stills)], rep.get("screen", {}), self.overlay_program(i), self.probe_w, self.probe_h)
+        except Exception as e:  # noqa: BLE001 - review the raw frames instead
+            log("qc", f"overlay composite failed ({type(e).__name__}: {str(e)[:100]})")
+            from PIL import Image
+            frames = []
+            for p in stills:
+                buf = io.BytesIO()
+                Image.open(p).convert("RGB").save(buf, "JPEG", quality=88)
+                frames.append(buf.getvalue())
+        pair = prompts.critic(i, self.n, self.o.topic, self.script["scenes"][i]["show"], self.style, self.directives[i], pixel, self.lang)
+        return self.critic.review(i, pair, frames)
+
+    def build_scene(self, i: int) -> None:
+        scene, d, log_ = self.script["scenes"][i], self.directives[i], self.fixlog.setdefault(i, [])
+        fix, previous, best = "", "", None
+        hint = prompts.asset_hint(self.style, sorted(self.assets.get("models", {})))
+        for attempt in range(self.fix_rounds + 1):
+            pair = prompts.scene_code(self.o.topic, i, self.n, scene["narration"], scene["show"], self.world, d, self.duration(i), self.style, hint, self.lang,
+                                      fix, previous if fix else "", self.memory.lessons_block(self.style), self.memory.reference_block(self.style, scene["show"]))
+            try:
+                code = self.coder.write(i, pair)
+            except PipelineError as e:
+                log_.append({"round": attempt, "error": "no model answered: " + str(e)[:120]})
+                break
+            previous, rep = code, self.probe(i, code)
+            if rep.get("ok") and rep.get("offscreen") and direction.fix_offscreen_camera(d, rep["offscreen"]):
+                rep = self.probe(i, code)
+            if not rep.get("ok"):
+                fix = code_lab.fmt_problems(rep.get("errors", ["unknown error"]), None)
+                log_.append({"round": attempt, "stage": "blender", "error": fix[:300]})
+                self.memory.lesson(self.style, "error:" + re.sub(r"\W+", " ", fix)[:40], "Blender rejected earlier code: " + fix[:160])
+                continue
+            times = [x for x in rep.get("frame_s", []) if x]
+            if times and self.frame_s is None:
+                self.frame_s = sum(times) / len(times)
+            pixel = overlay.pixel_issues([Path(p) for p in rep.get("stills", [])])
+            verdict = self.review(i, rep, pixel)
+            score = verdict["score"] if verdict else (4 if pixel else 7)
+            ok = (verdict["ok"] if verdict else True) and not pixel
+            log_.append({"round": attempt, "stage": "review", "score": score, "pixel": pixel, "critic": (verdict or {}).get("problems", [])[:3]})
+            for p in (verdict or {}).get("problems", []):
+                self.memory.lesson(self.style, p["type"], p["fix"] or p["detail"])
+            if best is None or score > best[0]:
+                best = (score, code, rep)
+            if ok:
+                break
+            fix = code_lab.fmt_problems(pixel, verdict)
+        if best is None:
+            self.use_fallback(i, (log_[-1].get("error") if log_ else "no code") or "no code")
+            return
+        self.scores[i], self.code[i], self.source[i] = best[0], best[1], "ai"
+        self.memory.add_recipe(self.style, scene["show"], best[1], best[0])
+
+    def use_fallback(self, i: int, why: str) -> None:
+        self.report["limits"].append(f"scene {i + 1}: model code never passed ({why[:90]}); procedural fallback used")
+        self.code[i], self.source[i] = code_lab.fallback_code(self.directives[i]), "procedural"
+        rep = self.probe(i, self.code[i])
+        if not rep.get("ok"):
+            raise PipelineError(f"scene {i + 1}: even the fallback scene fails: {'; '.join(rep.get('errors', []))[:300]}")
+
+    # ------------------------------------------------------------------------- render ----
+    def plan_render(self) -> dict:
+        budget = env_int("ENGINE_RENDER_MIN", 70) * 60
+        plan = code_lab.plan_render(self.frame_s, self.probe_w * self.probe_h, self.probe_samples, [self.duration(i) for i in range(self.n)], budget,
+                                    env_int("ENGINE_BLENDER_W", 360 if self.draft else 720), env_int("ENGINE_BLENDER_SAMPLES", 8 if self.draft else 24))
+        if env("ENGINE_BLENDER_FPS"):
+            plan["fps"] = max(6, min(30, env_int("ENGINE_BLENDER_FPS", plan["fps"])))
+        self.report["render_plan"] = {**plan, "engine": self.renderer}
+        if not plan["fits"]:
+            self.report["limits"].append(f"render budget too small: lowest settings used (est. {plan['est_min']} min)")
+        return plan
+
+    def render_scene(self, i: int, plan: dict) -> Path:
+        out = self.work / f"frames_{i}"
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True)
+        dur = self.duration(i)
+        prog = self.program(i, self.code[i], "render", w=plan["w"], h=plan["h"], fps=plan["fps"], samples=plan["samples"],
+                            motion_blur=truthy("ENGINE_MOTION_BLUR", True), raytrace=truthy("ENGINE_RAYTRACE"), out_dir=str(out), times=[dur * 0.5])
+        rep, tail = self.blender(prog, f"render_{i}", env_int("ENGINE_SCENE_TIMEOUT", 3600))
+        frames, need = list(out.glob("f_*.jpg")), int(dur * plan["fps"])
+        if not rep.get("ok") or len(frames) < max(2, int(need * 0.9)):
+            raise PipelineError(f"render of scene {i + 1}: {'; '.join(rep.get('errors', []))[:260] or f'only {len(frames)}/{need} frames'} | {tail[-200:]}")
+        self.screen_path[i] = rep.get("screen_path", {})
+        return out
+
+    def finish_scene(self, i: int, plan: dict) -> Path:
+        try:
+            frames = self.render_scene(i, plan)
+        except PipelineError as e:
+            if self.source.get(i) == "procedural":
+                raise
+            self.use_fallback(i, str(e))
+            frames = self.render_scene(i, plan)
+        dur, look = self.duration(i), styles.STYLES[self.style]
+        audio, segment = self.work / f"audio_{i}.wav", self.work / f"seg_{i}.mp4"
+        cues = soundscape.plan_cues(self.directives[i], dur, i == 0, look["sfx_default"])
+        soundscape.mix(self.work / f"voice_{i}.wav", dur, cues, look.get("ambient"), audio, self.audio_library, seed=i + 3, credits=self.credits)
+        overlay.compose(frames, plan["fps"], FPS, W, H, dur, self.overlay_program(i), look["grade"], audio, segment,
+                        interp=env("ENGINE_INTERP", "blend"), crf=env_int("ENGINE_CRF", 18), threads=env_int("MICROFLOW_FFMPEG_THREADS", 2))
+        shutil.rmtree(frames, ignore_errors=True)
+        issues = checks.segment_issues(segment, audio, self.work)
+        self.report["scenes"].append({"scene": i + 1, "art": self.source[i], "score": self.scores.get(i), "fix_log": self.fixlog.get(i, []), "issues": issues})
+        return segment
+
+    def make_thumbnail(self, final: Path) -> None:
+        best = max(self.scores, key=lambda k: (self.scores[k], k > 0), default=0)
+        design = {"headline": self.script["thumbText"], "scene": best, "moment": 0.55, "side": "left", "accent": None}
+        briefs = [{"scene": i + 1, "show": s["show"], "score": self.scores.get(i, 0)} for i, s in enumerate(self.script["scenes"])]
+        try:
+            design = self.thumbs.design(self.o.topic, self.script["title"], self.script["thumbText"], briefs)
+        except PipelineError as e:
+            self.report["limits"].append("thumbnail designer unavailable: " + str(e)[:80])
+        self.script["thumbText"] = design["headline"]
+        i = design["scene"]
+        prog = self.program(i, self.code[i], "probe", w=1280, h=720, samples=env_int("ENGINE_HERO_SAMPLES", 40),
+                            times=[round(self.duration(i) * design["moment"], 2)], out_dir=str(self.work / "hero"))
+        rep, _ = self.blender(prog, "hero", env_int("ENGINE_PROBE_TIMEOUT", 600) * 2)
+        still = Path(rep["stills"][0]) if rep.get("ok") and rep.get("stills") else None
+        if still is None:
+            still = self.work / "thumb_frame.jpg"
+            mastering.run(["ffmpeg", "-y", "-v", "error", "-ss", "1", "-i", str(final), "-frames:v", "1", str(still)], timeout=60)
+            self.report["limits"].append("hero render failed: a video frame was used for the thumbnail")
+        thumbnail.compose(still, design, self.pal["accent"], self.lang, self.out / "thumb.jpg")
+
+    def assemble(self) -> None:
+        joined, mix, final = self.work / "joined.mp4", self.work / "mix_final.m4a", self.out / "final.mp4"
+        mastering.concat_segments([self.work / f"seg_{i}.mp4" for i in range(self.n)], joined)
+        total = checks.probe_duration(joined)
+        hit = self.audio_library.bgm(styles.STYLES[self.style]["bgm"]) if self.audio_library and not truthy("ENGINE_SYNTH_BGM") else None
+        if hit:
+            bgm, credit = hit
+            self.credits.insert(0, credit)
+        else:
+            bgm = self.work / "bgm_synth.wav"
+            mastering.synth_bgm(total, bgm)
+        mastering.mix_and_normalize(joined, bgm, total, mix)
+        mastering.mux_final(joined, mix, final)
+        problems = checks.audio_issues(final)
+        if problems:
+            raise PipelineError("final audio failed QC: " + problems[0]["detail"])
+        self.make_thumbnail(final)
+        credits = [c for c in dict.fromkeys(self.credits) if c]
+        (self.out / "bgm_credit.txt").write_text("\n".join(credits), encoding="utf-8")
+        s = self.script
+        write_json(self.out / "video_meta.json", {
+            "title": s["title"], "description": s["description"].strip() + ("\n\nCredits:\n" + "\n".join(credits) if credits else ""),
+            "tags": s["tags"], "thumbText": s["thumbText"], "hook": s["hook"], "topic": self.o.topic, "language": self.lang.code, "style": self.style,
+            "seconds": round(total, 1), "scenes": [{"text": x["narration"]} for x in s["scenes"]]})
+
+    # ---------------------------------------------------------------------------- run ----
+    def run(self) -> None:
+        self.choose_style()
+        self.write_script()
+        self.record_voices()
+        self.gather_assets()
+        self.design_world()
+        for i in range(self.n):
+            self.direct_scene(i)
+            self.build_scene(i)
+            log("scene", f"{i + 1}/{self.n} written by {self.source[i]} (score {self.scores.get(i, '-')}/10)")
+        write_json(self.out / "plan.json", {"style": self.style, "research": self.research, "script": self.script, "world": self.world, "directives": self.directives})
+        plan = self.plan_render()
+        for i in range(self.n):
+            self.finish_scene(i, plan)
+            log("scene", f"{i + 1}/{self.n} rendered")
+        self.assemble()
+
+    def learn(self) -> None:
+        """Persist what this run learned (also after a failure: failures teach the most)."""
+        self.memory.data["render"] = {"engine": self.renderer, "frame_s": self.frame_s}
+        self.memory.save()
+        self.report["released"] = self.store.publish(self.memory_path, library.asset_dir())

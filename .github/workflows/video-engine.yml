@@ -1,0 +1,134 @@
+name: Universal AI Video Engine
+
+run-name: video ${{ github.event.client_payload.job_id || inputs.topic || 'manual' }}
+
+on:
+  repository_dispatch:
+    types: [video_engine]
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: 'Topic (any language)'
+        required: true
+        type: string
+      language:
+        description: 'bn en hi mr ta te ur ar es fr de pt id tr ru'
+        default: 'bn'
+        type: string
+      scenes:
+        description: 'Number of scenes (4 = test, 7 = about 50 s)'
+        default: '4'
+        type: string
+      render_min:
+        description: 'Blender render budget in minutes'
+        default: '70'
+        type: string
+      draft:
+        description: '1 = fast half-size render'
+        default: '0'
+        type: choice
+        options: ['0', '1']
+
+permissions:
+  contents: write    # only for the engine-assets release
+
+concurrency:
+  group: video-engine    # one run at a time, so the learned memory is never overwritten by a parallel run
+  cancel-in-progress: false
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      ENGINE_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
+      ENGINE_CATEGORY: ${{ github.event.client_payload.category || '' }}
+      ENGINE_LANGUAGE: ${{ github.event.client_payload.language || inputs.language || 'bn' }}
+      ENGINE_SCENES: ${{ github.event.client_payload.scenes || inputs.scenes || '7' }}
+      ENGINE_RENDER_MIN: ${{ inputs.render_min || '70' }}
+      ENGINE_DRAFT: ${{ inputs.draft == '1' && '1' || '' }}
+      ENGINE_OUT: ${{ github.workspace }}/output
+      ENGINE_BLENDER_DIR: ${{ github.workspace }}/.cache/blender
+      ENGINE_ASSET_DIR: ${{ github.workspace }}/.cache/assets
+      ENGINE_LLAMA_DIR: ${{ github.workspace }}/.cache/llama
+      MICROFLOW_FONT_DIR: ${{ github.workspace }}/.fonts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Decrypt key bundle (values masked, never printed)
+        env:
+          MF_BUNDLE_ENC: ${{ github.event.client_payload.bundle }}
+          MF_BUNDLE_KEY: ${{ secrets.MF_BUNDLE_KEY }}
+          MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
+        run: python3 engine/remote/unseal.py
+
+      - name: System packages
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libraqm0 libharfbuzz0b libfribidi0 fontconfig fonts-dejavu-core fonts-noto-core \
+            xvfb libegl1 libgl1 libgl1-mesa-dri libglx-mesa0 libxi6 libxkbcommon0 libxrender1 libxfixes3 libxxf86vm1 libsm6 libgomp1 xz-utils
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: Python packages and fonts
+        timeout-minutes: 10
+        run: |
+          pip install -r engine/requirements.txt
+          sh engine/fetch_fonts.sh "$MICROFLOW_FONT_DIR"
+          python3 -c "from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 1)"
+
+      - uses: actions/cache@v4
+        with:
+          path: .cache/blender
+          key: blender-${{ runner.os }}-${{ hashFiles('engine/assets/library.py') }}
+          restore-keys: blender-${{ runner.os }}-
+
+      - uses: actions/cache@v4
+        with:
+          path: .cache/assets
+          key: assets-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: assets-${{ runner.os }}-
+
+      - uses: actions/cache@v4
+        with:
+          path: .cache/llama
+          key: llama-${{ runner.os }}-${{ hashFiles('engine/ai/local_model.py') }}
+
+      - name: Blender (download once + start check)
+        timeout-minutes: 25
+        run: python3 -m engine.assets.library --blender
+
+      - name: Make the video
+        timeout-minutes: 280
+        env:
+          MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
+          GH_TOKEN: ${{ github.token }}
+          # used when started by hand; a MacroFlow run sends the same keys in the encrypted bundle
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 -m engine
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video-${{ github.event.client_payload.job_id || github.run_number }}
+          path: output/
+          retention-days: 2
+          if-no-files-found: warn
+
+      - name: Remove any leftover key file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mf.env.json"
