@@ -8,6 +8,11 @@ name: Studio Video (all-in-one AI video)
 # while the cloud works.
 # ZERO STOCK: the model writes the script AND draws every background, character, prop and animation as SVG code from scratch.
 #   script (hook + mystery + drama) -> storyboard (+SFX plan) -> character rigs -> scene code -> still-frame preflight -> render -> QC
+# UNIVERSAL 3D ENGINE (video_mode = universal3d, the default): photoreal Blender instead of Three.js.
+#   auto-director picks the look (tech / nature / data / story) -> portable Blender + Poly Haven HDRI / PBR / glTF (CC0) + Openverse / Wikimedia sound are
+#   downloaded ONCE and cached (actions/cache) -> the model writes bpy code per scene -> Blender renders 3 test frames -> Gemini 2.5 Flash (vision) reviews them
+#   and the model fixes its own code -> EEVEE (DoF, shake, motion blur, bloom) -> Bangla callouts + karaoke -> grade -> hero thumbnail.
+#   No GPU on the runner: EEVEE runs on Mesa llvmpipe (xvfb); the planner lowers fps / resolution to fit render_min and ffmpeg interpolates back to 30 fps.
 # Anti-hang: every cloud call is cut off after 60 s; QC / repair runs at most ONCE; every step and the job have a timeout.
 # Triggers:
 #   * repository_dispatch "studio_video"  - sent by MacroFlow (keys arrive ENCRYPTED in client_payload.bundle)
@@ -30,8 +35,19 @@ on:
         description: 'Video mode. explainer3d = 100% procedural Three.js 3D explainer (exploded view, micro-zoom, Bangla callouts; Gemini 2.5 Flash -> Groq -> Cerebras with an auto-fix loop). Others (no stock art): storybook = hand-drawn look + paper texture; modern = clean flat vector + bubbles, cards, charts; legacy = old pipeline'
         required: false
         type: choice
-        options: ['explainer3d', 'storybook', 'modern', 'legacy']
-        default: 'explainer3d'
+        options: ['universal3d', 'explainer3d', 'storybook', 'modern', 'legacy']
+        default: 'universal3d'
+      style:
+        description: 'universal3d only: look. auto = the AI auto-director decides from the topic (tech = dark studio exploded view, nature = daylight photoreal environment, data = 3D infographic, story = emotional cinematic)'
+        required: false
+        type: choice
+        options: ['auto', 'tech', 'nature', 'data', 'story']
+        default: 'auto'
+      render_min:
+        description: 'universal3d only: Blender render budget in minutes (the planner lowers fps / resolution to fit)'
+        required: false
+        default: '70'
+        type: string
       scenes:
         description: 'Number of scenes (4 = test, 7 = ~50 s)'
         required: false
@@ -60,14 +76,23 @@ concurrency:
 jobs:
   produce:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 330
     env:
       STUDIO_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
       STUDIO_CATEGORY: ${{ github.event.client_payload.category || '' }}
       STUDIO_SCENES: ${{ github.event.client_payload.scenes || inputs.scenes || '7' }}
-      STUDIO_VIDEO_MODE: ${{ github.event.client_payload.video_mode || inputs.video_mode || 'explainer3d' }}
+      STUDIO_VIDEO_MODE: ${{ github.event.client_payload.video_mode || inputs.video_mode || 'universal3d' }}
       STUDIO_LOCAL_MODELS: ${{ github.event.client_payload.local_models || inputs.local_models || '0' }}
       # 3D explainer knobs (all optional)
+      # universal3d (Blender) knobs, all optional
+      STUDIO_STYLE: ${{ (github.event.client_payload.style || inputs.style) != 'auto' && (github.event.client_payload.style || inputs.style) || '' }}
+      STUDIO_BLENDER_RENDER_MIN: ${{ github.event.client_payload.render_min || inputs.render_min || '70' }}
+      STUDIO_BLENDER_FIX_ROUNDS: '3'     # self-review rounds per scene (Blender error or Gemini-vision critique goes back to the model)
+      STUDIO_BLENDER_W: '720'            # render width (height 16:9 vertical); output is always 1080x1920
+      STUDIO_BLENDER_SAMPLES: '24'
+      STUDIO_BLENDER_INTERP: 'blend'     # dup | blend | mci : how the lower render fps is brought back to 30
+      STUDIO_BLENDER_DIR: ${{ github.workspace }}/.cache/blender
+      STUDIO_ASSET_DIR: ${{ github.workspace }}/.cache/assets
       STUDIO_3D_FIX_ROUNDS: '4'      # auto-fix rounds per scene: error text goes back to the model
       STUDIO_3D_PREFLIGHT_ROUNDS: '1'   # browser-still preflight: send a bad scene back at most ONCE
       MF_GL: 'swangle'                  # headless Chrome WebGL = ANGLE + SwiftShader (CPU)
@@ -121,7 +146,8 @@ jobs:
         timeout-minutes: 8
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libcairo2 libraqm0 libharfbuzz0b libfribidi0 fonts-dejavu-core fonts-noto-core
+          sudo apt-get install -y ffmpeg libcairo2 libraqm0 libharfbuzz0b libfribidi0 fonts-dejavu-core fonts-noto-core \
+            xvfb libegl1 libgl1 libgl1-mesa-dri libglx-mesa0 libxi6 libxkbcommon0 libxrender1 libxfixes3 libxxf86vm1 libsm6 libgomp1 xz-utils   # Blender (EEVEE on Mesa llvmpipe)
 
       - uses: actions/setup-python@v5
         with:
@@ -141,6 +167,7 @@ jobs:
 
       - name: Cache Remotion engine (node_modules + headless Chrome)
         id: remotion-cache
+        if: env.STUDIO_VIDEO_MODE != 'universal3d'
         uses: actions/cache@v4
         with:
           path: |
@@ -149,6 +176,7 @@ jobs:
           key: remotion-${{ runner.os }}-${{ hashFiles('video_engine/package-lock.json', 'video_engine/package.json') }}
 
       - name: Remotion engine (npm ci + headless Chrome)
+        if: env.STUDIO_VIDEO_MODE != 'universal3d'
         working-directory: video_engine
         timeout-minutes: 12
         run: |
@@ -176,9 +204,33 @@ jobs:
           python3 scripts/vector_director/renderer.py --selftest
 
       - name: Dry-run self-test of the 3D checker
+        if: env.STUDIO_VIDEO_MODE != 'universal3d'
         working-directory: video_engine
         timeout-minutes: 3
         run: node --test test/scene3d.test.mjs
+
+      - name: Cache portable Blender (downloaded once, then restored)
+        if: env.STUDIO_VIDEO_MODE == 'universal3d'
+        uses: actions/cache@v4
+        with:
+          path: .cache/blender
+          key: blender-${{ runner.os }}-4.2.3-${{ hashFiles('scripts/studio/blender_assets.py') }}
+          restore-keys: blender-${{ runner.os }}-4.2.3-
+
+      - name: Cache Poly Haven (HDRI / PBR / models) and CC0 sound
+        if: env.STUDIO_VIDEO_MODE == 'universal3d'
+        uses: actions/cache@v4
+        with:
+          path: .cache/assets
+          key: assets-${{ runner.os }}-v1-${{ github.run_id }}        # a new key per run: new downloads are saved, old ones restored
+          restore-keys: assets-${{ runner.os }}-v1-
+
+      - name: Blender (download once + start check) and offline engine tests
+        if: env.STUDIO_VIDEO_MODE == 'universal3d'
+        timeout-minutes: 25
+        run: |
+          python3 scripts/studio/blender_assets.py --blender
+          (cd tests/studio && python3 -m unittest test_blender_engine)
 
       - name: Cache llama.cpp binary
         uses: actions/cache@v4
@@ -188,7 +240,7 @@ jobs:
           key: llama-${{ runner.os }}-${{ hashFiles('scripts/studio/runner_llm.py') }}
 
       - name: Run studio pipeline
-        timeout-minutes: 80
+        timeout-minutes: 280
         env:
           MF_BUNDLE_FILE: ${{ runner.temp }}/mf.env.json
           STUDIO_WORDS_MIN: ${{ github.event.client_payload.words_min || '' }}
