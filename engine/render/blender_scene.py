@@ -151,7 +151,12 @@ class Kit:
         return f"{base}_{self.count}"
 
     # ---- materials
-    def mat(self, color="#888888", metal=0.0, rough=0.5, coat=0.0, emit=None, emit_strength=0.0, alpha=1.0, micro=1.0, lines=False, name="mat"):
+    def mat(self, color="#888888", metal=0.0, rough=0.5, coat=0.0, emit=None, emit_strength=0.0, alpha=1.0, micro=1.0, lines=False, name="mat", **_ignored):
+        # extra keywords the AI invents (bevel=, plastic=, transmission=, ...) are ignored instead of failing the whole scene
+        if "roughness" in _ignored and rough == 0.5:
+            rough = _ignored["roughness"]
+        if "metallic" in _ignored and metal == 0.0:
+            metal = _ignored["metallic"]
         key = None
         m = bpy.data.materials.new(self._name(name))
         m.use_nodes = True
@@ -379,7 +384,24 @@ class Kit:
                 bm.faces.new((verts[i][j], verts[(i + 1) % seg][j], verts[(i + 1) % seg][(j + 1) % rseg], verts[i][(j + 1) % rseg]))
         return self._obj(name, bm, mat, loc, rot, parent, None)
 
-    def tube(self, pts, r=0.01, mat=None, name="tube", parent=None):
+    def tube(self, pts, r=None, mat=None, *extra, name="tube", parent=None, **kw):
+        # tolerant: the AI often writes radius=, width=, thickness=, or appends loc/rot/name/parent positionally
+        for k in ("radius", "width", "thickness", "rad"):
+            if r is None and kw.get(k) is not None:
+                r = kw[k] * (0.5 if k in ("width", "thickness") else 1.0)
+        if r is None:
+            r = 0.01
+        if mat is not None and not hasattr(mat, "node_tree"):      # K.tube(pts, r, loc, ...) with the material missing
+            extra, mat = (mat,) + tuple(extra), kw.get("mat")
+        for x in extra:
+            if isinstance(x, str):
+                name = x
+            elif isinstance(x, bpy.types.Object):
+                parent = x
+        if kw.get("name"):
+            name = kw["name"]
+        if kw.get("parent") is not None:
+            parent = kw["parent"]
         cu = bpy.data.curves.new(self._name(name), "CURVE")
         cu.dimensions = "3D"
         cu.bevel_depth, cu.bevel_resolution = float(r), 4
