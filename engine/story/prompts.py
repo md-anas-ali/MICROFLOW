@@ -18,7 +18,7 @@ SYS_CRITIC = ("You are a strict art director reviewing test frames of a vertical
 API_DOC = """K = toolkit (already imported; also given: bpy, math, Vector, Euler, bmesh). All sizes are metres, Z is UP, the floor is z=0, +Y is away from the default camera.
 GEOMETRY (real dimensions, no scaling needed; loc=(x,y,z), rot=(deg,deg,deg); every call returns the object; parent=<object> attaches it):
  K.box(w,d,h,mat,loc,rot,name,bevel,parent)   w=X, d=Y, h=Z         K.cyl(r,h,mat,loc,rot,name,bevel,parent,seg)   K.cone(r1,r2,h,mat,...)
- K.sphere(r,mat,loc,rot,name,parent)          K.torus(R,r,mat,loc,rot)     K.plane(w,d,mat,loc)     K.tube([[x,y,z],...],radius,mat)  wire / trace / pipe / line chart
+ K.sphere(r,mat,loc,rot,name,parent)          K.torus(R,r,mat,loc,rot)     K.plane(w,d,mat,loc)     K.tube([[x,y,z],...], r, mat)   (r = tube radius, 3rd arg is the material; no radius= keyword)  wire / trace / pipe / line chart
  K.group(name,loc,parent) -> empty used as a parent for a layer or a whole sub-assembly.   K.text('2 TB',size,mat,loc,rot)  Latin letters + digits ONLY (all other text is drawn by the overlay).
  K.model('plant',size=1.5,loc=(x,y,0)) -> a real CC0 Poly Haven model or None (ONLY names listed under ASSETS; if None build a primitive substitute).
 MATERIALS (colours are '#rrggbb'):
