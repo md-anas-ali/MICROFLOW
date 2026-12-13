@@ -157,6 +157,9 @@ class Kit:
             rough = _ignored["roughness"]
         if "metallic" in _ignored and metal == 0.0:
             metal = _ignored["metallic"]
+        coat = min(float(coat), 0.3)
+        if float(metal) < 0.5:
+            rough = max(float(rough), 0.3)
         key = None
         m = bpy.data.materials.new(self._name(name))
         m.use_nodes = True
@@ -643,7 +646,8 @@ class Kit:
         SCENE.collection.objects.link(o)
         o.location = Vector(loc)
         if target is not None:
-            d = Vector(target) - Vector(loc)
+            tv = target.matrix_world.translation if isinstance(target, bpy.types.Object) else Vector(target)
+            d = Vector(tv) - Vector(loc)
             o.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
         return o
 
@@ -731,9 +735,9 @@ def setup_render():
         if _set(gl, "glare_type", kind):
             break
     _set(gl, "quality", "MEDIUM")
-    _set(gl, "threshold", float(PROG["style"].get("bloom_threshold", 0.9)))
-    _set(gl, "size", 7)
-    _set(gl, "mix", float(PROG["style"].get("bloom_mix", -0.55)))
+    _set(gl, "threshold", max(1.0, float(PROG["style"].get("bloom_threshold", 0.9))))
+    _set(gl, "size", 5)
+    _set(gl, "mix", min(-0.7, float(PROG["style"].get("bloom_mix", -0.55))))
     nt.links.new(rl.outputs["Image"], gl.inputs["Image"])
     nt.links.new(gl.outputs["Image"], comp.inputs["Image"])
     r.image_settings.file_format = "JPEG" if PROG.get("mode") == "render" else "PNG"
@@ -750,6 +754,8 @@ def setup_world():
     out, bg = nt.nodes.new("ShaderNodeOutputWorld"), nt.nodes.new("ShaderNodeBackground")
     hdri = (PROG.get("assets") or {}).get("hdri")
     strength = float(st.get("world_strength", 1.0))
+    if st.get("hide_env_from_camera", False):
+        strength = min(strength, 0.25)      # reflection-only HDRI: stronger values bleach every glossy surface to white at grazing angles
     src = None
     if hdri and os.path.exists(hdri):
         tc, mp, env = nt.nodes.new("ShaderNodeTexCoord"), nt.nodes.new("ShaderNodeMapping"), nt.nodes.new("ShaderNodeTexEnvironment")
@@ -789,7 +795,7 @@ def setup_stage():
         if kind == "ground":
             m = K.surface(st.get("floor_kind", "soil"), st.get("floor_color"), scale=0.35, rough=0.9)
         else:
-            m = K.mat(st.get("floor_color", "#0b1218"), metal=0.0, rough=float(st.get("floor_rough", 0.18)), coat=0.5, micro=0.5, name="floor")
+            m = K.mat(st.get("floor_color", "#0b1218"), metal=0.0, rough=max(0.45, float(st.get("floor_rough", 0.18))), coat=0.0, micro=0.5, name="floor")
         f = K.plane(14, 14, m, (0, 0, 0), name="FLOOR")
         f["no_detail"] = 1
         K.floor_obj = f
