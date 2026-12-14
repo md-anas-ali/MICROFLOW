@@ -105,11 +105,15 @@ def main():
     # The agent gets only what it needs: no GitHub token, no bundle key.
     env = {k: env_in[k] for k in ("PATH", "HOME", "LANG", "DISPLAY", "PIXABAY_API_KEY", "PEXELS_API_KEY",
                                   "FREESOUND_API_KEY") if k in env_in}
-    raw = ",".join((env_in.get("GEMINI_API_KEYS", ""), keys.get("GEMINI_API_KEY", "")))
+    raw = ",".join((
+        env_in.get("GEMINI_API_KEYS", ""),
+        env_in.get("GEMINI_API_KEY", ""),   # single key works too
+        keys.get("GEMINI_API_KEY", ""),
+    ))
     # any layout: commas, spaces, new lines, ; | quotes, JSON list, NAME=key
     pool = list(dict.fromkeys(k.strip(".") for k in re.findall(r"[A-Za-z0-9_.\-]{30,}", raw)))
     if not pool:
-        sys.exit("GEMINI_API_KEYS is empty")
+        sys.exit("GEMINI_API_KEY / GEMINI_API_KEYS is empty")
     for k in pool:
         print(f"::add-mask::{k}", flush=True)
     cfg = Path.home() / ".gemini/antigravity-cli"
