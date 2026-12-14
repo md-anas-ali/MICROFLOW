@@ -75,15 +75,55 @@ def check():
         return f"duration is {dur:.1f}s, must be 45-60s"
 
 
-def run_agy(prompt, env, seconds):
+# ENGINE_MODEL: exact name from `agy models` to force one model; unset/"auto" = pick free-friendly ones.
+FORCED = os.environ.get("ENGINE_MODEL", "auto").strip()
+EFFORT = {"high": 3, "medium": 2, "low": 1}
+
+
+def rank_models(text):
+    """Order models from `agy models` for the free tier: Flash first, newest, higher effort first. Pro/Ultra last."""
+    seen, ranked = set(), []
+    for line in text.splitlines():
+        m = re.search(r"(Gemini\s+\d+(?:\.\d+)?\s+[A-Za-z][\w\- ]*?(?:\s*\((?:Low|Medium|High)\))?)\s*$",
+                      re.sub(r"^[\s*\-\u2022>\d.)]+", "", line).strip(), re.I)
+        name = m.group(1).strip() if m else ""
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        ver = re.search(r"Gemini\s+(\d+(?:\.\d+)?)", name)
+        eff = re.search(r"\((Low|Medium|High)\)", name, re.I)
+        paid = bool(re.search(r"\b(pro|ultra|deep)\b", name, re.I))
+        flash = bool(re.search(r"flash|lite", name, re.I))
+        ranked.append((paid, not flash, -float(ver.group(1)) if ver else 0,
+                       -EFFORT.get(eff.group(1).lower(), 2) if eff else -2, name))
+    return [r[-1] for r in sorted(ranked)]
+
+
+def pick_models(env):
+    """Candidate model list, best first. The last item None means 'agy default' as the final fallback."""
+    if FORCED and FORCED.lower() != "auto":
+        return [None] if FORCED.lower() == "default" else [FORCED]
+    try:
+        r = subprocess.run(["agy", "models"], cwd=STUDIO, env=env, capture_output=True, text=True, timeout=60)
+        listing = (r.stdout or "") + (r.stderr or "")
+        print("agy models:\n" + listing, flush=True)
+        found = rank_models(listing)
+    except Exception as e:
+        print(f"agy models failed: {e}", flush=True)
+        found = []
+    return (found[:4] or ["Gemini 3.5 Flash"]) + [None]
+
+
+def run_agy(prompt, env, seconds, model=None):
     """Run agy once; return its console output plus its log."""
     out, logf = STUDIO / "agy.out", STUDIO / "agy.log"
     logf.unlink(missing_ok=True)
+    model_args = ["--model", model] if model else []
     with open(out, "w") as f:
         try:
             subprocess.run(["agy", "-p", prompt, "--dangerously-skip-permissions", "--log-file", str(logf),
-                            "--print-timeout", f"{int(seconds)}s"], cwd=STUDIO, env=env, stdin=subprocess.DEVNULL,
-                           stdout=f, stderr=subprocess.STDOUT, timeout=seconds + 120)
+                            "--print-timeout", f"{int(seconds)}s", *model_args], cwd=STUDIO, env=env,
+                           stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=seconds + 120)
         except subprocess.TimeoutExpired:
             print("agy timed out", flush=True)
     text = out.read_text(errors="replace")
@@ -120,22 +160,30 @@ def main():
     cfg.mkdir(parents=True, exist_ok=True)
     (cfg / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))
 
+    env["GEMINI_API_KEY"] = pool[0]
+    models = pick_models(env)
+    print("model order: " + " > ".join(m or "agy-default" for m in models), flush=True)
+
     voice = keys.get("EDGE_TTS_VOICE")
     prompt = PROMPT.format(topic=json.dumps(topic, ensure_ascii=False), category=env_in.get("ENGINE_CATEGORY") or "any",
                            language=env_in.get("ENGINE_LANGUAGE", "bn"), scenes=env_in.get("ENGINE_SCENES", "7"),
                            voice=f" (preferred: {voice})" if voice else "")
-    problem, i, failures, deadline = None, 0, 0, time.time() + 140 * 60
+    problem, i, j, failures, deadline = None, 0, 0, 0, time.time() + 140 * 60
     while failures < 2 and i < len(pool) and time.time() < deadline - 300:
         DONE.unlink(missing_ok=True)
         env["GEMINI_API_KEY"] = pool[i]
+        model = models[j]
+        print(f"attempt: key {i + 1}/{len(pool)}, model {model or 'agy-default'}", flush=True)
         extra = f"\n\nA previous attempt stopped: {problem}. Reuse existing files and finish." if problem else ""
-        log = run_agy(prompt + extra, env, min(65 * 60, deadline - time.time() - 180))
+        log = run_agy(prompt + extra, env, min(65 * 60, deadline - time.time() - 180), model)
         problem = check()
         if not problem:
             break
-        print(f"key {i + 1}/{len(pool)}: {problem}", flush=True)
+        print(f"key {i + 1}/{len(pool)} model {model or 'agy-default'}: {problem}", flush=True)
         if RATE_LIMIT.search(log):
-            i += 1  # limited or bad key: use the next one
+            j += 1  # quota/limit hit on this model: try the next model on the same key
+            if j >= len(models):
+                j, i = 0, i + 1  # every model limited on this key: next key, start again
         else:
             failures += 1
     if problem:
