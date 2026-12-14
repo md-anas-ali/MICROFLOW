@@ -106,7 +106,8 @@ def main():
     env = {k: env_in[k] for k in ("PATH", "HOME", "LANG", "DISPLAY", "PIXABAY_API_KEY", "PEXELS_API_KEY",
                                   "FREESOUND_API_KEY") if k in env_in}
     raw = ",".join((env_in.get("GEMINI_API_KEYS", ""), keys.get("GEMINI_API_KEY", "")))
-    pool = list(dict.fromkeys(k.strip() for k in raw.split(",") if k.strip()))
+    # any layout: commas, spaces, new lines, ; | quotes, JSON list, NAME=key
+    pool = list(dict.fromkeys(k.strip(".") for k in re.findall(r"[A-Za-z0-9_.\-]{30,}", raw)))
     if not pool:
         sys.exit("GEMINI_API_KEYS is empty")
     for k in pool:
