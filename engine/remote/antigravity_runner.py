@@ -7,7 +7,8 @@ STUDIO = Path(os.environ.get("STUDIO_DIR", "studio")).resolve()
 OUT = Path(os.environ.get("ENGINE_OUT", "output")).resolve()
 FINAL, DONE, META = STUDIO / "out/final.mp4", STUDIO / "out/DONE", STUDIO / "out/meta.json"
 
-RATE_LIMIT = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|rate.?limit|quota|API.?key.?(not valid|invalid|expired)", re.I)
+RATE_LIMIT = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|rate.?limit|quota|API.?key.?(not valid|invalid|expired)"
+                        r"|model.{0,40}(not found|not supported|unavailable|not available)|\b(404|403)\b|permission.?denied", re.I)
 
 TTS = '''import asyncio, json, sys, edge_tts
 async def main(txt, voice, mp3, js):
@@ -81,26 +82,34 @@ EFFORT = {"high": 3, "medium": 2, "low": 1}
 
 
 def rank_models(text):
-    """Order models from `agy models` for the free tier: Flash first, newest, higher effort first. Pro/Ultra last."""
-    seen, ranked = set(), []
-    for line in text.splitlines():
-        m = re.search(r"(Gemini\s+\d+(?:\.\d+)?\s+[A-Za-z][\w\- ]*?(?:\s*\((?:Low|Medium|High)\))?)\s*$",
-                      re.sub(r"^[\s*\-\u2022>\d.)]+", "", line).strip(), re.I)
-        name = m.group(1).strip() if m else ""
-        if not name or name.lower() in seen:
+    """Every model from `agy models`, best first, one variant per base model.
+
+    `agy models` prints "<id>  <Display Name>". `--model` needs the ID: a display name makes agy silently fall back
+    to its default, so every "different" model hit the same quota. Free quota is per base model (3.8-flash
+    high/medium/low share one daily limit), so only the "high" variant of each base is tried (xhigh is skipped: it
+    burns the quota fastest). Newest version first; models the free tier blocks (limit 0) just fail fast and the
+    runner moves on to the next one.
+    """
+    best, order = {}, {}
+    for n, line in enumerate(text.splitlines()):
+        m = re.match(r"^\s*(gemini-[\w.\-]+)\s+(\S.*)$", line)
+        if not m:
             continue
-        seen.add(name.lower())
-        ver = re.search(r"Gemini\s+(\d+(?:\.\d+)?)", name)
-        eff = re.search(r"\((Low|Medium|High)\)", name, re.I)
-        paid = bool(re.search(r"\b(pro|ultra|deep)\b", name, re.I))
-        flash = bool(re.search(r"flash|lite", name, re.I))
-        ranked.append((paid, not flash, -float(ver.group(1)) if ver else 0,
-                       -EFFORT.get(eff.group(1).lower(), 2) if eff else -2, name))
-    return [r[-1] for r in sorted(ranked)]
+        mid = m.group(1)
+        eff = re.search(r"-(xhigh|high|medium|low)$", mid)
+        base = mid[:eff.start()] if eff else mid
+        rank = {"high": 0, "medium": 1, "low": 2, "xhigh": 3}.get(eff.group(1) if eff else "", 1)
+        if base not in best or rank < best[base][0]:
+            best[base] = (rank, mid)
+        order.setdefault(base, n)
+    def key(base):
+        ver = re.search(r"gemini-(\d+(?:\.\d+)?)", base)
+        return (-float(ver.group(1)) if ver else 0, order[base])
+    return [best[b][1] for b in sorted(best, key=key)]
 
 
 def pick_models(env):
-    """Candidate model list, best first. The last item None means 'agy default' as the final fallback."""
+    """Candidate model list, best first (agy model IDs)."""
     if FORCED and FORCED.lower() != "auto":
         return [None] if FORCED.lower() == "default" else [FORCED]
     try:
@@ -111,7 +120,7 @@ def pick_models(env):
     except Exception as e:
         print(f"agy models failed: {e}", flush=True)
         found = []
-    return (found[:4] or ["Gemini 3.5 Flash"]) + [None]
+    return found or [None]
 
 
 def run_agy(prompt, env, seconds, model=None):
@@ -145,13 +154,23 @@ def main():
     # The agent gets only what it needs: no GitHub token, no bundle key.
     env = {k: env_in[k] for k in ("PATH", "HOME", "LANG", "DISPLAY", "PIXABAY_API_KEY", "PEXELS_API_KEY",
                                   "FREESOUND_API_KEY") if k in env_in}
-    raw = ",".join((
-        env_in.get("GEMINI_API_KEYS", ""),
-        env_in.get("GEMINI_API_KEY", ""),   # single key works too
-        keys.get("GEMINI_API_KEY", ""),
-    ))
-    # any layout: commas, spaces, new lines, ; | quotes, JSON list, NAME=key
-    pool = list(dict.fromkeys(k.strip(".") for k in re.findall(r"[A-Za-z0-9_.\-]{30,}", raw)))
+    sources = {"GEMINI_API_KEYS secret": env_in.get("GEMINI_API_KEYS", ""),
+               "GEMINI_API_KEY env": env_in.get("GEMINI_API_KEY", ""),
+               "bundle GEMINI_API_KEY": keys.get("GEMINI_API_KEY", "")}
+
+    def extract(raw):
+        # Google keys start with AIza and are 39 chars: this finds them whatever the separator (or none) is.
+        found = re.findall(r"AIza[0-9A-Za-z_\-]{35}", raw)
+        # any layout: commas, spaces, new lines, ; | quotes, JSON list, NAME=key
+        return found or [k.strip(".") for k in re.findall(r"[A-Za-z0-9_.\-]{30,}", raw)]
+
+    pool = []
+    for name, raw in sources.items():
+        got = extract(raw)
+        print(f"{name}: {len(raw)} chars, {len(got)} key(s)", flush=True)  # counts only, never the values
+        pool += got
+    pool = list(dict.fromkeys(pool))
+    print(f"unique Gemini keys: {len(pool)}", flush=True)
     if not pool:
         sys.exit("GEMINI_API_KEY / GEMINI_API_KEYS is empty")
     for k in pool:
@@ -187,7 +206,9 @@ def main():
         else:
             failures += 1
     if problem:
-        sys.exit("render failed: " + problem)
+        sys.exit("render failed: " + problem + " (if this is a 429 / RESOURCE_EXHAUSTED: the Gemini free tier allows "
+                 "only ~20 requests per model per day. Add more keys from OTHER Google projects to the "
+                 "GEMINI_API_KEYS secret, comma-separated, or enable billing.)")
 
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copy(FINAL, OUT / "final.mp4")
