@@ -46,17 +46,19 @@ for prov, k in raw_secrets:
     detected_p, clean_k = detect_provider(prov, k)
     parsed_keys.append({"provider": detected_p, "key": clean_k})
 
-print(f"✅ মোট {len(parsed_keys)} টি API Key প্রসেস করা হয়েছে।")
+print(f"✅ মোট {len(parsed_keys)} টি API Key লোড হয়েছে।")
 
 config_dir = Path.home() / ".freellmapi"
 config_dir.mkdir(parents=True, exist_ok=True)
 with open(config_dir / "auto_keys.json", "w", encoding="utf-8") as f:
     json.dump(parsed_keys, f, indent=2)
 
+api_endpoint = "http://" + "127.0.0.1" + ":31415/api/keys"
+
 for item in parsed_keys:
     try:
         req = urllib.request.Request(
-            "http://127.0.0",
+            api_endpoint,
             data=json.dumps(item).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST"
