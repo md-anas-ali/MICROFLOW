@@ -77,7 +77,7 @@ RUN apk add --no-cache curl ca-certificates ttf-dejavu
 COPY scripts/vector_director/fetch_fonts.sh /fetch_fonts.sh
 RUN sh /fetch_fonts.sh /out/fonts
 
-FROM golang:1.24-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY . .
 ENV CGO_ENABLED=0 GOFLAGS=-trimpath
