@@ -41,7 +41,7 @@ jobs:
       DISPLAY: ':99'
       PYTHONUNBUFFERED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -52,15 +52,15 @@ jobs:
           sudo apt-get install -y xvfb openbox xdotool x11-utils ffmpeg imagemagick fontconfig \
             fonts-noto-core fonts-noto-color-emoji libcairo2-dev libpango1.0-dev pkg-config python3-dev
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: pip-motion-${{ runner.os }}-v1
@@ -68,7 +68,7 @@ jobs:
       - name: Manim and Edge-TTS
         run: pip install manim edge-tts
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: studio/node_modules
           key: remotion-${{ runner.os }}-v1
@@ -85,7 +85,7 @@ jobs:
           fi
           npx remotion browser ensure
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.local/bin/agy
           key: agy-${{ runner.os }}-v1
@@ -112,7 +112,7 @@ jobs:
           openbox &
           python3 engine/remote/antigravity_runner.py
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: video-${{ github.event.client_payload.job_id || github.run_number }}
