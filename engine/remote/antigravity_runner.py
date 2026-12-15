@@ -87,7 +87,10 @@ def rank_models(text):
     `agy models` prints "<id>  <Display Name>". `--model` needs the ID: a display name makes agy silently fall back
     to its default, so every "different" model hit the same quota. Free quota is per base model (3.8-flash
     high/medium/low share one daily limit), so only the "high" variant of each base is tried (xhigh is skipped: it
-    burns the quota fastest). Newest version first; models the free tier blocks (limit 0) just fail fast and the
+    burns the quota fastest). Flash (smaller/cheaper) models are tried before the bigger "elemental" Gemini 4 line
+    (neon/carbon/hydrogen/argon) and before *-pro, since those are the ones most often blocked (limit 0) or
+    deprecated on the free tier -- trying them first just burns time before getting to a model that can actually
+    succeed. Within each group, newest version first; anything the free tier still blocks just fails fast and the
     runner moves on to the next one.
     """
     best, order = {}, {}
@@ -104,7 +107,8 @@ def rank_models(text):
         order.setdefault(base, n)
     def key(base):
         ver = re.search(r"gemini-(\d+(?:\.\d+)?)", base)
-        return (-float(ver.group(1)) if ver else 0, order[base])
+        is_flash = 0 if "flash" in base else 1  # smaller flash models first, bigger/pro models last
+        return (is_flash, -float(ver.group(1)) if ver else 0, order[base])
     return [best[b][1] for b in sorted(best, key=key)]
 
 
