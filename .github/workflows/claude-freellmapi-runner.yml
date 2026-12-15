@@ -1,0 +1,142 @@
+name: Autonomous 2D/2.5D/3D Video & AI Agent (Full Cache + Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_prompt:
+        description: 'কী ধরনের ভিডিও বানাতে চান তা লিখুন (2D, 2.5D বা 3D)'
+        required: false
+        default: 'Create a 10-second 3D & 2.5D showcase video using Blender or Manim and save the output in output/ folder.'
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  autonomous-video-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ১. সব ডাউনলোড করা টুলস, Python, NPM এবং সিস্টেম প্যাকেজ ক্যাশ (Cache) করা
+      - name: Cache All Downloaded Tools & Packages
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.local/lib/python*
+            ~/.local/bin
+            ~/.npm
+            /var/cache/apt/archives
+            ~/custom-tools
+          key: ${{ runner.os }}-ai-video-tools-v1
+          restore-keys: |
+            ${{ runner.os }}-ai-video-tools-
+
+      # ২. আগের সেভ করা AI স্টেট, কী ও কনফিগারেশন Release থেকে রিস্টোর করা
+      - name: Restore State from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p ~/.freellmapi ~/.claude ~/custom-tools output
+          export PATH="$HOME/.local/bin:$HOME/custom-tools:$PATH"
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          echo "$HOME/custom-tools" >> $GITHUB_PATH
+
+          if gh release view state-backup >/dev/null 2>&1; then
+            gh release download state-backup -p "ai-state-backup.tar.gz" -D /tmp/ --clobber || true
+            [ -f /tmp/ai-state-backup.tar.gz ] && tar -xzf /tmp/ai-state-backup.tar.gz -C ~/ || true
+          fi
+
+      # ৩. 2D/2.5D/3D ভিডিও ইঞ্জিন ইনস্টল (ক্যাশ থাকলে মুহূর্তেই হয়ে যাবে)
+      - name: Install Core Video Engines (Cached)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg blender xvfb python3-pip
+          pip install --user --quiet moviepy edge-tts opencv-python-headless pillow numpy manim
+
+      # ৪. FreeLLMAPI চালু করা এবং আপনার সব Secrets Key ইনজেক্ট করা
+      - name: Start FreeLLMAPI & Inject All Keys
+        env:
+          ALL_FREE_LLM_KEYS: ${{ secrets.ALL_FREE_LLM_KEYS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+        run: |
+          if [ -d "freellmapi-main" ]; then
+            cd freellmapi-main
+          else
+            git clone https://github.com /tmp/freellmapi && cd /tmp/freellmapi
+          fi
+          
+          npm install --workspaces --if-present
+          PORT=31415 nohup npm start -- --port 31415 > /tmp/freellmapi.log 2>&1 &
+          
+          # স্মার্ট হেলথ-চেক (সার্ভার রেডি হওয়া পর্যন্ত অপেক্ষা করবে)
+          echo "Waiting for FreeLLMAPI server on port 31415..."
+          for i in {1..30}; do
+            if curl -s http://127.0.0 >/dev/null 2>&1 || curl -s http://127.0.0.1:31415 >/dev/null 2>&1; then
+              echo "✅ FreeLLMAPI is LIVE and READY!"
+              break
+            fi
+            sleep 2
+          done
+          
+          if [ -f "$GITHUB_WORKSPACE/scripts/auto_inject_keys.py" ]; then
+            python3 $GITHUB_WORKSPACE/scripts/auto_inject_keys.py
+          fi
+
+      # ৫. Claude Code সেটআপ ও স্বয়ংক্রিয় ভিডিও জেনারেশন
+      - name: Run Autonomous Claude Video Creator
+        env:
+          ANTHROPIC_BASE_URL: "http://127.0.0.1:31415"
+          ANTHROPIC_API_KEY: "freellmapi-local-key"
+          ANTHROPIC_AUTH_TOKEN: "freellmapi-local-key"
+        run: |
+          if ! command -v claude &> /dev/null; then
+            npm install -g @anthropic-ai/claude-code
+          fi
+          
+          mkdir -p ~/.claude
+          cat << 'EOF' > ~/.claude/settings.json
+          {
+            "env": {
+              "ANTHROPIC_BASE_URL": "http://127.0.0.1:31415",
+              "ANTHROPIC_API_KEY": "freellmapi-local-key",
+              "ANTHROPIC_AUTH_TOKEN": "freellmapi-local-key"
+            }
+          }
+          EOF
+
+          PROMPT="${{ github.event.inputs.video_prompt }}"
+          claude -p "You are an autonomous video production AI running on Ubuntu Linux. If you download any extra binaries or tools, save them inside ~/custom-tools or install via pip --user so they stay cached across runs. You have full access to create 2D, 2.5D, or 3D videos (Blender, Manim, FFmpeg, MoviePy, Edge-TTS, Three.js). Task: $PROMPT. Save all final rendered videos inside 'output/'." --dangerously-skip-permissions
+
+      # ৬. সব ডেটা এবং তৈরি হওয়া ভিডিও GitHub Release-এ সেভ করা
+      - name: Save State & Rendered Videos to GitHub Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ .freellmapi .claude /tmp/freellmapi.log || true
+          
+          gh release view state-backup >/dev/null 2>&1 || gh release create state-backup --title "AI Persistent Storage & Videos" --prerelease
+          gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
+          
+          if [ -n "$(ls -A output/ 2>/dev/null)" ]; then
+            tar -czf /tmp/rendered-videos.tar.gz output/
+            gh release upload state-backup /tmp/rendered-videos.tar.gz --clobber
+            echo "🎬 Rendered videos saved to GitHub Release!"
+          fi
