@@ -1,32 +1,24 @@
 #!/usr/bin/env python3
 """Run Antigravity CLI (agy) on the runner to produce output/final.mp4 for dispatch.py."""
-import json, os, re, shutil, subprocess, sys, time
+import base64, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 STUDIO = Path(os.environ.get("STUDIO_DIR", "studio")).resolve()
 OUT = Path(os.environ.get("ENGINE_OUT", "output")).resolve()
 FINAL, DONE, META = STUDIO / "out/final.mp4", STUDIO / "out/DONE", STUDIO / "out/meta.json"
 
-# Only the agent's own error lines are classified (the agent output also contains unrelated 403/404s from asset downloads).
-KEY_DEAD = re.compile(r"Error (401|402|403)\b|UNAUTHENTICATED|ACCOUNT_STATE_INVALID|API.?key.?(not valid|invalid|expired)"
-                      r"|free tier is not available for this project|PERMISSION_DENIED", re.I)
-MODEL_GONE = re.compile(r"Error 404\b|NOT_FOUND|no longer available|not supported", re.I)
-MODEL_LIMIT = re.compile(r"Error 429\b|RESOURCE_EXHAUSTED|exceeded your current quota", re.I)
+RATE_LIMIT = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|exhausted|too many requests|usage limit|rate.?limit|quota|API.?key.?(not valid|invalid|expired)"
+                        r"|model.{0,40}(not found|not supported|unavailable|not available)|\b(404|403)\b|permission.?denied", re.I)
+
+# A Google login that is expired/revoked/never completed: skip the account, do not retry it.
+AUTH_DEAD = re.compile(r"UNAUTHENTICATED|invalid_grant|not (logged|signed) in|please (sign|log) ?in|authorization (url|required)"
+                       r"|sign in (to|with) google|token (has been )?(expired|revoked)", re.I)
+EMAIL = re.compile(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+")
 
 
-def classify(log):
-    """'key' = this key is dead (skip it for the whole run), 'gone' = model unusable for everyone,
-    'limit' = this model is out of quota on this key, None = not an API problem."""
-    errs = "\n".join(l for l in log.splitlines() if "agent executor error" in l or "AGY_ERROR" in l)
-    if not errs:
-        return None
-    if KEY_DEAD.search(errs):
-        return "key"
-    if MODEL_GONE.search(errs):
-        return "gone"
-    if MODEL_LIMIT.search(errs):
-        return "limit"
-    return None
+def redact(text):
+    """Actions logs can be public: never print an account's e-mail address."""
+    return EMAIL.sub("<email>", text)
 
 
 TTS = '''import asyncio, json, sys, edge_tts
@@ -95,71 +87,130 @@ def check():
         return f"duration is {dur:.1f}s, must be 45-60s"
 
 
-# ENGINE_MODEL:  exact name from `agy models` to force one model; unset/"auto" = pick cheap ones.
-# ENGINE_EFFORT: low (default) | medium | high -- thinking effort of the chosen model. LOW burns the fewest tokens.
-# ENGINE_GEMINI_ALL=1: also try the big pro / Gemini-4 models after the flash ones (they are usually blocked on free keys).
+# ENGINE_MODEL: exact name from `agy models` to force one model; unset/"auto" = pick free-friendly ones.
 FORCED = os.environ.get("ENGINE_MODEL", "auto").strip()
-EFFORT_ORDER = {"low": ["low", "medium", "high"], "medium": ["medium", "low", "high"],
-                "high": ["high", "medium", "low"]}.get(os.environ.get("ENGINE_EFFORT", "low").strip().lower(),
-                                                       ["low", "medium", "high"])
-
-
-OTHER_KEYS = ["GROQ_API_KEY", "CEREBRAS_API_KEY", "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "CLOUDFLARE_API_TOKEN",
-              "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SAMBANOVA_API_KEY", "TOGETHER_API_KEY",
-              "DEEPINFRA_API_KEY", "HF_TOKEN"]
+EFFORT = {"high": 3, "medium": 2, "low": 1}
 
 
 def rank_models(text):
-    """Models from `agy models`, cheapest first, one variant per base model.
+    """Every model from `agy models`, best first, one variant per base model.
 
-    `agy models` prints "<id>  <Display Name>"; --model needs the ID. Free quota is per base model, so one variant per
-    base is enough: the LOW-effort one (fewest thinking tokens), then medium, then high; xhigh is never used.
-    Only Flash models are tried unless ENGINE_GEMINI_ALL=1 -- the Pro / Gemini-4 line is blocked ("limit: 0") on free
-    keys, so trying it only wastes time. Within Flash the newest comes first.
+    `agy models` prints "<id>  <Display Name>". `--model` needs the ID: a display name makes agy silently fall back
+    to its default, so every "different" model hit the same quota. Free quota is per base model (3.8-flash
+    high/medium/low share one daily limit), so only the "high" variant of each base is tried (xhigh is skipped: it
+    burns the quota fastest). Flash (smaller/cheaper) models are tried before the bigger "elemental" Gemini 4 line
+    (neon/carbon/hydrogen/argon) and before *-pro, since those are the ones most often blocked (limit 0) or
+    deprecated on the free tier -- trying them first just burns time before getting to a model that can actually
+    succeed. Within each group, newest version first; anything the free tier still blocks just fails fast and the
+    runner moves on to the next one.
     """
-    variants, order = {}, {}
+    best, order = {}, {}
     for n, line in enumerate(text.splitlines()):
         m = re.match(r"^\s*(gemini-[\w.\-]+)\s+(\S.*)$", line)
         if not m:
             continue
         mid = m.group(1)
         eff = re.search(r"-(xhigh|high|medium|low)$", mid)
-        if eff and eff.group(1) == "xhigh":
-            continue
         base = mid[:eff.start()] if eff else mid
-        variants.setdefault(base, {})[eff.group(1) if eff else ""] = mid
+        rank = {"high": 0, "medium": 1, "low": 2, "xhigh": 3}.get(eff.group(1) if eff else "", 1)
+        if base not in best or rank < best[base][0]:
+            best[base] = (rank, mid)
         order.setdefault(base, n)
-
-    def pick(base):
-        v = variants[base]
-        for e in EFFORT_ORDER + [""]:
-            if e in v:
-                return v[e]
-        return next(iter(v.values()))
-
     def key(base):
         ver = re.search(r"gemini-(\d+(?:\.\d+)?)", base)
-        return (0 if "flash" in base else 1, -float(ver.group(1)) if ver else 0, order[base])
-
-    bases = sorted(variants, key=key)
-    if os.environ.get("ENGINE_GEMINI_ALL", "").strip() not in ("1", "true", "yes"):
-        bases = [b for b in bases if "flash" in b][:int(os.environ.get("ENGINE_MAX_MODELS", "3"))]
-    return [pick(b) for b in bases]
+        is_flash = 0 if "flash" in base else 1  # smaller flash models first, bigger/pro models last
+        return (is_flash, -float(ver.group(1)) if ver else 0, order[base])
+    return [best[b][1] for b in sorted(best, key=key)]
 
 
-def pick_models(env):
-    """Candidate model list, best first (agy model IDs)."""
+def mask(*values):
+    for v in values:
+        if isinstance(v, str) and len(v) >= 8:
+            print(f"::add-mask::{v}", flush=True)
+
+
+def mask_json(obj):
+    """Mask every long string inside a token file (access / refresh tokens...)."""
+    if isinstance(obj, str):
+        mask(obj) if len(obj) >= 20 else None
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            mask_json(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            mask_json(v)
+
+
+def load_accounts(raw):
+    """AGY_ACCOUNTS = JSON {"alias": "<base64 of that account's antigravity-oauth-token>", ...}.
+
+    Made by `python3 engine/remote/agy_accounts.py export`. Each account gets its OWN fake HOME, so every Google login
+    keeps its own session and its own quota.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        assert isinstance(data, dict)
+    except Exception:  # noqa: BLE001 - never echo the secret
+        print("AGY_ACCOUNTS is not valid JSON; ignoring it", flush=True)
+        return []
+    mask(raw)
+    base = Path(os.environ.get("RUNNER_TEMP") or "/tmp") / "agy-accounts"
+    out = []
+    for alias, b64 in data.items():
+        alias = re.sub(r"[^A-Za-z0-9_.\-]", "_", str(alias))[:40] or f"acct{len(out) + 1}"
+        try:
+            blob = base64.b64decode(str(b64), validate=True)
+            assert blob
+        except Exception:  # noqa: BLE001
+            print(f"account {alias}: token is not valid base64; skipped", flush=True)
+            continue
+        mask(str(b64))
+        try:
+            mask_json(json.loads(blob))
+        except ValueError:
+            mask(blob.decode("utf-8", "replace").strip())
+        home = base / alias
+        shutil.rmtree(home, ignore_errors=True)
+        d = home / ".gemini/antigravity-cli"
+        d.mkdir(parents=True, mode=0o700)
+        fd = os.open(d / "antigravity-oauth-token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        out.append((alias, home))
+    return out
+
+
+def make_creds(base_env, accounts, api_keys):
+    """Ordered credential list: Google accounts first, Gemini API keys only as the last resort."""
+    creds = []
+    for alias, home in accounts:
+        env = dict(base_env, HOME=str(home))  # no GEMINI_API_KEY and no modelProvider: agy uses the Google login
+        creds.append({"kind": "account", "name": f"account:{alias}", "env": env, "models": None})
+    for n, key in enumerate(api_keys, 1):
+        creds.append({"kind": "key", "name": f"api-key #{n}", "env": dict(base_env, GEMINI_API_KEY=key), "models": None})
+    return creds
+
+
+def pick_models(cred):
+    """Candidate model list for one credential, best first. [] means the login is dead: skip it."""
+    env, account = cred["env"], cred["kind"] == "account"
+    listing, rc = "", 0
+    try:
+        r = subprocess.run(["agy", "models"], cwd=STUDIO, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=60)
+        listing, rc = (r.stdout or "") + (r.stderr or ""), r.returncode
+        print(f"agy models ({cred['name']}):\n" + redact(listing), flush=True)
+    except Exception as e:  # noqa: BLE001 - a sign-in prompt in a headless run just hangs until the timeout
+        print(f"agy models failed for {cred['name']}: {type(e).__name__}", flush=True)
+        rc = -1
+    if account and (rc != 0 or not listing.strip() or AUTH_DEAD.search(listing)):
+        return []
     if FORCED and FORCED.lower() != "auto":
         return [None] if FORCED.lower() == "default" else [FORCED]
-    try:
-        r = subprocess.run(["agy", "models"], cwd=STUDIO, env=env, capture_output=True, text=True, timeout=60)
-        listing = (r.stdout or "") + (r.stderr or "")
-        print("agy models:\n" + listing, flush=True)
-        found = rank_models(listing)
-    except Exception as e:
-        print(f"agy models failed: {e}", flush=True)
-        found = []
-    return found or [None]
+    return rank_models(listing) or [None]
 
 
 def run_agy(prompt, env, seconds, model=None):
@@ -175,7 +226,7 @@ def run_agy(prompt, env, seconds, model=None):
         except subprocess.TimeoutExpired:
             print("agy timed out", flush=True)
     text = out.read_text(errors="replace")
-    print(text, flush=True)
+    print(redact(text), flush=True)
     return text + (logf.read_text(errors="replace") if logf.exists() else "")
 
 
@@ -191,11 +242,13 @@ def main():
     (STUDIO / "tts.py").write_text(TTS)
 
     # The agent gets only what it needs: no GitHub token, no bundle key.
-    env = {k: env_in[k] for k in ("PATH", "HOME", "LANG", "DISPLAY", "PIXABAY_API_KEY", "PEXELS_API_KEY",
-                                  "FREESOUND_API_KEY") if k in env_in}
-    sources = {"GEMINI_API_KEYS secret": env_in.get("GEMINI_API_KEYS", ""),
-               "GEMINI_API_KEY env": env_in.get("GEMINI_API_KEY", ""),
-               "bundle GEMINI_API_KEY": keys.get("GEMINI_API_KEY", "")}
+    base_env = {k: env_in[k] for k in ("PATH", "LANG", "DISPLAY", "PIXABAY_API_KEY", "PEXELS_API_KEY",
+                                       "FREESOUND_API_KEY") if k in env_in}
+    base_env["HOME"] = env_in.get("HOME", str(Path.home()))
+
+    # 1) Google logins (several accounts, switched automatically) -- 2) Gemini API keys as the last fallback.
+    accounts = load_accounts(env_in.get("AGY_ACCOUNTS", "") or keys.get("AGY_ACCOUNTS", ""))
+    print(f"Google accounts: {len(accounts)} ({', '.join(a for a, _ in accounts) or 'none'})", flush=True)
 
     def extract(raw):
         # Google keys start with AIza and are 39 chars: this finds them whatever the separator (or none) is.
@@ -203,6 +256,9 @@ def main():
         # any layout: commas, spaces, new lines, ; | quotes, JSON list, NAME=key
         return found or [k.strip(".") for k in re.findall(r"[A-Za-z0-9_.\-]{30,}", raw)]
 
+    sources = {"GEMINI_API_KEYS secret": env_in.get("GEMINI_API_KEYS", ""),
+               "GEMINI_API_KEY env": env_in.get("GEMINI_API_KEY", ""),
+               "bundle GEMINI_API_KEY": keys.get("GEMINI_API_KEY", "")}
     pool = []
     for name, raw in sources.items():
         got = extract(raw)
@@ -210,84 +266,55 @@ def main():
         pool += got
     pool = list(dict.fromkeys(pool))
     print(f"unique Gemini keys: {len(pool)}", flush=True)
-
-    # every other provider key (env secrets + the encrypted bundle); never handed to the agent's own shell
-    others = {n: (env_in.get(n) or keys.get(n) or "") for n in OTHER_KEYS}
-    for v in others.values():
-        for k in re.split(r"[\s,;|]+", v):
-            if len(k) >= 8:
-                print(f"::add-mask::{k}", flush=True)
-    have = [n for n, v in others.items() if v.strip()]
-    print("other provider keys present: " + (", ".join(have) or "none"), flush=True)
-    if not pool and not have:
-        sys.exit("no API key at all: set GEMINI_API_KEYS and/or GROQ_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY, ...")
     for k in pool:
         print(f"::add-mask::{k}", flush=True)
-    cfg = Path.home() / ".gemini/antigravity-cli"
-    cfg.mkdir(parents=True, exist_ok=True)
-    (cfg / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))
+    if not accounts and not pool:
+        sys.exit("no Google account (AGY_ACCOUNTS) and no GEMINI_API_KEY / GEMINI_API_KEYS is set")
+    if pool:  # API-key mode needs this setting; account homes never get it, so they keep using the Google login
+        cfg = Path(base_env["HOME"]) / ".gemini/antigravity-cli"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))
 
-    models = []
-    if pool:
-        env["GEMINI_API_KEY"] = pool[0]
-        models = pick_models(env)
-        print("model order: " + " > ".join(m or "agy-default" for m in models), flush=True)
-
+    creds = make_creds(base_env, accounts, pool)
     voice = keys.get("EDGE_TTS_VOICE")
     prompt = PROMPT.format(topic=json.dumps(topic, ensure_ascii=False), category=env_in.get("ENGINE_CATEGORY") or "any",
                            language=env_in.get("ENGINE_LANGUAGE", "bn"), scenes=env_in.get("ENGINE_SCENES", "7"),
                            voice=f" (preferred: {voice})" if voice else "")
-    problem, deadline = "no Gemini key", time.time() + 140 * 60
-    prompt_extra = lambda p: f"\n\nA previous attempt stopped: {p}. Reuse existing files and finish." if p else ""
-
-    # ---- 1. Gemini through agy: low-effort Flash first; a dead key is skipped at once, a limited model only for that key
-    dead_keys, bad_models, spent, failures = set(), set(), set(), 0
-    for i, key in enumerate(pool):
-        for model in models:
-            if i in dead_keys or failures >= 2:
-                break
-            if model in bad_models or (i, model) in spent:
-                continue
-            if time.time() > deadline - 300:
-                break
-            DONE.unlink(missing_ok=True)
-            env["GEMINI_API_KEY"] = key
-            print(f"attempt: key {i + 1}/{len(pool)}, model {model or 'agy-default'}", flush=True)
-            log = run_agy(prompt + prompt_extra(problem if problem != "no Gemini key" else ""), env,
-                          min(65 * 60, deadline - time.time() - 180), model)
-            problem = check()
-            if not problem:
-                break
-            print(f"key {i + 1}/{len(pool)} model {model or 'agy-default'}: {problem}", flush=True)
-            kind = classify(log)
-            if kind == "key":
-                dead_keys.add(i)  # 401 / 403 / free tier unavailable: every other model would fail the same way
-                print(f"key {i + 1}/{len(pool)} is dead, skipping it", flush=True)
-            elif kind == "gone":
-                bad_models.add(model)
-            elif kind == "limit":
-                spent.add((i, model))
-            else:
-                failures += 1
-        if not problem or failures >= 2:
+    problem, i, j, failures, deadline = None, 0, 0, 0, time.time() + 140 * 60
+    while failures < 2 and i < len(creds) and time.time() < deadline - 300:
+        cred = creds[i]
+        if cred["models"] is None:
+            cred["models"] = pick_models(cred)
+            print(f"{cred['name']} model order: " + (" > ".join(m or "agy-default" for m in cred["models"]) or "LOGIN DEAD"),
+                  flush=True)
+        if not cred["models"]:  # login expired/revoked: switch to the next account straight away
+            print(f"{cred['name']}: login is not usable, switching", flush=True)
+            i, j = i + 1, 0
+            continue
+        DONE.unlink(missing_ok=True)
+        model = cred["models"][j]
+        print(f"attempt: {cred['name']} ({i + 1}/{len(creds)}), model {model or 'agy-default'}", flush=True)
+        extra = f"\n\nA previous attempt stopped: {problem}. Reuse existing files and finish." if problem else ""
+        log = run_agy(prompt + extra, cred["env"], min(65 * 60, deadline - time.time() - 180), model)
+        problem = check()
+        if not problem:
             break
-
-    # ---- 2. Every other provider (Groq, Cerebras, Mistral, OpenRouter, Cloudflare, DeepSeek, OpenAI, Anthropic, ...)
-    if problem and have and time.time() < deadline - 600:
-        print("Gemini could not finish: switching to the other providers", flush=True)
-        try:
-            import agent_loop
-        except ImportError:
-            from engine.remote import agent_loop
-        sec = {**others, "GEMINI_API_KEY": ",".join(pool), "CLOUDFLARE_ACCOUNT_ID": env_in.get("CLOUDFLARE_ACCOUNT_ID")
-               or keys.get("CLOUDFLARE_ACCOUNT_ID", "")}
-        problem = agent_loop.run_providers(prompt + (prompt_extra(problem) if pool else ""), env, STUDIO, DONE, check,
-                                           deadline, sec)
-
+        print(f"{cred['name']} model {model or 'agy-default'}: {problem}", flush=True)
+        if cred["kind"] == "account" and AUTH_DEAD.search(log):
+            cred["models"] = []  # session died mid-run
+            i, j = i + 1, 0
+        elif RATE_LIMIT.search(log):
+            j += 1  # quota/limit hit on this model: try the next model on the same account/key
+            if j >= len(cred["models"]):
+                j, i = 0, i + 1  # every model limited on this account/key: switch to the next one
+                if i < len(creds):
+                    print(f"quota used up on {cred['name']}: switching to {creds[i]['name']}", flush=True)
+        else:
+            failures += 1
     if problem:
-        sys.exit("render failed: " + str(problem) + " (Gemini free tier: ~20 requests per model per day. Add keys from "
-                 "OTHER Google projects to GEMINI_API_KEYS, add another provider key (GROQ_API_KEY, CEREBRAS_API_KEY, "
-                 "OPENROUTER_API_KEY, MISTRAL_API_KEY, ...), or enable billing.)")
+        sys.exit("render failed: " + problem + " (if this is a 429 / RESOURCE_EXHAUSTED: every Google account and key "
+                 "is out of quota for today. Add another account with `python3 engine/remote/agy_accounts.py add NAME` "
+                 "and update the AGY_ACCOUNTS secret, or wait for the daily reset.)")
 
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copy(FINAL, OUT / "final.mp4")

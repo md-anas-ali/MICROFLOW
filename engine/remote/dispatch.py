@@ -13,7 +13,7 @@ import argparse, base64, io, json, os, secrets, subprocess, sys, time, urllib.er
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 WORKFLOW = os.environ.get("ENGINE_WORKFLOW", "video-engine.yml")
-FORWARD = ["GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_TOKEN",
+FORWARD = ["AGY_ACCOUNTS", "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_TOKEN",
            "CLOUDFLARE_ACCOUNT_ID", "SAMBANOVA_API_KEY", "TOGETHER_API_KEY", "HF_TOKEN", "DEEPINFRA_API_KEY",
            "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID", "ENGINE_ALLOW_ELEVENLABS", "EDGE_TTS_VOICE", "GEMINI_TTS_VOICE"]
 GET_FILES = ["final.mp4", "thumb_src.jpg", "thumb.jpg", "video_meta.json", "qc_report.json", "bgm_credit.txt", "plan.json"]
