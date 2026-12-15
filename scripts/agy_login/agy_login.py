@@ -53,6 +53,7 @@ def main():
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
 
     screen, sent_menu, url_sent, code_sent = "", False, False, False
+    last_data = time.time()
     deadline, url_deadline = time.time() + a.timeout, time.time() + 90
     stdin_buf, exited = "", False
 
@@ -88,16 +89,28 @@ def main():
             if not data:
                 exited = True
             else:
+                last_data = time.time()
                 screen = (screen + ANSI.sub("", data.decode("utf-8", "replace")))[-20000:]
                 if not sent_menu and re.search(r"login method|Google OAuth", screen, re.I):
                     sent_menu = True
                     time.sleep(0.4)
                     os.write(fd, b"\r")  # first entry of the menu is "Google OAuth"
-                if not url_sent:
-                    m = URL.search(screen)
-                    if m and ("oauth" in m.group(0) or "accounts.google" in m.group(0)):
-                        url_sent = True
-                        emit(event="url", url=m.group(0))
+        if not url_sent:
+            # The Google link arrives in several chunks. Emitting the first match sent a CUT link (no response_type)
+            # -> "Error 400: invalid_request / Required parameter is missing: response_type". So wait until the
+            # link is complete: the "paste the code" prompt appeared after it, or the screen was quiet for 1.2 s.
+            cands = [m for m in URL.finditer(screen) if "oauth" in m.group(0) or "accounts.google" in m.group(0)]
+            if cands:
+                m = cands[-1]
+                complete = re.search(r"paste|authori[sz]ation code|enter the code", screen[m.end():], re.I) \
+                    or time.time() - last_data > 1.2
+                if complete:
+                    url = m.group(0).rstrip(".,;)")
+                    if "response_type=" not in url or "client_id=" not in url:
+                        finish(False, "agy printed an incomplete Google link (missing response_type/client_id). "
+                                      "Update agy (the installer fetches the newest one) and try again. Link: " + url[:300])
+                    url_sent = True
+                    emit(event="url", url=url)
         if sys.stdin in r and not code_sent:
             line = sys.stdin.readline()
             if not line:  # MacroFlow closed the pipe: cancelled
