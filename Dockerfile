@@ -72,7 +72,7 @@
 # the *-dev headers are not needed because no C code is compiled here.)
 
 # Font stage: throwaway (curl + ca-certs never reach the final image).
-FROM alpine:3.23 AS fonts
+FROM alpine:3.25 AS fonts
 RUN apk add --no-cache curl ca-certificates ttf-dejavu
 COPY scripts/vector_director/fetch_fonts.sh /fetch_fonts.sh
 RUN sh /fetch_fonts.sh /out/fonts
@@ -106,7 +106,7 @@ RUN pip install --no-cache-dir --no-compile --only-binary=:all: \
  # from this deployment's CLI-only usage -- drop it, it's dead weight.
  && rm -rf /pytts-deps/edge_playback
 
-FROM alpine:3.23
+FROM alpine:3.25
 
 # fontconfig + ttf-dejavu: ফন্ট না থাকলে ffmpeg subtitles আঁকে না, অথচ error-ও দেয় না
 RUN apk add --no-cache ffmpeg python3 ca-certificates bash fontconfig ttf-dejavu openssl
