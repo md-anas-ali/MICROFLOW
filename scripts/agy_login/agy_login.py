@@ -54,6 +54,7 @@ def main():
 
     screen, sent_menu, url_sent, code_sent = "", False, False, False
     last_data = time.time()
+    retried, retry_deadline = False, 0
     deadline, url_deadline = time.time() + a.timeout, time.time() + 90
     stdin_buf, exited = "", False
 
@@ -111,21 +112,32 @@ def main():
                                       "Update agy (the installer fetches the newest one) and try again. Link: " + url[:300])
                     url_sent = True
                     emit(event="url", url=url)
-        if code_sent and re.search(r"Verification links expire|Other plan options|verify your account|not eligible|Sign out", screen, re.I):
-            # agy accepted the code but Google wants the account verified / a supported plan. Do not wait 10 minutes.
-            time.sleep(1.5)  # let the rest of the screen (verification link) arrive
-            links = []
-            for u in URL.findall(screen):
-                u = u.rstrip(".,;)")
-                if u not in links and "auth_success" not in u and "response_type=" not in u:
-                    links.append(u)
-            msg = ("Google signed the account in, but Antigravity needs this account verified or on an eligible plan. "
-                   "Open the verification link below in the browser with THIS Google account, finish it, then press "
-                   "Sign in with Google again. If no link is shown, open antigravity.google in a browser with this account, "
-                   "accept the terms / choose a plan, then retry. ")
-            if links:
-                msg += "Verification link: " + links[-1]
-            finish(False, msg + " | Screen: " + tail(screen, 500))
+        if url_sent and re.search(r"Verification links expire|Other plan options|Use a Gemini Enterprise plan", screen, re.I):
+            # agy shows "1. Other plan options / 2. Retry / 3. Sign out" when Google says the account is not verified /
+            # not on an eligible plan. The sign-in can also finish in the browser with no code to paste, so do NOT
+            # require code_sent here. First press "Retry" once (the person may have just verified); if the same
+            # screen comes back, fail fast with the real reason instead of waiting 10 minutes.
+            if not retried:
+                retried = True
+                time.sleep(1.0)
+                os.write(fd, b"\x1b[B")   # arrow down: 1 -> 2 (Retry)
+                time.sleep(0.3)
+                os.write(fd, b"\r")
+                screen, last_data = "", time.time()
+                retry_deadline = time.time() + 20
+                continue
+            if time.time() > retry_deadline and time.time() - last_data > 1.5:
+                links = []
+                for u in URL.findall(screen):
+                    u = u.rstrip(".,;)")
+                    if u not in links and "auth_success" not in u and "response_type=" not in u:
+                        links.append(u)
+                msg = ("[agy_login v3] Google signed the account in, but Antigravity says this account is not verified or "
+                       "not on an eligible plan (Retry did not help). Open antigravity.google in a browser with THIS Google "
+                       "account, accept the terms / pick a plan / finish verification, then press Sign in with Google again. ")
+                if links:
+                    msg += "Verification link: " + links[-1] + " "
+                finish(False, msg + "| Screen: " + tail(screen, 500))
         if sys.stdin in r and not code_sent:
             line = sys.stdin.readline()
             if not line:  # MacroFlow closed the pipe: cancelled
@@ -141,7 +153,7 @@ def main():
             if os.path.exists(token) and os.path.getsize(token) > 0:
                 finish(True)
             finish(False, "agy closed before sign-in finished. Screen: " + tail(screen))
-    finish(False, "timed out. Screen: " + tail(screen))
+    finish(False, "[agy_login v3] timed out. Screen: " + tail(screen))
 
 
 if __name__ == "__main__":
