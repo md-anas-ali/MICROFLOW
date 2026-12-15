@@ -25,6 +25,21 @@ engine/
 
 By hand: Actions → *Universal AI Video Engine* → Run workflow. Locally: `python3 -m engine --topic "..." --language bn`.
 
+## Antigravity: Google login, many accounts
+
+The runner (`engine/remote/antigravity_runner.py`) signs in to Antigravity with Google accounts and switches to the next account by itself when one is out of quota or its login has expired. Gemini API keys (`GEMINI_API_KEYS`) are only used after every account is used up.
+
+```
+python3 engine/remote/agy_accounts.py add main      # Google sign-in in the browser (run on Linux / WSL / Codespaces)
+python3 engine/remote/agy_accounts.py add second
+python3 engine/remote/agy_accounts.py list          # which logins still work
+python3 engine/remote/agy_accounts.py export        # prints the AGY_ACCOUNTS value
+```
+
+**Easiest: the dashboard.** Settings (gear) -> *Antigravity accounts* -> type a name -> *Sign in with Google* -> open the link, choose the account, paste the code Google shows. The login is saved encrypted in Global Environment as `AGY_ACCOUNTS` and goes to the GitHub runner with every video job; nothing else to copy. The first sign-in installs the official Antigravity CLI on the server (needs internet, `curl`, `bash`; the Dockerfile adds them).
+
+Command-line alternative (Linux / WSL / Codespaces): put the exported line in the GitHub secret `AGY_ACCOUNTS` (manual runs) and in the MacroFlow environment variable `AGY_ACCOUNTS`. To add an account later: `add`, `export`, replace both values.
+
 ## Languages
 
 `bn` (default), `en hi mr ta te ur ar es fr de pt id tr ru`.

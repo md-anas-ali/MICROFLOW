@@ -110,6 +110,8 @@ FROM alpine:3.23
 
 # fontconfig + ttf-dejavu: ফন্ট না থাকলে ffmpeg subtitles আঁকে না, অথচ error-ও দেয় না
 RUN apk add --no-cache ffmpeg python3 ca-certificates bash fontconfig ttf-dejavu openssl
+# Antigravity accounts page: curl runs the official agy installer on first use; gcompat/libstdc++ let that glibc build run on Alpine.
+RUN apk add --no-cache curl gcompat libstdc++
 # Optional offline voice (only used if Edge TTS is unreachable). Alpine 3.19 has NO
 # "espeak-ng" package, and a hard failure here broke the whole image build, so it is
 # best-effort: the build continues without it and the TTS node reports
@@ -152,6 +154,7 @@ RUN chmod +x /usr/local/bin/tts-selftest.sh
 COPY scripts/gh_render/gh_render.py /usr/local/bin/gh-render
 RUN chmod +x /usr/local/bin/gh-render
 COPY engine/remote/dispatch.py /usr/local/bin/video-engine
+COPY scripts/agy_login/agy_login.py /usr/local/bin/agy-login
 RUN sed -i 's/\r$//' /usr/local/bin/video-engine && chmod +x /usr/local/bin/video-engine
 COPY --from=build /out/microflow-server /usr/local/bin/microflow-server
 COPY internal/store/schema.sql /app/internal/store/schema.sql
