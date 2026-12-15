@@ -93,7 +93,7 @@ RUN go build -ldflags="-s -w" -o /out/microflow-server ./cmd/server
 # imports. --target installs into a plain directory (not a venv), so
 # the final stage only needs to COPY that directory and set PYTHONPATH
 # -- no pip/setuptools/wheel need to exist in the runtime image at all.
-FROM python:3.12-alpine3.23 AS pytts
+FROM python:3.15-alpine3.23 AS pytts
 RUN pip install --no-cache-dir --no-compile --only-binary=:all: \
       --target=/pytts-deps "edge-tts==7.3.1" "aiohttp==3.14.3" "pillow==11.3.0" \
       "cairosvg==2.7.1" "cairocffi==1.7.1" "numpy==2.2.6" \
