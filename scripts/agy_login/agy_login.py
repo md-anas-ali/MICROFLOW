@@ -24,7 +24,7 @@ def emit(**kw):
     sys.stdout.flush()
 
 
-def tail(text, n=400):
+def tail(text, n=1200):
     text = re.sub(r"\n\s*\n+", "\n", text).strip()
     return re.sub(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+", "<email>", text[-n:])
 
@@ -72,7 +72,7 @@ def main():
         sys.exit(0 if ok else 1)
 
     while time.time() < deadline:
-        if os.path.exists(token) and os.path.getsize(token) > 0 and code_sent:
+        if os.path.exists(token) and os.path.getsize(token) > 0 and (code_sent or url_sent):
             time.sleep(1.0)  # let agy finish writing the file
             finish(True)
         if not url_sent and time.time() > url_deadline:
@@ -111,6 +111,21 @@ def main():
                                       "Update agy (the installer fetches the newest one) and try again. Link: " + url[:300])
                     url_sent = True
                     emit(event="url", url=url)
+        if code_sent and re.search(r"Verification links expire|Other plan options|verify your account|not eligible|Sign out", screen, re.I):
+            # agy accepted the code but Google wants the account verified / a supported plan. Do not wait 10 minutes.
+            time.sleep(1.5)  # let the rest of the screen (verification link) arrive
+            links = []
+            for u in URL.findall(screen):
+                u = u.rstrip(".,;)")
+                if u not in links and "auth_success" not in u and "response_type=" not in u:
+                    links.append(u)
+            msg = ("Google signed the account in, but Antigravity needs this account verified or on an eligible plan. "
+                   "Open the verification link below in the browser with THIS Google account, finish it, then press "
+                   "Sign in with Google again. If no link is shown, open antigravity.google in a browser with this account, "
+                   "accept the terms / choose a plan, then retry. ")
+            if links:
+                msg += "Verification link: " + links[-1]
+            finish(False, msg + " | Screen: " + tail(screen, 500))
         if sys.stdin in r and not code_sent:
             line = sys.stdin.readline()
             if not line:  # MacroFlow closed the pipe: cancelled
