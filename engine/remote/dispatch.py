@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""MacroFlow side: start the Universal Video Engine workflow on GitHub Actions, wait, and bring the result back to /tmp.
+"""MacroFlow side: start the video workflow on GitHub Actions, wait, and bring the result back to /tmp.
+
+Default workflow: claude-video.yml (Claude Code + Blender/Manim/FFmpeg). Set ENGINE_WORKFLOW=video-engine.yml for the old Universal Engine.
 
   python3 dispatch.py --topic "..." [--category "..."] [--language bn] [--scenes 7] [--out /tmp]
 
-Env: GITHUB_TOKEN (fine-grained: Contents read/write + Actions read), GITHUB_REPO ("owner/repo"),
-     MF_BUNDLE_KEY (same value as the GitHub repository secret MF_BUNDLE_KEY), GITHUB_API_URL (optional).
-Keys (GEMINI_API_KEY, GROQ_API_KEY, ...) are read from the MacroFlow Service/Global Environment, packed, ENCRYPTED
-with AES-256 (openssl) and sent as ciphertext only. If openssl or MF_BUNDLE_KEY is missing, NOTHING is sent.
+Env: GITHUB_TOKEN (fine-grained: Actions read+WRITE; Contents read/write only for video-engine.yml), GITHUB_REPO ("owner/repo"),
+     GITHUB_API_URL (optional), ENGINE_REF (optional branch, default = the repo default branch).
+claude-video.yml reads its provider keys from the GitHub repository secrets, so no key is sent from MacroFlow.
+video-engine.yml only: MF_BUNDLE_KEY (same value as the repository secret) + keys read from the MacroFlow environment,
+ENCRYPTED with AES-256 (openssl) and sent as ciphertext only; if openssl or MF_BUNDLE_KEY is missing, NOTHING is sent.
 Stdout: one JSON line on success. Exit: 0 ok, 2 config, 3 run failed, 4 timeout, 5 GitHub API error.
 """
 import argparse, base64, io, json, os, secrets, subprocess, sys, time, urllib.error, urllib.request, zipfile
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-WORKFLOW = os.environ.get("ENGINE_WORKFLOW", "video-engine.yml")
+WORKFLOW = os.environ.get("ENGINE_WORKFLOW", "claude-video.yml")
+CLAUDE = WORKFLOW.startswith("claude-video")   # workflow_dispatch + secrets on GitHub, no encrypted bundle
 FORWARD = ["AGY_ACCOUNTS", "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "CEREBRAS_API_KEY", "CLOUDFLARE_API_TOKEN",
            "CLOUDFLARE_ACCOUNT_ID", "SAMBANOVA_API_KEY", "TOGETHER_API_KEY", "HF_TOKEN", "DEEPINFRA_API_KEY",
            "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID", "ENGINE_ALLOW_ELEVENLABS", "EDGE_TTS_VOICE", "GEMINI_TTS_VOICE"]
@@ -88,29 +92,35 @@ def main():
     token, repo, key = (os.environ.get(k, "").strip() for k in ("GITHUB_TOKEN", "GITHUB_REPO", "MF_BUNDLE_KEY"))
     if not (token and repo):
         die(2, "GITHUB_TOKEN and GITHUB_REPO must be set in the MacroFlow environment")
-    if len(key) < 16:
+    if not CLAUDE and len(key) < 16:
         die(2, "MF_BUNDLE_KEY (16+ chars) must be set in MacroFlow AND as a GitHub repository secret with the same value")
     topic = " ".join(a.topic.replace('"""', " ").split())[:300]
     if not topic:
         die(2, "empty topic")
-    enc, names = encrypt_bundle(key)
+    enc, names = ("", []) if CLAUDE else encrypt_bundle(key)
     job = "mf" + time.strftime("%y%m%d%H%M%S") + secrets.token_hex(2)
     language = a.language.strip().lower()[:12] or "bn"
-    payload = {"job_id": job, "topic": topic, "category": a.category[:120], "scenes": str(a.scenes), "language": language, "bundle": enc}
-    if len(json.dumps(payload)) > 60000:
-        die(2, "payload too large")
-    log(f"sending {len(names)} encrypted value(s) ({', '.join(n.split('_')[0] for n in names)}); dispatching {job} (language={language})")
-    gh("POST", f"/repos/{repo}/dispatches", token, {"event_type": "video_engine", "client_payload": payload})
+    payload = {"job_id": job, "topic": topic, "category": a.category[:120], "scenes": str(a.scenes), "language": language}
+    if CLAUDE:
+        ref = os.environ.get("ENGINE_REF", "").strip() or gh("GET", f"/repos/{repo}", token).get("default_branch", "main")
+        log(f"dispatching {WORKFLOW} job {job} on {ref} (language={language})")
+        gh("POST", f"/repos/{repo}/actions/workflows/{WORKFLOW}/dispatches", token, {"ref": ref, "inputs": payload})
+    else:
+        payload["bundle"] = enc
+        if len(json.dumps(payload)) > 60000:
+            die(2, "payload too large")
+        log(f"sending {len(names)} encrypted value(s) ({', '.join(n.split('_')[0] for n in names)}); dispatching {job} (language={language})")
+        gh("POST", f"/repos/{repo}/dispatches", token, {"event_type": "video_engine", "client_payload": payload})
     t0, run = time.time(), None
     while time.time() - t0 < a.timeout:
         time.sleep(a.poll if run else 5)
         if run is None:
-            rs = gh("GET", f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?event=repository_dispatch&per_page=30", token)
+            rs = gh("GET", f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?event={'workflow_dispatch' if CLAUDE else 'repository_dispatch'}&per_page=30", token)
             run = next((r for r in rs.get("workflow_runs", []) if job in (r.get("display_title") or "") or job in (r.get("name") or "")), None)
             if run:
                 log(f"GitHub run started: {run.get('html_url', run['id'])}")
             elif time.time() - t0 > 180:
-                die(5, "GitHub did not start a run within 3 minutes (check Actions are enabled and the workflow file is on the default branch)")
+                die(5, f"GitHub did not start a run within 3 minutes (check Actions are enabled and {WORKFLOW} is on the branch {os.environ.get('ENGINE_REF') or 'default'}; token needs Actions: write)")
             continue
         run = gh("GET", f"/repos/{repo}/actions/runs/{run['id']}", token)
         if run["status"] != "completed":
