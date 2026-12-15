@@ -539,3 +539,7 @@ textarea.json-paste {
 .model-off { color: var(--text-dim); }
 .model-progress { margin: 12px 0; font-size: 14px; }
 .model-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+
+/* Antigravity accounts page */
+.agy-input { padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--radius); font: inherit; background: var(--surface, #fff); color: inherit; }
+.agy-input:disabled { opacity: .6; }

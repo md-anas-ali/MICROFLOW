@@ -209,6 +209,7 @@
     if (executionDetailES) { executionDetailES.close(); executionDetailES = null; }
     if (executionsMonitorTimer) { clearInterval(executionsMonitorTimer); executionsMonitorTimer = null; }
     if (modelPageTimer) { clearInterval(modelPageTimer); modelPageTimer = null; }
+    if (agyPageTimer) { clearInterval(agyPageTimer); agyPageTimer = null; }
   }
 
   async function route() {
@@ -244,6 +245,9 @@
       } else if (p0 === "global-google") {
         setPageNav("#/dashboard", "Home");
         await renderGlobalGooglePage();
+      } else if (p0 === "antigravity") {
+        setPageNav("#/dashboard", "Home");
+        await renderAgyPage();
       } else if (p0 === "global-workflow") {
         setPageNav("#/dashboard", "Home");
         renderGlobalWorkflow();
@@ -788,6 +792,97 @@
         refreshGlobalGoogle();
       } catch (e) { toast(e.message, "error"); }
     });
+  }
+
+  // ---------------- Antigravity accounts ----------------
+  // Google accounts for the Antigravity CLI on the GitHub runner. The sign-in is done by the official `agy` on this
+  // server; the saved login is encrypted in Global Environment (AGY_ACCOUNTS) and travels, encrypted, with every video job.
+  let agyPageTimer = null;
+
+  async function renderAgyPage() {
+    viewEl.innerHTML =
+      '<div class="page-head"><div><h1>\uD83D\uDE80 Antigravity accounts</h1>' +
+      '<div class="sub">Add Google accounts for Antigravity. When one runs out of quota or its login expires, the video engine switches to the next account by itself.</div></div></div>' +
+      '<div id="agyBody">' + loadingRow("Loading\u2026") + "</div>";
+    await refreshAgyPage();
+  }
+
+  async function refreshAgyPage() {
+    const body = document.getElementById("agyBody");
+    if (!body) return;
+    let v;
+    try { v = await apiJSON("/api/agy/accounts"); } catch (e) {
+      body.innerHTML = '<div class="field-error">' + escapeHtml(e.message) + "</div>";
+      return;
+    }
+    const lg = v.login || {};
+    const rows = (v.accounts || []).length
+      ? v.accounts.map((n, i) => "<tr><td>" + (i + 1) + "</td><td><b>" + escapeHtml(n) + '</b></td><td><span class="badge badge-active">saved</span></td>' +
+        '<td><button class="btn btn-danger btn-sm agy-rm" data-n="' + escapeHtml(n) + '">Remove</button></td></tr>').join("")
+      : '<tr><td colspan="4" class="cred-status-time">No account yet. Add one below.</td></tr>';
+    let panel;
+    if (lg.state === "installing" || lg.state === "starting") {
+      panel = '<div class="loading-row"><span class="spinner"></span> ' + (lg.state === "installing" ? "Installing the Antigravity CLI on the server (first time only, about a minute)\u2026" : "Starting Google sign-in\u2026") + "</div>" +
+        '<div style="margin-top:10px;"><button class="btn btn-sm" id="agyCancel">Cancel</button></div>';
+    } else if (lg.state === "waiting_code" || lg.state === "finishing") {
+      panel = '<ol class="cred-section-note" style="margin:0 0 10px 18px;line-height:1.7;">' +
+        '<li>Open the Google link, choose the account <b>' + escapeHtml(lg.name || "") + "</b> and allow access.</li>" +
+        "<li>Google shows a code. Copy it and paste it here.</li></ol>" +
+        '<div style="margin-bottom:10px;"><a class="btn btn-primary btn-sm" target="_blank" rel="noopener noreferrer" href="' + escapeHtml(lg.url || "#") + '">1. Open Google sign-in</a></div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;"><input id="agyCode" class="agy-input" style="flex:1;min-width:220px;" placeholder="2. Paste the code (4/0A\u2026)" autocomplete="off" ' + (lg.state === "finishing" ? "disabled" : "") + ">" +
+        '<button class="btn btn-primary btn-sm" id="agySend"' + (lg.state === "finishing" ? " disabled" : "") + ">" + (lg.state === "finishing" ? "Signing in\u2026" : "Save account") + "</button>" +
+        '<button class="btn btn-sm" id="agyCancel">Cancel</button></div>';
+    } else {
+      const err = lg.state === "error" ? '<div class="field-error" style="margin-bottom:10px;white-space:pre-wrap;">' + escapeHtml(lg.error || "Sign-in failed") + "</div>" : "";
+      const ok = lg.state === "done" ? '<div class="cred-section-note" style="color:var(--success);margin-bottom:10px;">\u2705 Account <b>' + escapeHtml(lg.name || "") + "</b> saved.</div>" : "";
+      panel = err + ok + '<div style="display:flex;gap:8px;flex-wrap:wrap;"><input id="agyName" class="agy-input" style="max-width:220px;" placeholder="Name, e.g. main" maxlength="40" autocomplete="off">' +
+        '<button class="btn btn-primary btn-sm" id="agyStart">Sign in with Google</button></div>' +
+        (v.installed ? "" : '<div class="cred-section-note" style="margin-top:8px;">The Antigravity CLI is installed automatically on the first sign-in.</div>');
+    }
+    body.innerHTML =
+      '<table class="table"><thead><tr><th>#</th><th>Account</th><th>Status</th><th></th></tr></thead><tbody>' + rows + "</tbody></table>" +
+      '<h2 class="cred-h2" style="margin:20px 0 8px;font-size:15px;">Add an account</h2>' + panel +
+      '<div class="cred-section-note" style="margin-top:18px;">Saved encrypted in Global Environment as <code>AGY_ACCOUNTS</code> and sent, encrypted, with every video job. ' +
+      "Accounts are tried in the order listed; Gemini API keys are only used after every account is used up.</div>";
+
+    body.querySelectorAll(".agy-rm").forEach((b) => b.addEventListener("click", async () => {
+      if (!confirm("Remove account " + b.dataset.n + "?")) return;
+      try { await apiJSON("/api/agy/accounts/" + encodeURIComponent(b.dataset.n), { method: "DELETE" }); refreshAgyPage(); } catch (e) { toast(e.message, "error"); }
+    }));
+    const start = document.getElementById("agyStart");
+    if (start) start.addEventListener("click", async () => {
+      const name = (document.getElementById("agyName").value || "").trim();
+      if (!name) { toast("Type a name for this account first", "error"); return; }
+      try {
+        await apiJSON("/api/agy/login/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+        refreshAgyPage();
+      } catch (e) { toast(e.message, "error"); }
+    });
+    const send = document.getElementById("agySend");
+    if (send) send.addEventListener("click", async () => {
+      const code = (document.getElementById("agyCode").value || "").trim();
+      if (!code) { toast("Paste the code from Google first", "error"); return; }
+      try {
+        await apiJSON("/api/agy/login/code", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
+        refreshAgyPage();
+      } catch (e) { toast(e.message, "error"); }
+    });
+    const cancel = document.getElementById("agyCancel");
+    if (cancel) cancel.addEventListener("click", async () => {
+      try { await apiJSON("/api/agy/login/cancel", { method: "POST" }); } catch (e) { /* ignore */ }
+      refreshAgyPage();
+    });
+    // While a sign-in runs, poll; re-render only when its state changes (so the code box keeps what was typed).
+    if (agyPageTimer) { clearInterval(agyPageTimer); agyPageTimer = null; }
+    if (["installing", "starting", "waiting_code", "finishing"].includes(lg.state)) {
+      agyPageTimer = setInterval(async () => {
+        if (location.hash.replace(/^#\/?/, "").split("/")[0] !== "antigravity") { clearInterval(agyPageTimer); agyPageTimer = null; return; }
+        try {
+          const now = await apiJSON("/api/agy/login/status");
+          if (now.state !== lg.state) refreshAgyPage();
+        } catch (e) { /* keep polling */ }
+      }, 1500);
+    }
   }
 
   // ---------------- Global Workflow ----------------
