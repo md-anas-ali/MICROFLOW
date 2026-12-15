@@ -24,6 +24,7 @@ import (
 )
 
 func (s *Server) routesTenancy() {
+	s.routesAgy()
 	s.mux.HandleFunc("GET /api/services", s.handleListServices)
 	s.mux.HandleFunc("POST /api/services", s.handleCreateService)
 	s.mux.HandleFunc("GET /api/services/{id}", s.handleGetService)
