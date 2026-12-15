@@ -7,11 +7,20 @@ on:
         description: 'কী ধরনের ভিডিও বানাতে চান তা লিখুন (2D, 2.5D বা 3D)'
         required: false
         default: 'Create a 10-second 3D & 2.5D showcase video using Blender or Manim and save the output in output/ folder.'
+  # প্রতি ৬ ঘণ্টায় নিজে নিজে চলে ও free quota খরচ করে। দরকার না হলে নিচের দুই লাইন মুছে দিন।
   schedule:
     - cron: '0 */6 * * *'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: claude-video
+  cancel-in-progress: false
+
+env:
+  PORT: '31415'
+  PIP_BREAK_SYSTEM_PACKAGES: '1'   # Ubuntu 24.04 এ pip --user এর জন্য দরকার (PEP 668)
 
 jobs:
   autonomous-video-agent:
@@ -27,120 +36,76 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Cache All Downloaded Tools & Packages
+      - name: Cache pip & npm
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/pip
-            ~/.local/lib/python*
-            ~/.local/bin
             ~/.npm
-            /var/cache/apt/archives
-            ~/custom-tools
-          key: ${{ runner.os }}-ai-video-tools-v1
-          restore-keys: |
-            ${{ runner.os }}-ai-video-tools-
+          key: ${{ runner.os }}-ai-video-v2
+          restore-keys: ${{ runner.os }}-ai-video-
 
-      - name: Restore State from GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p ~/.freellmapi ~/.claude ~/custom-tools output
-          export PATH="$HOME/.local/bin:$HOME/custom-tools:$PATH"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-          echo "$HOME/custom-tools" >> $GITHUB_PATH
-
-          if gh release view state-backup >/dev/null 2>&1; then
-            gh release download state-backup -p "ai-state-backup.tar.gz" -D /tmp/ --clobber || true
-            [ -f /tmp/ai-state-backup.tar.gz ] && tar -xzf /tmp/ai-state-backup.tar.gz -C ~/ || true
-          fi
-
-      - name: Install Core Video Engines (Cached)
+      - name: Install Core Video Engines
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg blender xvfb python3-pip
+          sudo apt-get install -y ffmpeg blender xvfb python3-pip python3-dev \
+            pkg-config libcairo2-dev libpango1.0-dev
           pip install --user --quiet moviepy edge-tts opencv-python-headless pillow numpy manim
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Start FreeLLMAPI & Inject All Keys
-        env:
-          ALL_FREE_LLM_KEYS: ${{ secrets.ALL_FREE_LLM_KEYS }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
-          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
-          HUGGINGFACE_API_KEY: ${{ secrets.HUGGINGFACE_API_KEY }}
-          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
-          SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
-          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
-          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
-          MODELSCOPE_API_KEY: ${{ secrets.MODELSCOPE_API_KEY }}
-          GITHUB_MODELS_KEY: ${{ secrets.GITHUB_MODELS_KEY }}
-          SCALEWAY_API_KEY: ${{ secrets.SCALEWAY_API_KEY }}
-          HYPERBOLIC_API_KEY: ${{ secrets.HYPERBOLIC_API_KEY }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      - name: Build & start FreeLLMAPI
         run: |
-          if [ -d "freellmapi-main" ]; then
-            cd freellmapi-main
-          else
-            gh repo clone tashfeenahmed/freellmapi /tmp/freellmapi && cd /tmp/freellmapi
-          fi
-          
-          npm install --workspaces --if-present
-          PORT=31415 nohup npm start -- --port 31415 > /tmp/freellmapi.log 2>&1 &
-          
-          echo "Waiting for FreeLLMAPI server on port 31415..."
-          for i in {1..30}; do
-            if curl -s http://127.0.0.1:31415 >/dev/null 2>&1; then
-              echo "✅ FreeLLMAPI is LIVE and READY!"
-              break
+          git clone --depth 1 https://github.com/tashfeenahmed/freellmapi /tmp/freellmapi
+          cd /tmp/freellmapi
+          npm ci -w shared -w server --include-workspace-root
+          npm run build -w server
+
+          mkdir -p "$HOME/.freellmapi"
+          cd server
+          FREEAPI_DB_PATH="$HOME/.freellmapi/freeapi.db" \
+          ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+          HOST=127.0.0.1 PORT="$PORT" \
+            nohup node dist/index.js > /tmp/freellmapi.log 2>&1 &
+
+          for i in $(seq 1 45); do
+            if curl -fs "http://127.0.0.1:$PORT/api/auth/status" >/dev/null; then
+              echo "✅ FreeLLMAPI is up"; exit 0
             fi
             sleep 2
           done
-          
-          python3 "$GITHUB_WORKSPACE/scripts/auto_inject_keys.py"
+          echo "❌ FreeLLMAPI did not start"; cat /tmp/freellmapi.log; exit 1
+
+      - name: Inject provider keys
+        env:
+          # সব repo secret পাঠানো হয়; স্ক্রিপ্ট নাম মিলিয়ে শুধু FreeLLMAPI এর provider গুলো নেয়
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: python3 scripts/auto_inject_keys.py
 
       - name: Run Autonomous Claude Video Creator
         env:
-          ANTHROPIC_BASE_URL: "http://127.0.0.1:31415"
-          ANTHROPIC_API_KEY: "freellmapi-local-key"
-          ANTHROPIC_AUTH_TOKEN: "freellmapi-local-key"
+          ANTHROPIC_BASE_URL: http://127.0.0.1:31415
+          ANTHROPIC_API_KEY: ${{ env.FREELLMAPI_UNIFIED_KEY }}
+          ANTHROPIC_AUTH_TOKEN: ${{ env.FREELLMAPI_UNIFIED_KEY }}
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+          VIDEO_PROMPT: ${{ github.event.inputs.video_prompt }}
         run: |
-          if ! command -v claude &> /dev/null; then
-            npm install -g @anthropic-ai/claude-code
-          fi
-          
-          mkdir -p ~/.claude
-          cat << 'EOF' > ~/.claude/settings.json
-          {
-            "env": {
-              "ANTHROPIC_BASE_URL": "http://127.0.0.1:31415",
-              "ANTHROPIC_API_KEY": "freellmapi-local-key",
-              "ANTHROPIC_AUTH_TOKEN": "freellmapi-local-key"
-            }
-          }
-          EOF
+          npm install -g @anthropic-ai/claude-code
+          mkdir -p output
 
-          PROMPT="${{ github.event.inputs.video_prompt }}"
-          claude -p "You are an autonomous video production AI running on Ubuntu Linux. If you download any extra binaries or tools, save them inside ~/custom-tools or install via pip --user so they stay cached across runs. You have full access to create 2D, 2.5D, or 3D videos (Blender, Manim, FFmpeg, MoviePy, Edge-TTS, Three.js). Task: $PROMPT. Save all final rendered videos inside 'output/'." --dangerously-skip-permissions
+          PROMPT="${VIDEO_PROMPT:-Create a 10-second 3D & 2.5D showcase video using Blender or Manim and save the output in output/ folder.}"
 
-      - name: Save State & Rendered Videos to GitHub Release
+          xvfb-run -a claude -p "You are an autonomous video production AI running on Ubuntu Linux (headless, use xvfb if a display is needed). You can create 2D, 2.5D or 3D videos with Blender, Manim, FFmpeg, MoviePy, Edge-TTS. Install any extra tools with pip --user. Task: ${PROMPT}. Save all final rendered videos inside 'output/' in the current directory." \
+            --dangerously-skip-permissions
+
+      - name: Upload rendered videos
         if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ .freellmapi .claude /tmp/freellmapi.log || true
-          
-          gh release view state-backup >/dev/null 2>&1 || gh release create state-backup --title "AI Persistent Storage & Videos" --prerelease
-          gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
-          
-          if [ -n "$(ls -A output/ 2>/dev/null)" ]; then
-            tar -czf /tmp/rendered-videos.tar.gz output/
-            gh release upload state-backup /tmp/rendered-videos.tar.gz --clobber
-            echo "🎬 Rendered videos saved to GitHub Release!"
-          fi
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-videos-${{ github.run_id }}
+          path: output/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Show FreeLLMAPI log on failure
+        if: failure()
+        run: tail -n 100 /tmp/freellmapi.log || true
