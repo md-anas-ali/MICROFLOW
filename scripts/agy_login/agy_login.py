@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Drive the official `agy` Google sign-in through a pseudo-terminal, for the MacroFlow dashboard.
+
+agy's sign-in is an interactive screen (menu -> Google link -> "paste the code"). This helper runs the unmodified `agy`
+in a PTY inside its own private HOME, and talks to MacroFlow with one JSON object per line:
+
+  stdout  {"event":"url","url":"https://accounts.google.com/..."}   the link the person must open
+          {"event":"done"}                                           login file written
+          {"event":"error","message":"..."}                          failed (message has the last screen text, no secrets)
+  stdin   {"code":"4/0A..."}                                         the code Google showed the person
+
+Usage: agy_login.py --home DIR [--agy PATH] [--timeout 600]
+The login ends up in DIR/.gemini/antigravity-cli/antigravity-oauth-token (plain file; no keyring is used).
+"""
+import argparse, fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
+
+ANSI = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\r")
+URL = re.compile(r"https://[A-Za-z0-9.\-]*google[A-Za-z0-9.\-]*/[^\s\"'<>\x00-\x1f]+")
+TOKEN_REL = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token")
+
+
+def emit(**kw):
+    sys.stdout.write(json.dumps(kw) + "\n")
+    sys.stdout.flush()
+
+
+def tail(text, n=400):
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    return re.sub(r"[\w.+\-]+@[\w\-]+\.[\w.\-]+", "<email>", text[-n:])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--home", required=True)
+    ap.add_argument("--agy", default="agy")
+    ap.add_argument("--timeout", type=int, default=600)
+    a = ap.parse_args()
+    token = os.path.join(a.home, TOKEN_REL)
+    os.makedirs(os.path.dirname(token), mode=0o700, exist_ok=True)
+
+    env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "DBUS_SESSION_BUS_ADDRESS")}
+    env.update(HOME=a.home, TERM="xterm-256color", NO_COLOR="1",
+               # agy treats an SSH session as "headless": it prints the Google link instead of opening a browser
+               SSH_CONNECTION="127.0.0.1 22 127.0.0.1 22", SSH_TTY="/dev/pts/0", BROWSER="true")
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe(a.agy, [a.agy], env)
+        except OSError as e:
+            os.write(2, f"cannot start agy: {e}\n".encode())
+            os._exit(127)
+    # very wide screen so the long Google link is never broken across lines
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
+
+    screen, sent_menu, url_sent, code_sent = "", False, False, False
+    deadline, url_deadline = time.time() + a.timeout, time.time() + 90
+    stdin_buf, exited = "", False
+
+    def finish(ok, msg=""):
+        try:
+            os.write(fd, b"\x03\x03")
+        except OSError:
+            pass
+        time.sleep(0.3)
+        try:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+        except (OSError, ChildProcessError):
+            pass
+        emit(event="done") if ok else emit(event="error", message=msg)
+        sys.exit(0 if ok else 1)
+
+    while time.time() < deadline:
+        if os.path.exists(token) and os.path.getsize(token) > 0 and code_sent:
+            time.sleep(1.0)  # let agy finish writing the file
+            finish(True)
+        if not url_sent and time.time() > url_deadline:
+            finish(False, "no Google sign-in link appeared. Screen: " + tail(screen))
+        try:
+            r, _, _ = select.select([fd, sys.stdin], [], [], 0.5)
+        except (ValueError, OSError):
+            r = []
+        if fd in r:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                data = b""
+            if not data:
+                exited = True
+            else:
+                screen = (screen + ANSI.sub("", data.decode("utf-8", "replace")))[-20000:]
+                if not sent_menu and re.search(r"login method|Google OAuth", screen, re.I):
+                    sent_menu = True
+                    time.sleep(0.4)
+                    os.write(fd, b"\r")  # first entry of the menu is "Google OAuth"
+                if not url_sent:
+                    m = URL.search(screen)
+                    if m and ("oauth" in m.group(0) or "accounts.google" in m.group(0)):
+                        url_sent = True
+                        emit(event="url", url=m.group(0))
+        if sys.stdin in r and not code_sent:
+            line = sys.stdin.readline()
+            if not line:  # MacroFlow closed the pipe: cancelled
+                finish(False, "cancelled")
+            try:
+                code = str(json.loads(line).get("code", "")).strip()
+            except ValueError:
+                code = ""
+            if code and url_sent:
+                code_sent = True
+                os.write(fd, code.encode() + b"\r")
+        if exited:
+            if os.path.exists(token) and os.path.getsize(token) > 0:
+                finish(True)
+            finish(False, "agy closed before sign-in finished. Screen: " + tail(screen))
+    finish(False, "timed out. Screen: " + tail(screen))
+
+
+if __name__ == "__main__":
+    main()
