@@ -20,20 +20,20 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Cache All Downloaded Tools & Packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cache/pip
@@ -54,7 +54,9 @@ jobs:
           echo "$HOME/.local/bin" >> $GITHUB_PATH
           echo "$HOME/custom-tools" >> $GITHUB_PATH
 
-          if gh release view state-backup >/dev/null 2>&1; then
+          # public repo র release যে কেউ নামাতে পারে, তাই state শুধু private repo তে রাখা হয়
+          PRIVATE=$(gh repo view --json isPrivate -q .isPrivate)
+          if [ "$PRIVATE" = "true" ] && gh release view state-backup >/dev/null 2>&1; then
             gh release download state-backup -p "ai-state-backup.tar.gz" -D /tmp/ --clobber || true
             [ -f /tmp/ai-state-backup.tar.gz ] && tar -xzf /tmp/ai-state-backup.tar.gz -C ~/ || true
           fi
@@ -128,6 +130,8 @@ jobs:
           ANTHROPIC_BASE_URL: "http://127.0.0.1:31415"
           ANTHROPIC_API_KEY: ${{ env.FREELLMAPI_UNIFIED_KEY }}
           ANTHROPIC_AUTH_TOKEN: ${{ env.FREELLMAPI_UNIFIED_KEY }}
+          # schedule run এ input থাকে না, তাই এখানেই default দেওয়া
+          PROMPT: ${{ github.event.inputs.video_prompt || 'Create a 10-second 3D & 2.5D showcase video using Blender or Manim and save the output in output/ folder.' }}
         run: |
           if ! command -v claude &> /dev/null; then
             npm install -g @anthropic-ai/claude-code
@@ -149,21 +153,37 @@ jobs:
             exit 1
           fi
 
-          PROMPT="${{ github.event.inputs.video_prompt }}"
           claude -p "You are an autonomous video production AI running on Ubuntu Linux. If you download any extra binaries or tools, save them inside ~/custom-tools or install via pip --user so they stay cached across runs. You have full access to create 2D, 2.5D, or 3D videos (Blender, Manim, FFmpeg, MoviePy, Edge-TTS, Three.js). Task: $PROMPT. Save all final rendered videos inside 'output/'." --dangerously-skip-permissions
+
+      - name: Verify Rendered Video
+        run: |
+          FOUND=0
+          while IFS= read -r -d '' f; do
+            D=$(ffprobe -v error -select_streams v:0 -show_entries format=duration -of csv=p=0 "$f" || true)
+            echo "$f duration=${D:-invalid}"
+            if awk -v d="$D" 'BEGIN{exit !(d+0>0)}'; then FOUND=1; fi
+          done < <(find output -name '*.mp4' -print0)
+          if [ "$FOUND" != "1" ]; then
+            echo "::error::output/ ফোল্ডারে কোনো সঠিক mp4 ভিডিও নেই"
+            exit 1
+          fi
 
       - name: Save State & Rendered Videos to GitHub Release
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p ~/.freellmapi ~/.claude
-          [ -f /tmp/freellmapi.log ] && cp /tmp/freellmapi.log ~/.freellmapi/freellmapi.log || true
-          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ --exclude='.claude/settings*.json' .freellmapi .claude
-          
           gh release view state-backup >/dev/null 2>&1 || gh release create state-backup --title "AI Persistent Storage & Videos" --prerelease
-          gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
-          
+
+          if [ "$(gh repo view --json isPrivate -q .isPrivate)" = "true" ]; then
+            mkdir -p ~/.freellmapi ~/.claude
+            [ -f /tmp/freellmapi.log ] && cp /tmp/freellmapi.log ~/.freellmapi/freellmapi.log || true
+            FILES=".freellmapi .claude"
+            [ -f ~/.claude.json ] && FILES="$FILES .claude.json"
+            tar -czf /tmp/ai-state-backup.tar.gz -C ~/ --exclude='.claude/settings*.json' $FILES
+            gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
+          fi
+
           if [ -n "$(ls -A output/ 2>/dev/null)" ]; then
             tar -czf /tmp/rendered-videos.tar.gz output/
             gh release upload state-backup /tmp/rendered-videos.tar.gz --clobber
