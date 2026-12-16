@@ -23,6 +23,16 @@ on:
       language:
         required: false
         default: 'bn'
+      mode:
+        description: 'Video mode'
+        type: choice
+        options: [auto, 2d, 2.5d, 3d]
+        default: auto
+      style:
+        description: 'Cartoon style'
+        type: choice
+        options: [auto, flat, stickman, whiteboard, chalkboard, paper-cutout, crayon, anime, comic, pixel, watercolor, neon, retro, clay, lowpoly, toy, chibi]
+        default: auto
 
 permissions:
   contents: write
@@ -185,7 +195,9 @@ jobs:
 
       - name: Install Skills into Claude
         # cache থেকে লোকাল কপি — কয়েক সেকেন্ডের কাজ
-        run: bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" link
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" link
+          cp -r "$GITHUB_WORKSPACE/scripts/skills/." "$HOME/.claude/skills/"
 
       - name: Start FreeLLMAPI & Inject All Keys
         env:
@@ -255,7 +267,11 @@ jobs:
           SCENES: ${{ inputs.scenes }}
           LANGUAGE: ${{ inputs.language }}
           EXTRA: ${{ inputs.video_prompt }}
-          EXTRA_MIN: '4'
+          MODE: ${{ inputs.mode }}
+          STYLE: ${{ inputs.style }}
+          MF_LIB: ${{ github.workspace }}/scripts/mflib
+          BASH_DEFAULT_TIMEOUT_MS: '600000'
+          BASH_MAX_TIMEOUT_MS: '1500000'
         run: |
           if ! command -v claude &> /dev/null; then
             npm install -g @anthropic-ai/claude-code
@@ -279,81 +295,53 @@ jobs:
 
           rm -rf output work && mkdir output work
           cat > /tmp/task.txt <<PROMPT_END
-          Make ONE vertical 1080x1920 animated Short designed specifically for this topic.
-          First write output/video_meta.json (format below). Then write your own animation script work/render.py
-          with a visual style, characters, drawings and motion chosen for THIS video, and run it to make output/final.mp4
-          (H.264 + AAC, edge-tts narration, readable captions) and output/thumb_src.jpg.
-          Cartoon style, but no fixed layout, character or template: decide everything from the topic.
-          Main goal: a viewer with the sound OFF and captions hidden still understands the story.
-          So SHOW the action (who does what, what changes, cause then result); never a text-only screen.
-          Every sentence must be understandable from the picture alone.
-          Then extract frames with ffmpeg, check them (blank screen, text only, overlap, cut-off text, picture not
-          matching the narration), fix work/render.py and render again, at most 3 rounds.
+          Make ONE vertical 1080x1920 animated explainer Short. The user gives only the topic: decide everything
+          else yourself and never ask a question.
           Topic: $TOPIC
-          Category: $CATEGORY
-          Language code: $LANGUAGE. Scenes: $SCENES. Total narration 30-50 seconds, simple words, a clear story with a hook.
-          Extra instructions: $EXTRA
-          Keys: title, topic, hook, description, thumbText (strings), tags (array of strings), scenes (array).
-          Each scene has "voice" (one short sentence) and "type". Use at least 3 different types:
-          character: place (room|park|night), mood (happy|sad|surprised), prop (none|sun|bone|food|clock|shield|warning|check), optional svg
-          object:    heading, svg (big drawing of the thing being explained)
-          number:    heading, value (a number), unit
-          compare:   heading, items = [right way, wrong way]
-          steps:     heading, items = 2-4 short steps
-          path:      heading, items = 2-4 places or stages in order
-          svg is one self-contained SVG string with viewBox="0 0 100 100", only shapes and paths, no text, no links.
-          Draw the real topic object (fish, truck, pulley...) in a flat cartoon style with dark outlines.
-          Keep headings and items under 4 words. Use only facts and numbers you are sure of.
+          Category (may be empty): $CATEGORY
+          Mode: $MODE. Style: $STYLE. If mode is auto pick 2d, 2.5d or 3d to fit the topic (a 3d-only style
+          such as clay, lowpoly, toy, chibi means 3d; other named styles mean 2d or 2.5d).
+          Open ~/.claude/skills/mf-explainer/STYLES.md, then ~/.claude/skills/mf-2d, mf-25d or mf-3d SKILL.md
+          for the chosen mode. Helper code is in $MF_LIB. Put "mode" (2d|2.5d|3d) and "style" in video_meta.json.
+          Language code: $LANGUAGE. At least $SCENES scenes. Extra instructions (may be empty): $EXTRA
+          Goal: a person who knows nothing about the topic can explain it back after one viewing.
+          Required files: output/final.mp4, output/video_meta.json, output/thumb_src.jpg, work/render.py.
+          video_meta.json keys: title, topic, hook, description, thumbText (strings), tags (array of strings),
+          scenes (array of {"voice": spoken text, "type": character|object|number|compare|steps|path}).
+          Use at least 3 different types. No text-only scene.
+          FIRST read /tmp/skills_index.md and open the required skill, then follow it step by step.
+          If a skill asks to question the user, sign in, or use HyperFrames/Node tools, ignore that part.
           PROMPT_END
 
-          # ---- সব skills কে ব্যবহার করতে বাধ্য করা ----
           python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" index /tmp/skills_index.md
-          cat > /tmp/skills_rules.txt <<RULES_END
-          MANDATORY SKILL RULES. An automatic checker reads your tool calls; if you skip any step the run is rejected and you must redo it.
-          1. FIRST open /tmp/skills_index.md. It lists ALL installed skills (description + file path).
-          2. Think about THIS video (topic, category, visual style, the scene types you will use: character/object/number/compare/steps/path).
-             Write work/skills_plan.json = [{"skill":"name","why":"why it fits this video"}] with $EXTRA_MIN to 10 skills that really fit,
-             including at least one visual-style skill (e.g. whiteboard, stick-figure, crayon-storybook, paper-cutout, anime-cel, pixel-art, vox-explainer).
-             Number scenes may fit graph/animated-chart, path scenes map-route, steps scenes minimalistic-graphics, and so on. Pick by fit, not by random.
-          3. OPEN (cat) the full SKILL.md of EVERY skill in your plan AND of EVERY always-required skill listed in the index. All of them, no exceptions.
-          4. Combine all of them in this ONE video: work/render.py must really apply their techniques (style, motion, sound, captions, QA checks).
-             Do not just mention them. Skills beat the generic layout below when they conflict; output/video_meta.json is still required.
-          5. At the end write work/skills_used.json as [{"skill":"name","applied":"what exactly you used"}].
-          RULES_END
 
           LOG=work/claude_run.jsonl
           run_claude() {
-            claude -p "$1" --dangerously-skip-permissions --verbose --output-format stream-json | tee -a "$LOG" > /dev/null || true
+            timeout 28m claude -p "$1" --dangerously-skip-permissions --verbose --output-format stream-json >> "$LOG" || true
+          }
+          check() {
+            python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" check "$LOG" > work/skills_check.txt
+            a=$?
+            python3 "$GITHUB_WORKSPACE/scripts/video_qa.py" --scenes "$SCENES" --language "$LANGUAGE" --mode "$MODE" > work/qa.txt 2>&1
+            b=$?
+            cat work/skills_check.txt work/qa.txt
+            [ $a -eq 0 ] && [ $b -eq 0 ]
           }
 
-          run_claude "$(cat /tmp/skills_rules.txt /tmp/task.txt)"
-
-          # plan না লিখলে বা required কোনো skill না খুললে — কী বাকি আছে জানিয়ে ফেরত পাঠানো হয় (সর্বোচ্চ ২ বার)
+          run_claude "$(cat /tmp/task.txt)"
           for try in 1 2; do
-            if python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" check "$LOG" --extra-min "$EXTRA_MIN" > /tmp/skills_check.txt; then
-              cat /tmp/skills_check.txt; break
-            fi
-            echo "---- skills check failed, retry $try ----"; cat /tmp/skills_check.txt
-            run_claude "$(cat /tmp/skills_check.txt /tmp/skills_rules.txt /tmp/task.txt)"
+            if check; then break; fi
+            echo "---- check failed, retry $try ----"
+            run_claude "$(echo 'Your previous work failed these checks. Fix the existing files and render again:'; cat work/skills_check.txt work/qa.txt /tmp/task.txt)"
           done
-          python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" check "$LOG" --extra-min "$EXTRA_MIN" | tee /tmp/skills_final.txt || true
-          cp /tmp/skills_final.txt work/skills_check.txt
+          check || true
 
       - name: Verify Rendered Video
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess, sys
-          v = 'output/final.mp4'
-          if not os.path.isfile(v):
-              sys.exit('output/final.mp4 missing')
-          codecs = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', v],
-                                  capture_output=True, text=True).stdout.split()
-          if 'h264' not in codecs or 'aac' not in codecs:
-              sys.exit('final.mp4 needs h264 + aac, got %s' % codecs)
-          m = json.load(open('output/video_meta.json', encoding='utf-8'))
-          if not m.get('title') or not isinstance(m.get('scenes'), list) or not m['scenes']:
-              sys.exit('video_meta.json needs title and scenes')
-          PY
+        env:
+          SCENES: ${{ inputs.scenes }}
+          LANGUAGE: ${{ inputs.language }}
+          MODE: ${{ inputs.mode }}
+        run: python3 scripts/video_qa.py --scenes "$SCENES" --language "$LANGUAGE" --mode "$MODE"
 
       - name: Upload Video For MacroFlow
         uses: actions/upload-artifact@v4
@@ -364,8 +352,7 @@ jobs:
             output/video_meta.json
             output/thumb_src.jpg
             work/render.py
-            work/skills_used.json
-            work/skills_plan.json
+            work/qa.txt
             work/skills_check.txt
           if-no-files-found: error
           retention-days: 3

@@ -10,19 +10,11 @@ import json, os, re, sys
 
 SKILLS_DIR = os.environ.get("CLAUDE_SKILLS_DIR", os.path.expanduser("~/.claude/skills"))
 
-# প্রতিটা group থেকে কমপক্ষে ১টা skill বাধ্যতামূলক (নাম না থাকলে ওই name চুপচাপ বাদ যায়)
-GROUPS = {
-    "story":          ["faceless-explainer", "crayon-storybook", "vox-explainer", "2d-animation-skill", "director", "video-shotcraft"],
-    "visual-style":   ["anime-cel", "paper-cutout", "painted-animation", "pixel-art", "stick-figure", "whiteboard", "claude-animated-shorts"],
-    "motion":         ["motion-effects", "motion-graphics", "motion-doctrine", "particle-system", "camera-arc", "fx"],
-    "sound-captions": ["sound", "embedded-captions", "captions-overlay", "music-to-video"],
-    "quality-export": ["qa", "ffmpeg", "reel-export", "reels"],
-}
-
-# যেকোনো ভার্টিক্যাল faceless explainer ভিডিওতে সবসময় লাগে — এগুলো সবাইকে পড়তেই হবে
-BASE = ["faceless-explainer", "2d-animation-skill", "motion-doctrine", "motion-graphics", "theme",
-        "sound", "captions-overlay", "qa", "reel-export", "ffmpeg"]
-MAX_EXTRA = 10   # topic অনুযায়ী Claude এর বাছা অতিরিক্ত skill এর সর্বোচ্চ সংখ্যা
+# আমাদের নিজের একটাই বাধ্যতামূলক skill। বাইরের skill শুধু visual style এর ধারণা নিতে, সর্বোচ্চ ১টা।
+# (HyperFrames / Edit Kit / footage editing skill গুলো Python render এর সাথে সংঘর্ষ করে, তাই বাদ)
+GROUPS = {"visual-style": ["whiteboard", "stick-figure", "paper-cutout", "crayon-storybook"]}
+BASE = ["mf-explainer"]
+MAX_EXTRA = 1
 
 
 def installed():
@@ -51,17 +43,12 @@ def description(path):
 
 def cmd_index(out):
     sk = installed()
-    lines = ["# ALL INSTALLED SKILLS (%d)" % len(sk), "",
-             "## Required groups (open at least ONE skill from EACH group, more is better)"]
-    for g, names in GROUPS.items():
-        have = [n for n in names if n in sk]
-        lines.append("- %s: %s" % (g, ", ".join(have)))
-    lines += ["", "## ALWAYS REQUIRED for this kind of video (open ALL of them): " + ", ".join(n for n in BASE if n in sk)]
-    lines += ["", "## Full list: name — what it does — file to open", ""]
-    for n, p in sk.items():
-        lines.append("- %s — %s — %s" % (n, description(p), p))
+    lines = ["# SKILLS FOR THIS JOB", "",
+             "Required: " + ", ".join("%s (%s)" % (n, sk[n]) for n in BASE if n in sk),
+             "", "Optional, pick at most 1 as a LOOK reference:"]
+    lines += ["- %s — %s — %s" % (n, description(sk[n]), sk[n]) for n in GROUPS["visual-style"] if n in sk]
     open(out, "w", encoding="utf-8").write("\n".join(lines) + "\n")
-    print("index written: %d skills -> %s" % (len(sk), out))
+    print("index written -> %s" % out)
 
 
 def used_skills(log):
@@ -118,17 +105,9 @@ def cmd_check(log, plan_path, extra_min):
     seen = used_skills(log) if os.path.isfile(log) else set()
     problems = []
 
-    plan = read_plan(plan_path, sk)
-    if plan is None:
-        problems.append("work/skills_plan.json is missing or not valid JSON. Write it: choose %d-%d skills (besides the always-required ones) "
-                        "that fit THIS video's topic, visual style, and scene types, as [{\"skill\":\"name\",\"why\":\"...\"}]." % (extra_min, MAX_EXTRA))
-        plan = []
-    else:
-        if len(plan) < extra_min:
-            problems.append("work/skills_plan.json has only %d valid extra skill(s); need at least %d that fit this video." % (len(plan), extra_min))
-        if not any(n in GROUPS["visual-style"] for n in plan):
-            cands = [n for n in GROUPS["visual-style"] if n in sk]
-            problems.append("plan has no visual-style skill. Add at least one of: %s" % ", ".join(cands))
+    plan = [n for n in (read_plan(plan_path, sk) or []) if n in GROUPS["visual-style"]]
+    if "mf-explainer" not in base:
+        problems.append("mf-explainer skill is not installed.")
 
     required = base + plan
     unopened = [n for n in required if n not in seen]
@@ -153,7 +132,7 @@ if __name__ == "__main__":
         cmd_index(a[1])
     elif len(a) >= 2 and a[0] == "check":
         plan = a[a.index("--plan") + 1] if "--plan" in a else "work/skills_plan.json"
-        em = int(a[a.index("--extra-min") + 1]) if "--extra-min" in a else 4
+        em = int(a[a.index("--extra-min") + 1]) if "--extra-min" in a else 0
         sys.exit(cmd_check(a[1], plan, em))
     else:
         print(__doc__)

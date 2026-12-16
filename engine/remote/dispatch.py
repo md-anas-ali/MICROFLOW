@@ -88,6 +88,8 @@ def main():
     ap.add_argument("--out", default="/tmp")
     ap.add_argument("--timeout", type=int, default=int(os.environ.get("ENGINE_DISPATCH_TIMEOUT", "14400")))
     ap.add_argument("--poll", type=int, default=int(os.environ.get("ENGINE_DISPATCH_POLL", "20")))
+    ap.add_argument("--mode", default=os.environ.get("ENGINE_MODE", "auto"))
+    ap.add_argument("--style", default=os.environ.get("ENGINE_TOON_STYLE", "auto"))
     a = ap.parse_args()
     token, repo, key = (os.environ.get(k, "").strip() for k in ("GITHUB_TOKEN", "GITHUB_REPO", "MF_BUNDLE_KEY"))
     if not (token and repo):
@@ -102,6 +104,11 @@ def main():
     language = a.language.strip().lower()[:12] or "bn"
     payload = {"job_id": job, "topic": topic, "category": a.category[:120], "scenes": str(a.scenes), "language": language}
     if CLAUDE:
+        mode, style = a.mode.strip().lower(), a.style.strip().lower()
+        payload["mode"] = mode if mode in ("2d", "2.5d", "3d") else "auto"
+        styles = ("flat stickman whiteboard chalkboard paper-cutout crayon anime comic pixel watercolor neon retro "
+                  "clay lowpoly toy chibi").split()
+        payload["style"] = style if style in styles else "auto"
         ref = os.environ.get("ENGINE_REF", "").strip() or gh("GET", f"/repos/{repo}", token).get("default_branch", "main")
         log(f"dispatching {WORKFLOW} job {job} on {ref} (language={language})")
         gh("POST", f"/repos/{repo}/actions/workflows/{WORKFLOW}/dispatches", token, {"ref": ref, "inputs": payload})

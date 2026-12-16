@@ -22,7 +22,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Change the topic / language here (bn, en, hi, es ...)\nreturn [{ json: { topic: 'microSD কার্ড কীভাবে এত তথ্য রাখে?', language: 'bn' } }];"
+        "jsCode": "// Change the topic / language here (bn, en, hi, es ...)\nreturn [{ json: { topic: 'microSD কার্ড কীভাবে এত তথ্য রাখে?', language: 'bn', mode: 'auto', style: 'auto' } }];"
       }
     },
     {
@@ -41,7 +41,7 @@
           "--topic",
           "{{ $json.topic }}",
           "--language",
-          "{{ $json.language }}",
+          "{{ $json.language }}", "--mode", "{{ $json.mode }}", "--style", "{{ $json.style }}",
           "--out",
           "/tmp/video"
         ],
