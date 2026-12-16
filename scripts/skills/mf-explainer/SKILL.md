@@ -9,7 +9,7 @@ description: The only required skill. Turns one topic into a clear narrated 9:16
    Story order: hook question -> why it matters -> how it works, one step per scene -> analogy -> answer to the hook.
    Each scene: 1-2 spoken sentences that follow from the previous scene ("so", "but", "because").
    Spoken total: 100-150 words (about 45-75 seconds). Explain every hard word the first time.
-3. PICTURES. For each scene write in work/storyboard.md: what is on screen, what MOVES, what changes from
+3. PICTURES. Open ~/.claude/skills/mf-clarity/SKILL.md now and follow it for every element (labels, colours, order of appearance, focus). For each scene write in work/storyboard.md: what is on screen, what MOVES, what changes from
    start to end, and how that proves the sentence. A still picture with a zoom does not count.
    Keep the same object/character design across scenes.
 4. VOICE FIRST. Make one edge-tts file per scene (bn: bn-BD-NabanitaNeural), check it is not empty (retry 3 times),
@@ -20,4 +20,5 @@ description: The only required skill. Turns one topic into a clear narrated 9:16
    Never draw Bangla letter by letter. Captions: max 2 lines, inside x 90-990, y 1300-1550.
    Main picture: inside y 250-1250, large. Ease all motion.
 6. LOOK. ffmpeg one frame from the middle of every scene into work/frames/, open each image and fix:
-   broken Bangla, overlap, cut-off, empty area, picture not matching the voice.
+   broken Bangla, overlap, cut-off, empty area, picture not matching the voice, unlabeled object, label too small
+   (<44 px) or low contrast, arrow pointing at the wrong thing, too many things at once (max 4 objects).
