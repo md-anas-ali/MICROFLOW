@@ -132,7 +132,23 @@ jobs:
           if ! command -v claude &> /dev/null; then
             npm install -g @anthropic-ai/claude-code
           fi
-          
+
+          # আগের run এর backup থেকে restore হওয়া পুরনো settings (ভুল/পুরনো key সহ)
+          # env var কে override করে 401 দিচ্ছিল — তাই মুছে দিচ্ছি
+          rm -f ~/.claude/settings.json ~/.claude/settings.local.json
+
+          # claude চালানোর আগে key টা আসলেই কাজ করছে কিনা যাচাই
+          CODE=$(curl -s -o /tmp/preflight.json -w '%{http_code}' \
+            -H "Authorization: Bearer $FREELLMAPI_UNIFIED_KEY" \
+            -H "x-api-key: $FREELLMAPI_UNIFIED_KEY" \
+            http://127.0.0.1:31415/v1/models)
+          echo "FreeLLMAPI preflight HTTP $CODE"
+          if [ "$CODE" != "200" ]; then
+            head -c 500 /tmp/preflight.json; echo
+            echo "--- server log (tail) ---"; tail -n 40 /tmp/freellmapi.log
+            exit 1
+          fi
+
           PROMPT="${{ github.event.inputs.video_prompt }}"
           claude -p "You are an autonomous video production AI running on Ubuntu Linux. If you download any extra binaries or tools, save them inside ~/custom-tools or install via pip --user so they stay cached across runs. You have full access to create 2D, 2.5D, or 3D videos (Blender, Manim, FFmpeg, MoviePy, Edge-TTS, Three.js). Task: $PROMPT. Save all final rendered videos inside 'output/'." --dangerously-skip-permissions
 
@@ -143,7 +159,7 @@ jobs:
         run: |
           mkdir -p ~/.freellmapi ~/.claude
           [ -f /tmp/freellmapi.log ] && cp /tmp/freellmapi.log ~/.freellmapi/freellmapi.log || true
-          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ .freellmapi .claude
+          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ --exclude='.claude/settings*.json' .freellmapi .claude
           
           gh release view state-backup >/dev/null 2>&1 || gh release create state-backup --title "AI Persistent Storage & Videos" --prerelease
           gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
