@@ -83,6 +83,110 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --user --quiet moviepy edge-tts opencv-python-headless pillow numpy manim cairosvg
 
+      - name: Check latest skill versions
+        id: skillver
+        # প্রতিটা repo র latest commit নেয় (কিছু download হয় না)। নতুন commit পড়লে শুধু ওই repo র cache key বদলায়।
+        run: |
+          echo "r1=$(git ls-remote https://github.com/charlie947/motion-graphics-skills.git HEAD | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "r2=$(git ls-remote https://github.com/piyalbasak/2d-animation-skill.git HEAD | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "r3=$(git ls-remote https://github.com/faisalfaisu/claude-video-skills.git HEAD | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "r4=$(git ls-remote https://github.com/mromidev/claude-animated-shorts.git HEAD | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "r5=$(git ls-remote https://github.com/mr-obito-dev/claude-animation-skills.git HEAD | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      # ---- charlie947/motion-graphics-skills ----
+      - name: Restore cache — motion-graphics-skills
+        id: c1
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/skill-repos/motion-graphics-skills
+          key: skill-motion-graphics-skills-${{ steps.skillver.outputs.r1 }}
+      - name: Fetch — motion-graphics-skills
+        id: f1
+        if: steps.c1.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" fetch charlie947/motion-graphics-skills
+      - name: Save cache — motion-graphics-skills
+        if: steps.c1.outputs.cache-hit != 'true' && steps.f1.outputs.ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/skill-repos/motion-graphics-skills
+          key: skill-motion-graphics-skills-${{ steps.skillver.outputs.r1 }}
+
+      # ---- piyalbasak/2d-animation-skill ----
+      - name: Restore cache — 2d-animation-skill
+        id: c2
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/skill-repos/2d-animation-skill
+          key: skill-2d-animation-skill-${{ steps.skillver.outputs.r2 }}
+      - name: Fetch — 2d-animation-skill
+        id: f2
+        if: steps.c2.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" fetch piyalbasak/2d-animation-skill
+      - name: Save cache — 2d-animation-skill
+        if: steps.c2.outputs.cache-hit != 'true' && steps.f2.outputs.ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/skill-repos/2d-animation-skill
+          key: skill-2d-animation-skill-${{ steps.skillver.outputs.r2 }}
+
+      # ---- faisalfaisu/claude-video-skills ----
+      - name: Restore cache — claude-video-skills
+        id: c3
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/skill-repos/claude-video-skills
+          key: skill-claude-video-skills-${{ steps.skillver.outputs.r3 }}
+      - name: Fetch — claude-video-skills
+        id: f3
+        if: steps.c3.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" fetch faisalfaisu/claude-video-skills
+      - name: Save cache — claude-video-skills
+        if: steps.c3.outputs.cache-hit != 'true' && steps.f3.outputs.ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/skill-repos/claude-video-skills
+          key: skill-claude-video-skills-${{ steps.skillver.outputs.r3 }}
+
+      # ---- mromidev/claude-animated-shorts ----
+      - name: Restore cache — claude-animated-shorts
+        id: c4
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/skill-repos/claude-animated-shorts
+          key: skill-claude-animated-shorts-${{ steps.skillver.outputs.r4 }}
+      - name: Fetch — claude-animated-shorts
+        id: f4
+        if: steps.c4.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" fetch mromidev/claude-animated-shorts
+      - name: Save cache — claude-animated-shorts
+        if: steps.c4.outputs.cache-hit != 'true' && steps.f4.outputs.ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/skill-repos/claude-animated-shorts
+          key: skill-claude-animated-shorts-${{ steps.skillver.outputs.r4 }}
+
+      # ---- mr-obito-dev/claude-animation-skills ----
+      - name: Restore cache — claude-animation-skills
+        id: c5
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/skill-repos/claude-animation-skills
+          key: skill-claude-animation-skills-${{ steps.skillver.outputs.r5 }}
+      - name: Fetch — claude-animation-skills
+        id: f5
+        if: steps.c5.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" fetch mr-obito-dev/claude-animation-skills
+      - name: Save cache — claude-animation-skills
+        if: steps.c5.outputs.cache-hit != 'true' && steps.f5.outputs.ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/skill-repos/claude-animation-skills
+          key: skill-claude-animation-skills-${{ steps.skillver.outputs.r5 }}
+
+      - name: Install Skills into Claude
+        # cache থেকে লোকাল কপি — কয়েক সেকেন্ডের কাজ
+        run: bash "$GITHUB_WORKSPACE/scripts/install_skills.sh" link
+
       - name: Start FreeLLMAPI & Inject All Keys
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -242,7 +346,7 @@ jobs:
             [ -f /tmp/freellmapi.log ] && cp /tmp/freellmapi.log ~/.freellmapi/freellmapi.log || true
             FILES=".freellmapi .claude"
             [ -f ~/.claude.json ] && FILES="$FILES .claude.json"
-            tar -czf /tmp/ai-state-backup.tar.gz -C ~/ --exclude='.claude/settings*.json' $FILES
+            tar -czf /tmp/ai-state-backup.tar.gz -C ~/ --exclude='.claude/settings*.json' --exclude='.claude/skills' $FILES
             gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
           fi
 
