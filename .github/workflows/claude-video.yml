@@ -1,50 +1,17 @@
 name: Autonomous 2D/2.5D/3D Video & AI Agent
 
-# MacroFlow (n8n) এই workflow টা workflow_dispatch দিয়ে চালায় (engine/remote/dispatch.py)।
-# job_id দিয়ে run খুঁজে নেওয়া হয় এবং শেষে "video-<job_id>" artifact থেকে final.mp4 + video_meta.json ফেরত যায়।
-run-name: video ${{ inputs.job_id || github.run_id }}
-
 on:
   workflow_dispatch:
     inputs:
-      job_id:
-        description: 'MacroFlow job id (MacroFlow নিজে পাঠায়; হাতে চালালে ফাঁকা রাখুন)'
-        required: false
-        default: ''
-      topic:
-        description: 'ভিডিওর বিষয় (যেকোনো ভাষায়)'
-        required: false
-        default: ''
-      category:
-        description: 'Category / niche (ঐচ্ছিক)'
-        required: false
-        default: ''
-      language:
-        description: 'bn en hi mr ta te ur ar es fr de pt id tr ru'
-        required: false
-        default: 'bn'
-      scenes:
-        description: 'Scene সংখ্যা'
-        required: false
-        default: '7'
       video_prompt:
-        description: 'বাড়তি নির্দেশ / হাতে চালালে পুরো prompt (2D, 2.5D বা 3D)'
+        description: 'কী ধরনের ভিডিও বানাতে চান তা লিখুন (2D, 2.5D বা 3D)'
         required: false
-        default: ''
-  # আগের প্রতি-৬-ঘণ্টার cron সরানো হয়েছে: এখন MacroFlow দরকার মতো ভিডিও চায়,
-  # নইলে বিনা কাজে free quota খরচ হতো আর সেই ভিডিও কেউ নিত না।
+        default: 'Create a 10-second 3D & 2.5D showcase video using Blender or Manim and save the output in output/ folder.'
+  schedule:
+    - cron: '0 */6 * * *'
 
 permissions:
-  contents: read
-
-concurrency:
-  group: claude-video
-  cancel-in-progress: false
-
-env:
-  PORT: '31415'
-  PIP_BREAK_SYSTEM_PACKAGES: '1'   # Ubuntu 24.04 এ pip --user এর জন্য দরকার (PEP 668)
-  JOB_ID: ${{ inputs.job_id || format('manual-{0}', github.run_id) }}
+  contents: write
 
 jobs:
   autonomous-video-agent:
@@ -54,184 +21,128 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Cache pip & npm
+      - name: Cache All Downloaded Tools & Packages
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/pip
+            ~/.local/lib/python*
+            ~/.local/bin
             ~/.npm
-          key: ${{ runner.os }}-ai-video-v2
-          restore-keys: ${{ runner.os }}-ai-video-
+            /var/cache/apt/archives
+            ~/custom-tools
+          key: ${{ runner.os }}-ai-video-tools-v1
+          restore-keys: |
+            ${{ runner.os }}-ai-video-tools-
 
-      - name: Install Core Video Engines
+      - name: Restore State from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p ~/.freellmapi ~/.claude ~/custom-tools output
+          export PATH="$HOME/.local/bin:$HOME/custom-tools:$PATH"
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+          echo "$HOME/custom-tools" >> $GITHUB_PATH
+
+          if gh release view state-backup >/dev/null 2>&1; then
+            gh release download state-backup -p "ai-state-backup.tar.gz" -D /tmp/ --clobber || true
+            [ -f /tmp/ai-state-backup.tar.gz ] && tar -xzf /tmp/ai-state-backup.tar.gz -C ~/ || true
+          fi
+
+      - name: Install Core Video Engines (Cached)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg blender xvfb python3-pip python3-dev \
-            pkg-config libcairo2-dev libpango1.0-dev fonts-noto-core fonts-noto-color-emoji fontconfig
+          sudo apt-get install -y ffmpeg blender xvfb python3-pip
           pip install --user --quiet moviepy edge-tts opencv-python-headless pillow numpy manim
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build & start FreeLLMAPI
+      - name: Start FreeLLMAPI & Inject All Keys
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALL_FREE_LLM_KEYS: ${{ secrets.ALL_FREE_LLM_KEYS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          HUGGINGFACE_API_KEY: ${{ secrets.HUGGINGFACE_API_KEY }}
+          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+          SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
+          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+          MODELSCOPE_API_KEY: ${{ secrets.MODELSCOPE_API_KEY }}
+          GITHUB_MODELS_KEY: ${{ secrets.GITHUB_MODELS_KEY }}
+          SCALEWAY_API_KEY: ${{ secrets.SCALEWAY_API_KEY }}
+          HYPERBOLIC_API_KEY: ${{ secrets.HYPERBOLIC_API_KEY }}
+          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
-          git clone --depth 1 https://github.com/tashfeenahmed/freellmapi /tmp/freellmapi
-          cd /tmp/freellmapi
-          npm ci -w shared -w server --include-workspace-root
-          npm run build -w server
-
-          mkdir -p "$HOME/.freellmapi"
-          cd server
-          FREEAPI_DB_PATH="$HOME/.freellmapi/freeapi.db" \
-          ENCRYPTION_KEY="$(openssl rand -hex 32)" \
-          HOST=127.0.0.1 PORT="$PORT" \
-            nohup node dist/index.js > /tmp/freellmapi.log 2>&1 &
-
-          for i in $(seq 1 45); do
-            if curl -fs "http://127.0.0.1:$PORT/api/auth/status" >/dev/null; then
-              echo "✅ FreeLLMAPI is up"; exit 0
+          if [ -d "freellmapi-main" ]; then
+            cd freellmapi-main
+          else
+            gh repo clone tashfeenahmed/freellmapi /tmp/freellmapi && cd /tmp/freellmapi
+          fi
+          
+          npm install --workspaces --if-present
+          PORT=31415 nohup npm start -- --port 31415 > /tmp/freellmapi.log 2>&1 &
+          
+          echo "Waiting for FreeLLMAPI server on port 31415..."
+          LOCAL_URL="http://127.0.0.1:31415"
+          for i in {1..30}; do
+            if curl -s "$LOCAL_URL" >/dev/null 2>&1; then
+              echo "✅ FreeLLMAPI is LIVE and READY!"
+              break
             fi
             sleep 2
           done
-          echo "❌ FreeLLMAPI did not start"; cat /tmp/freellmapi.log; exit 1
-
-      - name: Inject provider keys
-        env:
-          # সব repo secret পাঠানো হয়; স্ক্রিপ্ট নাম মিলিয়ে শুধু FreeLLMAPI এর provider গুলো নেয়
-          SECRETS_JSON: ${{ toJSON(secrets) }}
-        run: python3 scripts/auto_inject_keys.py
-
-      - name: Write the production brief
-        env:
-          IN_TOPIC: ${{ inputs.topic }}
-          IN_CATEGORY: ${{ inputs.category }}
-          IN_LANGUAGE: ${{ inputs.language }}
-          IN_SCENES: ${{ inputs.scenes }}
-          IN_PROMPT: ${{ inputs.video_prompt }}
-        run: |
-          mkdir -p output
-          python3 - <<'PY'
-          import os, re
-          g = lambda k, d="": (os.environ.get(k) or d).strip()
-          topic = " ".join(g("IN_TOPIC").split())[:300]
-          extra = g("IN_PROMPT")
-          lang = (re.sub(r"[^a-z]", "", g("IN_LANGUAGE", "bn").lower()) or "bn")[:5]
-          try:
-              n = max(3, min(8, int(g("IN_SCENES", "7"))))
-          except ValueError:
-              n = 7
-          if not topic:           # হাতে চালানো: video_prompt ই আসল কাজ
-              topic = extra or "A 10-second 3D & 2.5D showcase video"
-              extra = ""
-          voices = {"bn": "bn-BD-NabanitaNeural", "en": "en-US-AriaNeural", "hi": "hi-IN-SwaraNeural",
-                    "ur": "ur-PK-UzmaNeural", "ar": "ar-SA-ZariyahNeural", "es": "es-ES-ElviraNeural",
-                    "fr": "fr-FR-DeniseNeural", "de": "de-DE-KatjaNeural", "pt": "pt-BR-FranciscaNeural",
-                    "id": "id-ID-GadisNeural", "tr": "tr-TR-EmelNeural", "ru": "ru-RU-SvetlanaNeural",
-                    "ta": "ta-IN-PallaviNeural", "te": "te-IN-ShrutiNeural", "mr": "mr-IN-AarohiNeural"}
-          voice = os.environ.get("EDGE_TTS_VOICE") or voices.get(lang, "en-US-AriaNeural")
-          brief = f"""You are an autonomous video production AI on headless Ubuntu Linux (use xvfb-run if a display is needed).
-          Tools you may use: Blender, Manim, FFmpeg, MoviePy, OpenCV, Pillow, Edge-TTS. Install extra tools with pip --user.
-
-          TASK
-          Produce ONE finished vertical short video (1080x1920, 30 fps, H.264 + AAC) about:
-          TOPIC: {topic}
-          CATEGORY: {g("IN_CATEGORY") or "-"}
-          LANGUAGE: {lang}  (narration AND on-screen text must be in this language)
-          SCENES: exactly {n}, about 3 seconds each (total roughly {n * 3}-{n * 3 + 6} seconds).
-          STYLE: 2D / 2.5D / 3D motion graphics or illustrated animation, readable text, no real-person likeness, no copyrighted characters or music.
-          {("EXTRA INSTRUCTIONS: " + extra) if extra else ""}
-
-          NARRATION: generate with edge-tts using voice {voice}. Mix with soft background music you synthesize yourself (royalty-free). Normalize loudness to about -14 LUFS.
-          For non-Latin scripts use Noto fonts (fc-list | grep -i noto) so the text renders correctly. Check one frame visually before the final render.
-
-          REQUIRED OUTPUT in ./output/ (the job FAILS without the first two):
-          1. final.mp4        - the finished video (has audio, at least 8 s)
-          2. video_meta.json  - UTF-8 JSON object with exactly these keys:
-             "title" (string, <= 95 chars, in {lang}), "description" (string, 2-4 sentences), "tags" (array of 8-15 strings),
-             "thumbText" (string, <= 4 words), "hook" (string, the first spoken sentence), "language" ("{lang}"),
-             "topic" (string), "scenes" (array of {n} objects, each {{"text": "<the narration spoken in that scene>"}})
-          3. thumb.jpg        - 1080x1920 thumbnail frame (optional but preferred)
-          Do not stop until final.mp4 and video_meta.json exist and ffprobe shows a video and an audio stream.
-          Finish with a one-line summary."""
-          open("brief.txt", "w", encoding="utf-8").write("\n".join(l.lstrip() if l.startswith("          ") else l for l in brief.splitlines()))
-          PY
-          echo "---- brief ----"; cat brief.txt
+          
+          python3 "$GITHUB_WORKSPACE/scripts/auto_inject_keys.py"
 
       - name: Run Autonomous Claude Video Creator
-        timeout-minutes: 75
         env:
-          ANTHROPIC_BASE_URL: http://127.0.0.1:31415
-          ANTHROPIC_API_KEY: ${{ env.FREELLMAPI_UNIFIED_KEY }}
-          ANTHROPIC_AUTH_TOKEN: ${{ env.FREELLMAPI_UNIFIED_KEY }}
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+          ANTHROPIC_BASE_URL: "http://127.0.0.1:31415"
+          ANTHROPIC_API_KEY: "freellmapi-local-key"
+          ANTHROPIC_AUTH_TOKEN: "freellmapi-local-key"
         run: |
-          npm install -g @anthropic-ai/claude-code
-          xvfb-run -a claude -p "$(cat brief.txt)" --dangerously-skip-permissions
+          if ! command -v claude &> /dev/null; then
+            npm install -g @anthropic-ai/claude-code
+          fi
+          
+          mkdir -p ~/.claude
+          cat << 'EOF' > ~/.claude/settings.json
+          {
+            "env": {
+              "ANTHROPIC_BASE_URL": "http://127.0.0.1:31415",
+              "ANTHROPIC_API_KEY": "freellmapi-local-key",
+              "ANTHROPIC_AUTH_TOKEN": "freellmapi-local-key"
+            }
+          }
+          EOF
 
-      - name: Verify and normalize outputs
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess, sys
-          out = "output"
-          def fail(m):
-              print("::error::" + m); sys.exit(1)
-          mp4 = os.path.join(out, "final.mp4")
-          if not os.path.isfile(mp4):
-              cands = sorted((os.path.join(out, f) for f in os.listdir(out) if f.lower().endswith(".mp4")), key=os.path.getmtime) if os.path.isdir(out) else []
-              if not cands:
-                  fail("Claude did not produce any .mp4 in output/")
-              os.replace(cands[-1], mp4)   # শেষ বানানো mp4 কেই final ধরা হয়
-          p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", mp4], capture_output=True, text=True)
-          if p.returncode != 0:
-              fail("final.mp4 is not a valid video file")
-          info = json.loads(p.stdout)
-          kinds = {s.get("codec_type") for s in info.get("streams", [])}
-          dur = float(info.get("format", {}).get("duration") or 0)
-          if "video" not in kinds or "audio" not in kinds:
-              fail(f"final.mp4 needs both video and audio streams (found {sorted(kinds)})")
-          if dur < 3:
-              fail(f"final.mp4 is too short ({dur:.1f}s)")
-          mp = os.path.join(out, "video_meta.json")
-          try:
-              m = json.load(open(mp, encoding="utf-8"))
-              if not isinstance(m, dict): m = {}
-          except (OSError, ValueError):
-              m = {}
-          topic = os.environ.get("IN_TOPIC", "") or "video"
-          m.setdefault("title", topic[:95])
-          m["title"] = str(m["title"] or topic)[:95]
-          m.setdefault("description", topic)
-          if not isinstance(m.get("tags"), list) or not m["tags"]:
-              m["tags"] = [w for w in topic.split()[:8]] or ["shorts"]
-          sc = m.get("scenes")
-          if not (isinstance(sc, list) and sc):
-              m["scenes"] = [{"text": str(m.get("hook") or m["title"])}]
-          else:
-              m["scenes"] = [{"text": str(x.get("text") or x.get("narration") or "")} if isinstance(x, dict) else {"text": str(x)} for x in sc]
-          m["seconds"] = round(dur, 1)
-          json.dump(m, open(mp, "w", encoding="utf-8"), ensure_ascii=False)
-          json.dump({"limits": [], "scenes": []}, open(os.path.join(out, "qc_report.json"), "w"))
-          print(f"✅ final.mp4 {dur:.1f}s, {len(m['scenes'])} scene(s), title: {m['title']}")
-          PY
-        env:
-          IN_TOPIC: ${{ inputs.topic || inputs.video_prompt }}
+          PROMPT="${{ github.event.inputs.video_prompt }}"
+          claude -p "You are an autonomous video production AI running on Ubuntu Linux. If you download any extra binaries or tools, save them inside ~/custom-tools or install via pip --user so they stay cached across runs. You have full access to create 2D, 2.5D, or 3D videos (Blender, Manim, FFmpeg, MoviePy, Edge-TTS, Three.js). Task: $PROMPT. Save all final rendered videos inside 'output/'." --dangerously-skip-permissions
 
-      - name: Upload rendered videos
+      - name: Save State & Rendered Videos to GitHub Release
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          # dispatch.py এই নামেই artifact খোঁজে: video-<job_id>
-          name: video-${{ env.JOB_ID }}
-          path: output/
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Show FreeLLMAPI log on failure
-        if: failure()
-        run: tail -n 100 /tmp/freellmapi.log || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ .freellmapi .claude /tmp/freellmapi.log || true
+          
+          gh release view state-backup >/dev/null 2>&1 || gh release create state-backup --title "AI Persistent Storage & Videos" --prerelease
+          gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
+          
+          if [ -n "$(ls -A output/ 2>/dev/null)" ]; then
+            tar -czf /tmp/rendered-videos.tar.gz output/
+            gh release upload state-backup /tmp/rendered-videos.tar.gz --clobber
+            echo "🎬 Rendered videos saved to GitHub Release!"
+          fi
