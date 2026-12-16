@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Rendered video gate: exit 1 and print what is wrong."""
-import argparse, json, os, re, subprocess, sys
+import argparse, colorsys, glob, json, os, re, subprocess, sys, tempfile
 
 V, META = "output/final.mp4", "output/video_meta.json"
 
@@ -8,6 +8,60 @@ V, META = "output/final.mp4", "output/video_meta.json"
 def run(*cmd):
     r = subprocess.run(cmd, capture_output=True, text=True, errors="ignore")
     return r.stdout + r.stderr
+
+
+def clarity_meta(m):
+    """Every scene must say what is shown and which labels are drawn (mf-clarity skill)."""
+    bad = []
+    sc = m.get("scenes") or []
+    no_shows = [i + 1 for i, s in enumerate(sc) if not (isinstance(s.get("shows"), list) and s["shows"])]
+    if no_shows:
+        bad.append("scenes %s have no \"shows\" list (objects on screen)" % no_shows[:8])
+    labelled = [s for s in sc if isinstance(s.get("labels"), list) and len([x for x in s["labels"] if str(x).strip()]) >= 2]
+    if sc and len(labelled) < max(1, int(len(sc) * 0.7)):
+        bad.append("at least 70%% of scenes need 2+ \"labels\" (name every important object); only %d of %d have" % (len(labelled), len(sc)))
+    long_l = [x for s in sc for x in (s.get("labels") or []) if len(str(x).split()) > 5]
+    if long_l:
+        bad.append("labels must be 1-5 words, too long: %r" % long_l[0])
+    too_many = [i + 1 for i, s in enumerate(sc) if len(s.get("shows") or []) > 6]
+    if too_many:
+        bad.append("scenes %s show more than 6 objects: split them, one idea per scene" % too_many[:8])
+    return bad
+
+
+def clarity_frames(path):
+    """Look at sample frames: empty picture, washed-out look, too many colours at once."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return []
+    tmp = tempfile.mkdtemp(prefix="qa_frames_")
+    run("ffmpeg", "-v", "error", "-i", path, "-an", "-vf", "fps=1/3,scale=270:480", os.path.join(tmp, "f_%03d.png"))
+    files = sorted(glob.glob(os.path.join(tmp, "f_*.png")))
+    empty, flat, busy = [], [], []
+    for i, f in enumerate(files):
+        im = Image.open(f).convert("RGB")
+        a = np.asarray(im, dtype=np.float32)
+        stage = a[62:312, 22:248]                        # main picture zone (y 250-1250, x 90-990 at 1080x1920)
+        if stage.mean(axis=2).std() < 5:
+            empty.append(i * 3)
+        if a.mean(axis=2).std() < 18:
+            flat.append(i * 3)
+        hsv = np.array([colorsys.rgb_to_hsv(*(p / 255)) for p in stage.reshape(-1, 3)[::7]])
+        vivid = hsv[(hsv[:, 1] > 0.35) & (hsv[:, 2] > 0.35)]
+        if len(vivid) > 200:
+            hist, _ = np.histogram(vivid[:, 0], bins=12, range=(0, 1))
+            if (hist / len(vivid) > 0.06).sum() >= 9:
+                busy.append(i * 3)
+    bad = []
+    if len(empty) >= 2:
+        bad.append("picture zone is empty/plain around %s s: show the objects, not just text" % empty[:5])
+    if len(flat) >= 2:
+        bad.append("frames look washed out / no contrast around %s s: use a clearer palette" % flat[:5])
+    if len(busy) >= 3:
+        bad.append("too many different colours at once around %s s: use max 5 colours, colour = meaning" % busy[:5])
+    return bad
 
 
 def main():
@@ -29,6 +83,7 @@ def main():
         if len(voices) < need or not all(voices):
             bad.append("need at least %d scenes, each with voice text" % need)
         text = " ".join(voices)
+        bad += clarity_meta(m)
         mode = m.get("mode")
         if mode not in ("2d", "2.5d", "3d"):
             bad.append("video_meta.json: mode must be 2d, 2.5d or 3d")
@@ -58,6 +113,9 @@ def main():
             bad.append("duration %.0fs, must be 35-100s" % dur)
     except (ValueError, KeyError):
         bad.append("ffprobe cannot read final.mp4")
+
+    if os.path.isfile(V):
+        bad += clarity_frames(V)
 
     vol = re.search(r"mean_volume: (-?[\d.]+) dB", run("ffmpeg", "-nostats", "-i", V, "-vn", "-af", "volumedetect", "-f", "null", "-"))
     if not vol or float(vol.group(1)) < -35:

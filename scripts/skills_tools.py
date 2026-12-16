@@ -13,7 +13,7 @@ SKILLS_DIR = os.environ.get("CLAUDE_SKILLS_DIR", os.path.expanduser("~/.claude/s
 # আমাদের নিজের একটাই বাধ্যতামূলক skill। বাইরের skill শুধু visual style এর ধারণা নিতে, সর্বোচ্চ ১টা।
 # (HyperFrames / Edit Kit / footage editing skill গুলো Python render এর সাথে সংঘর্ষ করে, তাই বাদ)
 GROUPS = {"visual-style": ["whiteboard", "stick-figure", "paper-cutout", "crayon-storybook"]}
-BASE = ["mf-explainer"]
+BASE = ["mf-explainer", "mf-clarity"]
 MAX_EXTRA = 1
 
 
@@ -106,8 +106,9 @@ def cmd_check(log, plan_path, extra_min):
     problems = []
 
     plan = [n for n in (read_plan(plan_path, sk) or []) if n in GROUPS["visual-style"]]
-    if "mf-explainer" not in base:
-        problems.append("mf-explainer skill is not installed.")
+    for need in ("mf-explainer", "mf-clarity"):
+        if need not in base:
+            problems.append("%s skill is not installed." % need)
 
     required = base + plan
     unopened = [n for n in required if n not in seen]
