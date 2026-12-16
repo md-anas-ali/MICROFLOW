@@ -25,7 +25,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -98,19 +98,29 @@ jobs:
             gh repo clone tashfeenahmed/freellmapi /tmp/freellmapi && cd /tmp/freellmapi
           fi
           
-          npm install --workspaces --if-present
-          PORT=31415 nohup npm start -- --port 31415 > /tmp/freellmapi.log 2>&1 &
-          
+          npm ci --workspaces --include-workspace-root || npm install --workspaces --include-workspace-root
+          # root এ কোনো "start" script নেই; server কে আগে build করতে হয় (dist/index.js)
+          npm run build -w server
+
+          PORT=31415 HOST=127.0.0.1 nohup npm start -w server > /tmp/freellmapi.log 2>&1 &
+
           echo "Waiting for FreeLLMAPI server on port 31415..."
           LOCAL_URL="http://127.0.0.1:31415"
-          for i in {1..30}; do
-            if curl -s "$LOCAL_URL" >/dev/null 2>&1; then
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -sf "$LOCAL_URL/api/ping" >/dev/null 2>&1; then
               echo "✅ FreeLLMAPI is LIVE and READY!"
+              READY=1
               break
             fi
             sleep 2
           done
-          
+          if [ "$READY" != "1" ]; then
+            echo "❌ FreeLLMAPI did not start. Server log:"
+            cat /tmp/freellmapi.log
+            exit 1
+          fi
+
           python3 "$GITHUB_WORKSPACE/scripts/auto_inject_keys.py"
 
       - name: Run Autonomous Claude Video Creator
