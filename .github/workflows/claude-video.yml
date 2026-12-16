@@ -1,14 +1,28 @@
 name: Autonomous 2D/2.5D/3D Video & AI Agent
 
+run-name: video ${{ inputs.job_id }}
+
 on:
   workflow_dispatch:
     inputs:
       video_prompt:
-        description: 'কী ধরনের ভিডিও বানাতে চান তা লিখুন (2D, 2.5D বা 3D)'
         required: false
-        default: 'Create a 10-second 3D & 2.5D showcase video using Blender or Manim and save the output in output/ folder.'
-  schedule:
-    - cron: '0 */6 * * *'
+        default: ''
+      job_id:
+        required: false
+        default: 'manual'
+      topic:
+        required: false
+        default: ''
+      category:
+        required: false
+        default: ''
+      scenes:
+        required: false
+        default: '7'
+      language:
+        required: false
+        default: 'bn'
 
 permissions:
   contents: write
@@ -130,8 +144,11 @@ jobs:
           ANTHROPIC_BASE_URL: "http://127.0.0.1:31415"
           ANTHROPIC_API_KEY: ${{ env.FREELLMAPI_UNIFIED_KEY }}
           ANTHROPIC_AUTH_TOKEN: ${{ env.FREELLMAPI_UNIFIED_KEY }}
-          # schedule run এ input থাকে না, তাই এখানেই default দেওয়া
-          PROMPT: ${{ github.event.inputs.video_prompt || 'Create a 10-second 3D & 2.5D showcase video using Blender or Manim and save the output in output/ folder.' }}
+          TOPIC: ${{ inputs.topic }}
+          CATEGORY: ${{ inputs.category }}
+          SCENES: ${{ inputs.scenes }}
+          LANGUAGE: ${{ inputs.language }}
+          EXTRA: ${{ inputs.video_prompt }}
         run: |
           if ! command -v claude &> /dev/null; then
             npm install -g @anthropic-ai/claude-code
@@ -153,20 +170,48 @@ jobs:
             exit 1
           fi
 
-          claude -p "You are an autonomous video production AI running on Ubuntu Linux. If you download any extra binaries or tools, save them inside ~/custom-tools or install via pip --user so they stay cached across runs. You have full access to create 2D, 2.5D, or 3D videos (Blender, Manim, FFmpeg, MoviePy, Edge-TTS, Three.js). Task: $PROMPT. Save all final rendered videos inside 'output/'." --dangerously-skip-permissions
+          cat > /tmp/task.txt <<PROMPT_END
+          You are an autonomous video production AI on Ubuntu. Save extra tools in ~/custom-tools or with pip --user.
+          Make ONE vertical 1080x1920 storytelling Short (2D/2.5D/3D: Blender, Manim, FFmpeg, MoviePy, Three.js).
+          Topic: $TOPIC
+          Category: $CATEGORY
+          Narration and on-screen text language code: $LANGUAGE (use edge-tts). Scenes: $SCENES. Length 30-60 seconds.
+          Extra instructions: $EXTRA
+
+          Required files:
+          1. output/final.mp4 - H.264 video with AAC audio and burned-in captions.
+          2. output/thumb_src.jpg - a clear frame for the thumbnail.
+          3. output/video_meta.json - UTF-8 JSON with: title, topic, hook, description, thumbText (strings),
+             tags (array of strings), scenes (array of {"voice": "narration text"}).
+          PROMPT_END
+          claude -p "$(cat /tmp/task.txt)" --dangerously-skip-permissions
 
       - name: Verify Rendered Video
         run: |
-          FOUND=0
-          while IFS= read -r -d '' f; do
-            D=$(ffprobe -v error -select_streams v:0 -show_entries format=duration -of csv=p=0 "$f" || true)
-            echo "$f duration=${D:-invalid}"
-            if awk -v d="$D" 'BEGIN{exit !(d+0>0)}'; then FOUND=1; fi
-          done < <(find output -name '*.mp4' -print0)
-          if [ "$FOUND" != "1" ]; then
-            echo "::error::output/ ফোল্ডারে কোনো সঠিক mp4 ভিডিও নেই"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          v = 'output/final.mp4'
+          if not os.path.isfile(v):
+              sys.exit('output/final.mp4 missing')
+          codecs = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', v],
+                                  capture_output=True, text=True).stdout.split()
+          if 'h264' not in codecs or 'aac' not in codecs:
+              sys.exit('final.mp4 needs h264 + aac, got %s' % codecs)
+          m = json.load(open('output/video_meta.json', encoding='utf-8'))
+          if not m.get('title') or not isinstance(m.get('scenes'), list) or not m['scenes']:
+              sys.exit('video_meta.json needs title and scenes')
+          PY
+
+      - name: Upload Video For MacroFlow
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ inputs.job_id }}
+          path: |
+            output/final.mp4
+            output/video_meta.json
+            output/thumb_src.jpg
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Save State & Rendered Videos to GitHub Release
         if: always()
