@@ -319,9 +319,11 @@ jobs:
 
           LOG=work/claude_run.jsonl
           run_claude() {
-            timeout 28m claude -p "$1" --dangerously-skip-permissions --verbose --output-format stream-json >> "$LOG" || true
+            timeout 24m claude -p "$1" --dangerously-skip-permissions --verbose --output-format stream-json >> "$LOG" || true
           }
           check() {
+            # codec / mode / loudness slips are repaired by code, not left to the model
+            python3 "$GITHUB_WORKSPACE/scripts/finalize.py" || true
             python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" check "$LOG" > work/skills_check.txt
             a=$?
             python3 "$GITHUB_WORKSPACE/scripts/video_qa.py" --scenes "$SCENES" --language "$LANGUAGE" --mode "$MODE" > work/qa.txt 2>&1
@@ -334,11 +336,12 @@ jobs:
           for try in 1 2; do
             if check; then break; fi
             echo "---- check failed, retry $try ----"
-            run_claude "$(echo 'Your previous work failed these checks. Fix the existing files and render again:'; cat work/skills_check.txt work/qa.txt /tmp/task.txt)"
+            run_claude "$(echo 'Your previous run ended before passing these checks. Do NOT start over: keep work/ and output/ files, change only what is listed, then re-render. You have 20 minutes, so render with ffmpeg -preset veryfast and finish with output/final.mp4 in place. Hints: narration must be 100-150 words in total; every scene needs visible motion each second (moving objects, not only a zoom); no black or empty frames; video_meta.json "mode" must be exactly 2d, 2.5d or 3d.'; cat work/skills_check.txt work/qa.txt /tmp/task.txt)"
           done
           check || true
 
       - name: Verify Rendered Video
+        id: verify
         env:
           SCENES: ${{ inputs.scenes }}
           LANGUAGE: ${{ inputs.language }}
@@ -346,6 +349,8 @@ jobs:
         run: python3 scripts/video_qa.py --scenes "$SCENES" --language "$LANGUAGE" --mode "$MODE"
 
       - name: Upload Video For MacroFlow
+        # QA fail হলেও video/qa রিপোর্ট হারাবে না, যাতে দেখে সিদ্ধান্ত নেওয়া যায়
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: video-${{ inputs.job_id }}
@@ -356,7 +361,7 @@ jobs:
             work/render.py
             work/qa.txt
             work/skills_check.txt
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 3
 
       - name: Save State & Rendered Videos to GitHub Release
