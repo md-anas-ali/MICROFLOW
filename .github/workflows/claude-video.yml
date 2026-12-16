@@ -27,6 +27,11 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Cache All Downloaded Tools & Packages
         uses: actions/cache@v4
         with:
@@ -35,7 +40,6 @@ jobs:
             ~/.local/lib/python*
             ~/.local/bin
             ~/.npm
-            /var/cache/apt/archives
             ~/custom-tools
           key: ${{ runner.os }}-ai-video-tools-v1
           restore-keys: |
@@ -58,8 +62,10 @@ jobs:
       - name: Install Core Video Engines (Cached)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg blender xvfb python3-pip
-          pip install --user --quiet moviepy edge-tts opencv-python-headless pillow numpy manim
+          sudo apt-get install -y ffmpeg blender xvfb pkg-config python3-dev \
+            libcairo2-dev libpango1.0-dev
+          python -m pip install --upgrade pip
+          python -m pip install --user --quiet moviepy edge-tts opencv-python-headless pillow numpy manim
 
       - name: Start FreeLLMAPI & Inject All Keys
         env:
@@ -136,7 +142,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ .freellmapi .claude /tmp/freellmapi.log || true
+          mkdir -p ~/.freellmapi ~/.claude
+          [ -f /tmp/freellmapi.log ] && cp /tmp/freellmapi.log ~/.freellmapi/freellmapi.log || true
+          tar -czf /tmp/ai-state-backup.tar.gz -C ~/ .freellmapi .claude
           
           gh release view state-backup >/dev/null 2>&1 || gh release create state-backup --title "AI Persistent Storage & Videos" --prerelease
           gh release upload state-backup /tmp/ai-state-backup.tar.gz --clobber
