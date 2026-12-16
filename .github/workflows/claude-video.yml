@@ -30,7 +30,7 @@ permissions:
 jobs:
   autonomous-video-agent:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout Repository
@@ -245,7 +245,7 @@ jobs:
 
       - name: Run Autonomous Claude Video Creator
         continue-on-error: true
-        timeout-minutes: 60
+        timeout-minutes: 90
         env:
           ANTHROPIC_BASE_URL: "http://127.0.0.1:31415"
           ANTHROPIC_API_KEY: ${{ env.FREELLMAPI_UNIFIED_KEY }}
@@ -255,6 +255,7 @@ jobs:
           SCENES: ${{ inputs.scenes }}
           LANGUAGE: ${{ inputs.language }}
           EXTRA: ${{ inputs.video_prompt }}
+          EXTRA_MIN: '4'
         run: |
           if ! command -v claude &> /dev/null; then
             npm install -g @anthropic-ai/claude-code
@@ -304,7 +305,39 @@ jobs:
           Draw the real topic object (fish, truck, pulley...) in a flat cartoon style with dark outlines.
           Keep headings and items under 4 words. Use only facts and numbers you are sure of.
           PROMPT_END
-          claude -p "$(cat /tmp/task.txt)" --dangerously-skip-permissions
+
+          # ---- সব skills কে ব্যবহার করতে বাধ্য করা ----
+          python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" index /tmp/skills_index.md
+          cat > /tmp/skills_rules.txt <<RULES_END
+          MANDATORY SKILL RULES. An automatic checker reads your tool calls; if you skip any step the run is rejected and you must redo it.
+          1. FIRST open /tmp/skills_index.md. It lists ALL installed skills (description + file path).
+          2. Think about THIS video (topic, category, visual style, the scene types you will use: character/object/number/compare/steps/path).
+             Write work/skills_plan.json = [{"skill":"name","why":"why it fits this video"}] with $EXTRA_MIN to 10 skills that really fit,
+             including at least one visual-style skill (e.g. whiteboard, stick-figure, crayon-storybook, paper-cutout, anime-cel, pixel-art, vox-explainer).
+             Number scenes may fit graph/animated-chart, path scenes map-route, steps scenes minimalistic-graphics, and so on. Pick by fit, not by random.
+          3. OPEN (cat) the full SKILL.md of EVERY skill in your plan AND of EVERY always-required skill listed in the index. All of them, no exceptions.
+          4. Combine all of them in this ONE video: work/render.py must really apply their techniques (style, motion, sound, captions, QA checks).
+             Do not just mention them. Skills beat the generic layout below when they conflict; output/video_meta.json is still required.
+          5. At the end write work/skills_used.json as [{"skill":"name","applied":"what exactly you used"}].
+          RULES_END
+
+          LOG=work/claude_run.jsonl
+          run_claude() {
+            claude -p "$1" --dangerously-skip-permissions --verbose --output-format stream-json | tee -a "$LOG" > /dev/null || true
+          }
+
+          run_claude "$(cat /tmp/skills_rules.txt /tmp/task.txt)"
+
+          # plan না লিখলে বা required কোনো skill না খুললে — কী বাকি আছে জানিয়ে ফেরত পাঠানো হয় (সর্বোচ্চ ২ বার)
+          for try in 1 2; do
+            if python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" check "$LOG" --extra-min "$EXTRA_MIN" > /tmp/skills_check.txt; then
+              cat /tmp/skills_check.txt; break
+            fi
+            echo "---- skills check failed, retry $try ----"; cat /tmp/skills_check.txt
+            run_claude "$(cat /tmp/skills_check.txt /tmp/skills_rules.txt /tmp/task.txt)"
+          done
+          python3 "$GITHUB_WORKSPACE/scripts/skills_tools.py" check "$LOG" --extra-min "$EXTRA_MIN" | tee /tmp/skills_final.txt || true
+          cp /tmp/skills_final.txt work/skills_check.txt
 
       - name: Verify Rendered Video
         run: |
@@ -331,6 +364,9 @@ jobs:
             output/video_meta.json
             output/thumb_src.jpg
             work/render.py
+            work/skills_used.json
+            work/skills_plan.json
+            work/skills_check.txt
           if-no-files-found: error
           retention-days: 3
 
