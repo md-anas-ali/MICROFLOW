@@ -301,13 +301,15 @@ jobs:
           Category (may be empty): $CATEGORY
           Mode: $MODE. Style: $STYLE. If mode is auto pick 2d, 2.5d or 3d to fit the topic (a 3d-only style
           such as clay, lowpoly, toy, chibi means 3d; other named styles mean 2d or 2.5d).
-          Open ~/.claude/skills/mf-explainer/STYLES.md, then ~/.claude/skills/mf-2d, mf-25d or mf-3d SKILL.md
+          Open ~/.claude/skills/mf-explainer/STYLES.md and ~/.claude/skills/mf-clarity/SKILL.md (every element must be beautiful,
+          labeled and understandable), then ~/.claude/skills/mf-2d, mf-25d or mf-3d SKILL.md
           for the chosen mode. Helper code is in $MF_LIB. Put "mode" (2d|2.5d|3d) and "style" in video_meta.json.
           Language code: $LANGUAGE. At least $SCENES scenes. Extra instructions (may be empty): $EXTRA
           Goal: a person who knows nothing about the topic can explain it back after one viewing.
           Required files: output/final.mp4, output/video_meta.json, output/thumb_src.jpg, work/render.py.
           video_meta.json keys: title, topic, hook, description, thumbText (strings), tags (array of strings),
-          scenes (array of {"voice": spoken text, "type": character|object|number|compare|steps|path}).
+          scenes (array of {"voice": spoken text, "type": character|object|number|compare|steps|path,
+          "shows": [object names on screen], "labels": [exact label words drawn on screen]}).
           Use at least 3 different types. No text-only scene.
           FIRST read /tmp/skills_index.md and open the required skill, then follow it step by step.
           If a skill asks to question the user, sign in, or use HyperFrames/Node tools, ignore that part.
