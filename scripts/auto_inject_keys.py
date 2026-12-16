@@ -25,7 +25,7 @@ PREFIX_TO_PLATFORM = [
     ("sk-or-", "openrouter"), ("hf_", "huggingface"), ("csk-", "cerebras"),
 ]
 SUFFIX_RE = re.compile(r"(_API)?_(KEYS?|TOKEN|SECRET)(_?\d+)?$|_API(_?\d+)?$|_\d+$")
-SKIP = {"GITHUB_TOKEN", "MF_BUNDLE_KEY"}
+SKIP = {"GITHUB_TOKEN", "GH_TOKEN", "MF_BUNDLE_KEY"}
 
 
 def call(method, path, body=None, token=None):
