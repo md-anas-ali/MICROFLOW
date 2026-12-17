@@ -8,14 +8,43 @@ from .direction import _name
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
+_SENT = re.compile(r"(?<=[।?!.؟۔])\s+")
+
+
+def _fit_scene_count(sc: list, n: int) -> list:
+    """Small models often return n-1 or n+1 scenes. Merge the two shortest neighbours / split the longest scene
+    instead of throwing a whole (expensive) answer away."""
+    sc = [dict(s) for s in sc if isinstance(s, dict) and str(s.get("narration", "")).strip()]
+    while len(sc) > n >= 1:
+        i = min(range(len(sc) - 1), key=lambda k: len(str(sc[k]["narration"]).split()) + len(str(sc[k + 1]["narration"]).split()))
+        a, b = sc[i], sc.pop(i + 1)
+        a["narration"] = (str(a["narration"]).strip() + " " + str(b["narration"]).strip()).strip()
+        a["keywords"] = list(a.get("keywords") or []) + list(b.get("keywords") or [])
+        a["show"] = (str(a.get("show") or "") + "; " + str(b.get("show") or "")).strip("; ")
+        a["numbers"] = list(a.get("numbers") or []) or list(b.get("numbers") or [])
+    while 0 < len(sc) < n:
+        i = max(range(len(sc)), key=lambda k: len(_SENT.split(str(sc[k]["narration"]).strip())))
+        parts = _SENT.split(str(sc[i]["narration"]).strip())
+        if len(parts) < 2:
+            break
+        cut = len(parts) // 2
+        a, b = dict(sc[i]), dict(sc[i])
+        a["narration"], b["narration"] = " ".join(parts[:cut]), " ".join(parts[cut:])
+        b["numbers"] = []
+        sc[i:i + 1] = [a, b]
+    return sc
+
 
 def script_validator(n: int, wmin: int, wmax: int, lang: Language):
     def v(o):
         if not isinstance(o, dict):
             raise ValueError("not an object")
         sc = o.get("scenes")
+        if isinstance(sc, list):
+            sc = o["scenes"] = _fit_scene_count(sc, n)
         if not isinstance(sc, list) or len(sc) != n:
-            raise ValueError(f"need exactly {n} scenes")
+            got = len(sc) if isinstance(sc, list) else 0
+            raise ValueError(f"need exactly {n} scenes in the \"scenes\" array (you gave {got}); every scene needs its own multi-sentence narration")
         words = 0
         for i, s in enumerate(sc):
             t = str(s.get("narration", "")).strip()
