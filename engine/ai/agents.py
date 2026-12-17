@@ -32,7 +32,7 @@ class ScriptWriter(Agent):
 
     def write(self, topic, research, n, wmin, wmax, style, lessons):
         return self.ask("script", prompts.script(topic, research, n, wmin, wmax, style, self.lang, lessons),
-                        validate=validators.script_validator(n, wmin, wmax, self.lang), max_attempts=12, max_tokens=4200, repair_rounds=2)
+                        validate=validators.script_validator(n, wmin, wmax, self.lang), max_attempts=12, max_tokens=4200, repair_rounds=2, timeout=100)
 
 
 class SceneDirector(Agent):
