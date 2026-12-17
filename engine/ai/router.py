@@ -1,6 +1,10 @@
 """Free Model Finder + Provider Finder + Controller (one reusable instance for every AI step).
 
-SIX CLOUD TIERS first, in this fixed order (a tier is skipped when it has no key or its limit is used up):
+TIER 0 (when reachable): the central FreeLLMAPI gateway (engine/config.py, default http://localhost:8000/v1). One OpenAI-compatible
+endpoint that already aggregates the free providers. It is probed once per run; when it is down the tiers below work as before,
+when ENGINE_GATEWAY_FALLBACK=0 they are never contacted at all.
+
+SIX CLOUD TIERS next, in this fixed order (a tier is skipped when it has no key or its limit is used up):
   1 Google Gemini    gemini-2.5-flash, gemini-2.5-flash-lite
   2 Groq             llama-3.3-70b-versatile, qwen/qwen3-32b
   3 Cerebras         llama-3.3-70b, qwen-3-32b
@@ -35,9 +39,11 @@ import time
 import urllib.error
 from typing import Callable
 
+from .. import config
 from ..core import (PipelineError, add_secret, env, env_int, has_usable_key, http_json, key_wait, log, parse_json_loose,
                      redact, split_keys, with_keys)
 
+GATEWAY = "freellmapi"
 CLOUD_TIERS = ["google", "groq", "cerebras", "mistral", "openrouter", "cloudflare"]
 # the four extra providers only run when you NAME them in ENGINE_BACKUP_PROVIDERS (they are not part of the six tiers)
 PROVIDER_ORDER = CLOUD_TIERS + ["sambanova", "together", "huggingface", "deepinfra"]
@@ -93,6 +99,8 @@ class Cand:
 
     @property
     def tier(self) -> int:
+        if self.provider == GATEWAY:
+            return 0
         return LOCAL_TIER if self.runner else TIER.get(self.provider, 99)
 
 
@@ -104,6 +112,7 @@ class Finder:
         self.cache: dict[str, list[Cand]] = {}
         self.discover_retry: dict[str, float] = {}  # provider -> earliest time to retry a failed discovery
         self.bad_streak: dict[str, int] = {}      # model -> consecutive answers that failed validation
+        self.gw_alive: bool | None = None         # None = not probed yet
         self.calls = 0
         self.max_calls = env_int("ENGINE_MAX_AI_CALLS", 300)
         self.usage: dict[str, int] = {}
@@ -273,12 +282,47 @@ class Finder:
             return False
         return has_usable_key(KEY_ENV[c.provider], c.model)
 
+    # --------------------------------------------------------------- gateway
+    def gateway_ok(self) -> bool:
+        """Probe the central gateway ONCE per run (3 s). A reachable gateway answering 401 still counts as reachable:
+        the call itself then blocks it with a clear log line."""
+        if not config.gateway_enabled():
+            return False
+        if self.gw_alive is None:
+            try:
+                http_json(config.gateway_base() + "/models", headers={"Authorization": "Bearer " + config.gateway_key()}, timeout=3)
+                self.gw_alive = True
+            except urllib.error.HTTPError:
+                self.gw_alive = True
+            except Exception as e:  # noqa: BLE001 - connection refused / timeout: the gateway is simply not running here
+                self.gw_alive = False
+                log("finder", f"tier 0 FreeLLMAPI gateway not reachable at {config.gateway_base()} ({type(e).__name__}); using the direct provider tiers")
+            if self.gw_alive:
+                add_secret(config.gateway_key())
+                log("finder", f"tier 0 FreeLLMAPI gateway is live at {config.gateway_base()} (model '{config.gateway_model()}')")
+        return bool(self.gw_alive)
+
+    def _gateway_cand(self, skip=()) -> Cand | None:
+        if not self.gateway_ok():
+            return None
+        c = Cand(GATEWAY, config.gateway_model(), "central-gateway(free-tier aggregator)", vision=True, url=config.gateway_base())
+        # the gateway rotates its own free models behind one id, so a bad answer may be retried (bounded) before the direct tiers run
+        if list(skip).count(c.key) >= max(1, env_int("ENGINE_GATEWAY_RETRIES", 3)) or c.key in self.blocked_model or self.cooldown.get(c.key, 0) > time.time():
+            return None
+        return c
+
     def queue(self, need_vision=False, runner_ok=False, skip=(), full=False) -> list[Cand]:
         """Candidates for the next attempt: the models of the FIRST cloud tier that still has an untried usable model
         (discovery of later tiers is lazy, so a healthy tier 1 costs no extra HTTP calls). `full=True` lists every tier.
         The local last-resort model comes after all cloud tiers and only when the caller allows it."""
         q: list[Cand] = []
-        for p in self.providers:
+        gw = self._gateway_cand(skip)
+        if gw:
+            q.append(gw)
+            if not full:
+                return q
+        gateway_only = bool(self.gw_alive) and not config.gateway_fallback()
+        for p in ([] if gateway_only else self.providers):
             if p in self.blocked_provider or not has_usable_key(KEY_ENV[p]):
                 continue
             cands = [c for c in self.discover(p) if c.key not in skip and self._usable(c, need_vision)]
@@ -309,7 +353,16 @@ class Finder:
     # ----------------------------------------------------------------- call
     def _call(self, c: Cand, system: str, user: str, images: list[bytes] | None, json_mode: bool, max_tokens: int, timeout: int, thinking: int | None = None):
         eff = max(1, min(timeout, self.call_cap))
-        if c.provider == "google":
+        if c.provider == GATEWAY:
+            utext = user
+            content = utext if not images else [{"type": "text", "text": utext}] + [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b).decode()}} for b in images]
+            body = {"model": c.model, "temperature": 0.7, "max_tokens": max_tokens,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
+            d = http_json(c.url.rstrip("/") + "/chat/completions", method="POST", body=body, timeout=eff, total_timeout=eff,
+                          headers={"Authorization": "Bearer " + config.gateway_key(), "X-Title": "microflow-engine"})
+            txt = _text_of(d["choices"][0]["message"].get("content"))
+        elif c.provider == "google":
             parts = [{"text": user}] + [{"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(b).decode()}} for b in (images or [])]
             gen = {"temperature": 0.7, "maxOutputTokens": max_tokens, **({"responseMimeType": "application/json"} if json_mode else {})}
             budget = thinking if thinking is not None else env_int("ENGINE_GEMINI_THINKING", 0)   # 0 = thinking off; the 3D code task asks for a budget
@@ -445,7 +498,7 @@ class Finder:
 
     def _penalize(self, c: Cand, code: int, err: urllib.error.HTTPError | None = None):
         if code in (401, 403):
-            if c.runner:
+            if c.runner or c.provider == GATEWAY:
                 self.blocked_model.add(c.key)
             # cloud providers: every key was tried and the rejected ones are dropped by the key pool;
             # queue() skips the provider once no usable key is left, so nothing to block here

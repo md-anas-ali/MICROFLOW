@@ -58,3 +58,14 @@ Release files of a public repository are public. Switch off with `ENGINE_EVOLVE=
 ## Main knobs
 
 `ENGINE_SCENES`, `ENGINE_STYLE` (tech/nature/data/story), `ENGINE_RENDER_MIN`, `ENGINE_FIX_ROUNDS`, `ENGINE_LOCAL_MODELS`, `ENGINE_BRAND`, `ENGINE_DRAFT`.
+
+## FreeLLMAPI hybrid factory (claude-video.yml)
+
+`.github/workflows/claude-video.yml` runs the whole factory on a headless runner: FreeLLMAPI gateway on `:8000` ->
+`scripts/trend_researcher.py` (browser-use, writes `researched_topic.json`) -> `python -m engine --topic-file researched_topic.json`
+-> `scripts/finalize.py` -> GitHub Release. The previous Claude-Code-agent workflow is in `docs/legacy/claude-video-agent.yml.bak`.
+
+- **LLM routing**: `engine/config.py` + tier 0 of `engine/ai/router.py` (`FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `ENGINE_GATEWAY_FALLBACK`).
+- **Visuals** (`engine/visual/`): each scene goes to `blender`, `manim`, `remotion` or `cinematic` (ComfyUI -> Pollinations -> Ken Burns). `ENGINE_VISUALS=blender` restores the old all-Blender behaviour.
+- **Voice** (`engine/audio/voice.py`): Gemini TTS first, edge-tts fallback (`ENGINE_TTS_ORDER`).
+- Optional secrets: `COMFYUI_URL` (GPU endpoint), `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`.
