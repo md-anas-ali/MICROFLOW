@@ -162,6 +162,8 @@ jobs:
           # the gateway is the ONLY LLM route: no provider keys are handed to the engine (Gemini key is for TTS only)
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ENGINE_GATEWAY_FALLBACK: '0'
+          ENGINE_LOCAL_MODELS: '0'          # no local Qwen download: FreeLLMAPI is the only LLM route
+          ENGINE_GATEWAY_RETRIES: '8'       # the gateway benches a stalled model itself, so retrying it reaches a healthy one
           ENGINE_TOPIC: ${{ inputs.topic }}
           ENGINE_CATEGORY: ${{ inputs.category }}
           ENGINE_LANGUAGE: ${{ inputs.language }}
