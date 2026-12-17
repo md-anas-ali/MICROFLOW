@@ -39,7 +39,7 @@ _HELLO_EN = ("hello", "hi ", "welcome", "in this video", "today we")
 LANGUAGES = {x.code: x for x in (
     Language("bn", "Bangla", "bn-BD-PradeepNeural", "[\u0980-\u09FF]", "০১২৩৪৫৬৭৮৯", True,
              banned_openers=("হ্যালো", "আসসালামু", "নমস্কার", "আজকের ভিডিও", "আজ আমরা", "বন্ধুরা")),
-    Language("en", "English", "en-US-AndrewNeural", LATIN, banned_openers=_HELLO_EN),
+    Language("en", "English", "en-US-ChristopherNeural", LATIN, banned_openers=_HELLO_EN),
     Language("hi", "Hindi", "hi-IN-MadhurNeural", DEVA, indian_grouping=True, banned_openers=("नमस्ते", "हैलो", "आज के वीडियो", "आज हम", "दोस्तों")),
     Language("mr", "Marathi", "mr-IN-ManoharNeural", DEVA, "०१२३४५६७८९", True),
     Language("ta", "Tamil", "ta-IN-ValluvarNeural", "[\u0B80-\u0BFF]", indian_grouping=True),

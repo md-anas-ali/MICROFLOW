@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import traceback
@@ -20,6 +21,7 @@ DEFAULTS = {"ENGINE_AI_BUDGET_MIN": "55", "ENGINE_CALL_TIMEOUT": "100", "ENGINE_
 def parse(argv=None):
     ap = argparse.ArgumentParser(prog="engine", description="MicroFlow Universal AI Video Engine")
     ap.add_argument("--topic", default=env("ENGINE_TOPIC"))
+    ap.add_argument("--topic-file", default=env("ENGINE_TOPIC_FILE"), help="researched_topic.json from scripts/trend_researcher.py (used when --topic is empty)")
     ap.add_argument("--category", default=env("ENGINE_CATEGORY"))
     ap.add_argument("--language", default=env("ENGINE_LANGUAGE", languages.DEFAULT), help=", ".join(languages.LANGUAGES))
     ap.add_argument("--scenes", type=int, default=env_int("ENGINE_SCENES", 7))
@@ -30,6 +32,16 @@ def parse(argv=None):
 
 def main(argv=None) -> int:
     ap, options = parse(argv)
+    options.seed = None
+    if not options.topic.strip() and options.topic_file:
+        try:
+            data = json.loads(Path(options.topic_file).read_text(encoding="utf-8"))
+            options.topic = str(data["topic"]).strip()
+            options.category = options.category or str(data.get("category", ""))
+            options.seed = {"angle": data.get("angle", ""), "facts": data.get("facts", []), "avoid": data.get("avoid", []), "method": data.get("method", "file")}
+            log("topic", f"researched topic loaded from {options.topic_file}: {options.topic[:90]}")
+        except (OSError, ValueError, KeyError) as e:
+            ap.error(f"--topic-file {options.topic_file} is not usable ({type(e).__name__}: {e})")
     if not options.topic.strip():
         ap.error("--topic (or ENGINE_TOPIC) is required")
     if not 1 <= options.scenes <= 12:

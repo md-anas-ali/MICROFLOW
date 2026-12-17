@@ -1,7 +1,8 @@
 """The Universal Engine: one pipeline for every kind of video.
 
   restore memory + assets -> classify look (tech | nature | data | story) -> research -> script -> narration (word timings)
-  -> CC0 assets -> shared 3D world -> per scene: direct -> write Blender code -> probe -> pixel + vision QC -> fix
+  -> VISUAL ROUTING: every scene gets the best generator (blender | manim | remotion | cinematic, see engine/visual)
+  -> CC0 assets -> shared 3D world -> per scene: direct -> [blender: write code -> probe -> pixel + vision QC -> fix]
   -> render -> sound -> compose (callouts, subtitles) -> master -> AI-designed thumbnail -> learn -> publish to Releases
 """
 from __future__ import annotations
@@ -27,6 +28,7 @@ from .evolution.releases import ReleaseStore
 from .quality import checks
 from .render import code_lab, overlay
 from .story import direction, prompts, styles, validators
+from .visual import dispatch as visual_dispatch
 
 BLENDER_SCENE = Path(__file__).resolve().parent / "render" / "blender_scene.py"
 GL_HINTS = ("opengl", "gpu", "egl", "glx", "eevee", "context", "libgl", "display", "failed to create", "gpu_")
@@ -54,6 +56,12 @@ class UniversalEngine:
         self.style, self.assets, self.pal, self.hints = "tech", {}, {}, {"hdri": [], "models": []}
         self.directives, self.code, self.scores, self.screen_path, self.source, self.fixlog = {}, {}, {}, {}, {}, {}
         self.credits: list[str] = []
+        self.gen: dict[int, str] = {}                 # scene -> blender | manim | remotion | cinematic
+        self.suppress_subs: set[int] = set()          # scenes whose generator draws its own word-timed subtitles
+        aw = env_int("ENGINE_ALT_W", 720) // 2 * 2
+        self.alt = {"w": aw, "h": aw * 16 // 9 // 2 * 2, "fps": max(6, min(30, env_int("ENGINE_ALT_FPS", 24)))}
+        self.studio = visual_dispatch.VisualStudio(router, self.report, self.lang, work, options.topic)
+        voice.reset()
 
         self.memory_path = work / "memory" / "engine-memory.json"
         self.store = ReleaseStore(work)
@@ -100,7 +108,7 @@ class UniversalEngine:
 
     def overlay_program(self, i: int) -> dict:
         d = self.directives[i]
-        return {"lang": self.lang.code, "callouts": d["callouts"], "counters": d["counters"], "subs": voice.subtitle_chunks(self.voices[i]["lines"]),
+        return {"lang": self.lang.code, "callouts": d["callouts"], "counters": d["counters"], "subs": [] if i in self.suppress_subs else voice.subtitle_chunks(self.voices[i]["lines"]),
                 "keywords": self.script["scenes"][i]["keywords"], "palette": self.pal, "brand": env("ENGINE_BRAND"), "screen_path": self.screen_path.get(i, {})}
 
     def probe_times(self, i: int) -> list[float]:
@@ -150,6 +158,10 @@ class UniversalEngine:
     def gather_assets(self) -> None:
         """Poly Haven (CC0) HDRI, PBR textures and models; every miss degrades to a procedural equivalent."""
         st, found = styles.STYLES[self.style], {"hdri": None, "textures": {}, "models": {}}
+        if "blender" not in self.gen.values():
+            self.assets = found
+            self.report["assets"] = {"external_cc0": [], "hdri": False, "textures": [], "models": [], "skipped": "no Blender scene in this video"}
+            return
         if truthy("ENGINE_POLYHAVEN", True):
             hdri = self.polyhaven.hdri(self.hints["hdri"] + st["hdri"]["queries"], st["hdri"]["key"])
             found["hdri"] = str(hdri) if hdri else None
@@ -166,11 +178,17 @@ class UniversalEngine:
             self.report["limits"].append("no Poly Haven HDRI reachable: procedural world used")
 
     def write_script(self) -> None:
-        try:
-            self.research = self.writer.research(self.o.topic)
-        except PipelineError as e:
-            self.report["limits"].append("research skipped: " + str(e)[:140])
-            self.research = {"angle": self.o.topic, "facts": []}
+        seed = getattr(self.o, "seed", None) or {}
+        if len([f for f in seed.get("facts", []) if isinstance(f, dict) and f.get("claim")]) >= 3:
+            # researched_topic.json (scripts/trend_researcher.py) already carries web-sourced facts: no second research call
+            self.research = {"angle": seed.get("angle") or self.o.topic, "facts": seed["facts"], "avoid": seed.get("avoid", [])}
+            self.report["stages"]["research"] = "trend_researcher:" + str(seed.get("method", "file"))
+        else:
+            try:
+                self.research = self.writer.research(self.o.topic)
+            except PipelineError as e:
+                self.report["limits"].append("research skipped: " + str(e)[:140])
+                self.research = {"angle": self.o.topic, "facts": []}
         wmin, wmax = env_int("ENGINE_WORDS_MIN", self.n * 14), env_int("ENGINE_WORDS_MAX", self.n * 28)
         self.script = self.writer.write(self.o.topic, self.research, self.n, wmin, wmax, self.style, self.memory.lessons_block("script"))
         if not self.script["tags"]:
@@ -178,8 +196,28 @@ class UniversalEngine:
 
     def record_voices(self) -> None:
         self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang) for i, s in enumerate(self.script["scenes"])]
+        used = {v["source"] for v in self.voices}
+        if len(used) > 1 and "fake" not in used:
+            # Gemini ran out of quota part-way: one narrator for the whole video, so everything is voiced again with the fallback engine
+            log("voice", f"mixed narrators {sorted(used)}: re-voicing every scene with edge-tts")
+            voice.force_provider("edge")
+            try:
+                self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang) for i, s in enumerate(self.script["scenes"])]
+                self.report["limits"].append("Gemini TTS quota ended mid-run: all scenes re-voiced with edge-tts")
+            except PipelineError as e:
+                self.report["limits"].append("mixed narrators kept (re-voice failed: " + str(e)[:80] + ")")
+            finally:
+                voice.force_provider(None)
+        self.report["stages"]["voice"] = sorted({v["source"] for v in self.voices})
+
+    def plan_visuals(self) -> None:
+        """Route every scene to the generator that suits it (FreeLLMAPI decides, keyword rules back it up)."""
+        self.gen = dict(enumerate(self.studio.plan(self.script, self.style)))
 
     def design_world(self) -> None:
+        if "blender" not in self.gen.values():
+            self.world = validators.bible_validator(self.n, dict(self.pal))({"parts": [{"name": "body"}, {"name": "layer_a"}, {"name": "layer_b"}]})
+            return
         try:
             self.world = self.director.world(self.o.topic, self.script, self.style, dict(self.pal))
         except PipelineError as e:
@@ -191,6 +229,9 @@ class UniversalEngine:
 
     def direct_scene(self, i: int) -> None:
         words, dur = [w for line in self.voices[i]["lines"] for w in line["words"]], self.duration(i)
+        if self.gen.get(i, "blender") != "blender":            # 2D / image scenes have no 3D anchors: no director call, plain timing data
+            self.directives[i] = direction.normalize_directives({}, words, dur, self.lang)
+            return
         try:
             self.directives[i] = self.director.direct(i, self.n, self.o.topic, self.script["scenes"][i], words, self.world, dur, self.style)
         except PipelineError as e:
@@ -265,7 +306,11 @@ class UniversalEngine:
     # ------------------------------------------------------------------------- render ----
     def plan_render(self) -> dict:
         budget = env_int("ENGINE_RENDER_MIN", 70) * 60
-        plan = code_lab.plan_render(self.frame_s, self.probe_w * self.probe_h, self.probe_samples, [self.duration(i) for i in range(self.n)], budget,
+        blender_scenes = [i for i in range(self.n) if self.gen.get(i, "blender") == "blender"]
+        if not blender_scenes:
+            self.report["render_plan"] = {"engine": "none (no Blender scene)", **self.alt}
+            return {"w": self.alt["w"], "h": self.alt["h"], "fps": self.alt["fps"], "samples": 1, "fits": True}
+        plan = code_lab.plan_render(self.frame_s, self.probe_w * self.probe_h, self.probe_samples, [self.duration(i) for i in blender_scenes], budget,
                                     env_int("ENGINE_BLENDER_W", 360 if self.draft else 720), env_int("ENGINE_BLENDER_SAMPLES", 8 if self.draft else 24))
         if env("ENGINE_BLENDER_FPS"):
             plan["fps"] = max(6, min(30, env_int("ENGINE_BLENDER_FPS", plan["fps"])))
@@ -288,19 +333,40 @@ class UniversalEngine:
         self.screen_path[i] = rep.get("screen_path", {})
         return out
 
+    def render_alt(self, i: int) -> Path:
+        """Manim / Remotion / cinematic scene -> JPEG frames at self.alt (the same hand-over format Blender uses)."""
+        words = [w for line in self.voices[i]["lines"] for w in line["words"]]
+        out = self.work / f"frames_{i}"
+        info = self.studio.render(self.gen[i], i, self.script["scenes"][i], words, self.duration(i), self.style, self.pal, out,
+                                  self.alt["fps"], self.alt["w"], self.alt["h"])
+        self.gen[i] = self.source[i] = info["generator"]
+        if info["suppress_subs"]:
+            self.suppress_subs.add(i)
+        self.screen_path[i] = {}
+        return out
+
     def finish_scene(self, i: int, plan: dict) -> Path:
-        try:
-            frames = self.render_scene(i, plan)
-        except PipelineError as e:
-            if self.source.get(i) == "procedural":
-                raise
-            self.use_fallback(i, str(e))
-            frames = self.render_scene(i, plan)
+        frames = None
+        if self.gen.get(i, "blender") == "blender":
+            try:
+                frames = self.render_scene(i, plan)
+            except PipelineError as e:
+                try:
+                    if self.source.get(i) == "procedural":
+                        raise
+                    self.use_fallback(i, str(e))
+                    frames = self.render_scene(i, plan)
+                except PipelineError as e2:               # Blender cannot draw this scene at all: a cinematic image scene instead of a failed video
+                    self.report["limits"].append(f"scene {i + 1}: Blender failed twice, cinematic visuals used ({str(e2)[:90]})")
+                    self.gen[i] = "cinematic"
+        if frames is None:
+            frames = self.render_alt(i)
+        fps_in = plan["fps"] if self.gen.get(i, "blender") == "blender" else self.alt["fps"]
         dur, look = self.duration(i), styles.STYLES[self.style]
         audio, segment = self.work / f"audio_{i}.wav", self.work / f"seg_{i}.mp4"
         cues = soundscape.plan_cues(self.directives[i], dur, i == 0, look["sfx_default"])
         soundscape.mix(self.work / f"voice_{i}.wav", dur, cues, look.get("ambient"), audio, self.audio_library, seed=i + 3, credits=self.credits)
-        overlay.compose(frames, plan["fps"], FPS, W, H, dur, self.overlay_program(i), look["grade"], audio, segment,
+        overlay.compose(frames, fps_in, FPS, W, H, dur, self.overlay_program(i), look["grade"], audio, segment,
                         interp=env("ENGINE_INTERP", "blend"), crf=env_int("ENGINE_CRF", 18), threads=env_int("MICROFLOW_FFMPEG_THREADS", 2))
         shutil.rmtree(frames, ignore_errors=True)
         issues = checks.segment_issues(segment, audio, self.work)
@@ -317,14 +383,19 @@ class UniversalEngine:
             self.report["limits"].append("thumbnail designer unavailable: " + str(e)[:80])
         self.script["thumbText"] = design["headline"]
         i = design["scene"]
-        prog = self.program(i, self.code[i], "probe", w=1280, h=720, samples=env_int("ENGINE_HERO_SAMPLES", 40),
-                            times=[round(self.duration(i) * design["moment"], 2)], out_dir=str(self.work / "hero"))
-        rep, _ = self.blender(prog, "hero", env_int("ENGINE_PROBE_TIMEOUT", 600) * 2)
-        still = Path(rep["stills"][0]) if rep.get("ok") and rep.get("stills") else None
+        if i not in self.code:                       # only Blender scenes have scene code to re-render as a hero still
+            i = best if best in self.code else None
+        still = None
+        if i is not None:
+            prog = self.program(i, self.code[i], "probe", w=1280, h=720, samples=env_int("ENGINE_HERO_SAMPLES", 40),
+                                times=[round(self.duration(i) * design["moment"], 2)], out_dir=str(self.work / "hero"))
+            rep, _ = self.blender(prog, "hero", env_int("ENGINE_PROBE_TIMEOUT", 600) * 2)
+            still = Path(rep["stills"][0]) if rep.get("ok") and rep.get("stills") else None
         if still is None:
             still = self.work / "thumb_frame.jpg"
             mastering.run(["ffmpeg", "-y", "-v", "error", "-ss", "1", "-i", str(final), "-frames:v", "1", str(still)], timeout=60)
-            self.report["limits"].append("hero render failed: a video frame was used for the thumbnail")
+            if i is not None:
+                self.report["limits"].append("hero render failed: a video frame was used for the thumbnail")
         thumbnail.compose(still, design, self.pal["accent"], self.lang, self.out / "thumb.jpg")
 
     def assemble(self) -> None:
@@ -350,19 +421,27 @@ class UniversalEngine:
         write_json(self.out / "video_meta.json", {
             "title": s["title"], "description": s["description"].strip() + ("\n\nCredits:\n" + "\n".join(credits) if credits else ""),
             "tags": s["tags"], "thumbText": s["thumbText"], "hook": s["hook"], "topic": self.o.topic, "language": self.lang.code, "style": self.style,
-            "seconds": round(total, 1), "scenes": [{"text": x["narration"]} for x in s["scenes"]]})
+            "seconds": round(total, 1), "mode": "3d" if "blender" in self.gen.values() else "2d", "visual_plan": [self.gen.get(i) for i in range(self.n)], "scenes": [{"text": x["narration"]} for x in s["scenes"]]})
 
     # ---------------------------------------------------------------------------- run ----
     def run(self) -> None:
         self.choose_style()
         self.write_script()
         self.record_voices()
+        self.plan_visuals()
         self.gather_assets()
         self.design_world()
         for i in range(self.n):
             self.direct_scene(i)
-            self.build_scene(i)
-            log("scene", f"{i + 1}/{self.n} written by {self.source[i]} (score {self.scores.get(i, '-')}/10)")
+            if self.gen.get(i, "blender") == "blender":
+                try:
+                    self.build_scene(i)
+                except PipelineError as e:             # not even the procedural Blender fallback works for this scene
+                    self.report["limits"].append(f"scene {i + 1}: Blender unusable, cinematic visuals used ({str(e)[:90]})")
+                    self.gen[i] = "cinematic"
+            if self.gen[i] != "blender":
+                self.source[i] = self.gen[i]
+            log("scene", f"{i + 1}/{self.n} {self.gen[i]} - written by {self.source[i]} (score {self.scores.get(i, '-')}/10)")
         write_json(self.out / "plan.json", {"style": self.style, "research": self.research, "script": self.script, "world": self.world, "directives": self.directives})
         plan = self.plan_render()
         for i in range(self.n):
