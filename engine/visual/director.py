@@ -25,7 +25,7 @@ KEYWORDS = {
     "cinematic": r"\b(story|history|ancient|king|war|city|village|person|woman|man|child|mother|father|animal|forest|desert|sea|mountain|"
                  r"culture|festival|food|mystery|legend|myth|journey|emotion)\b",
 }
-STYLE_DEFAULT = {"tech": "blender", "nature": "cinematic", "data": "remotion", "story": "cinematic"}
+STYLE_DEFAULT = {"zack_3d": "blender", "tech": "blender", "nature": "cinematic", "data": "remotion", "story": "cinematic"}
 
 
 # ------------------------------------------------------------------ availability
@@ -191,6 +191,6 @@ Return JSON: {{"shots": [{{"prompt": "...", "move": "{"|".join(MOVES)}"}}]}}"""
         report["limits"].append(f"scene {i + 1}: image prompt built from the script ({str(e)[:70]})")
         base = str(scene.get("show") or topic)
         spec = {"shots": [{"prompt": f"{base}, cinematic lighting, shallow depth of field, ultra detailed, vertical composition", "move": MOVES[i % len(MOVES)]}]}
-    spec["style_suffix"] = {"tech": "high-tech studio lighting, sleek, detailed", "nature": "natural light, photographic, rich colour",
+    spec["style_suffix"] = {"zack_3d": "dark studio, x-ray translucent cross-section, glowing rim light, cinematic, ultra detailed", "tech": "high-tech studio lighting, sleek, detailed", "nature": "natural light, photographic, rich colour",
                             "data": "clean modern infographic backdrop, soft gradient", "story": "warm cinematic film still, soft grain"}.get(style, "cinematic")
     return spec
