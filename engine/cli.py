@@ -8,7 +8,7 @@ import shutil
 import traceback
 from pathlib import Path
 
-from . import languages
+from . import config, languages
 from .ai.local_model import LocalModel
 from .ai.router import Finder
 from .core import env, env_int, log, register_secrets_from_env, truthy, write_json
@@ -25,7 +25,7 @@ def parse(argv=None):
     ap.add_argument("--category", default=env("ENGINE_CATEGORY"))
     ap.add_argument("--language", default=env("ENGINE_LANGUAGE", languages.DEFAULT), help=", ".join(languages.LANGUAGES))
     ap.add_argument("--scenes", type=int, default=env_int("ENGINE_SCENES", 7))
-    ap.add_argument("--style", default="", help="force tech | nature | data | story (default: the AI decides)")
+    ap.add_argument("--style", default="", help="force zack_3d | tech | nature | data | story (default: the AI decides, zack_3d when unsure)")
     ap.add_argument("--out", default=env("ENGINE_OUT", "output"))
     return ap, ap.parse_args(argv)
 
@@ -65,7 +65,7 @@ def main(argv=None) -> int:
     work.mkdir(parents=True)
     out.mkdir(parents=True, exist_ok=True)
     router, local = Finder(), LocalModel(work)
-    if truthy("ENGINE_LOCAL_MODELS", True):
+    if truthy("ENGINE_LOCAL_MODELS", True) and not config.gateway_strict():    # strict (default): the FreeLLMAPI gateway is the only LLM route
         router.set_local(local.start, local.stop)
     engine, ok, error = None, False, ""
     try:

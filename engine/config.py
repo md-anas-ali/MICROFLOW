@@ -7,14 +7,15 @@ Every LLM call of the engine (script, research, visual direction, scene code, vi
   FREELLMAPI_API_KEY      unified key of the gateway (FREELLMAPI_UNIFIED_KEY is accepted too)
   FREELLMAPI_MODEL        model id sent to the gateway, default "auto" (the gateway picks a free model)
   ENGINE_USE_GATEWAY      1 (default) / 0: switch the gateway tier off completely
-  ENGINE_GATEWAY_FALLBACK 1 (default): when the gateway is down or fails, the old direct provider tiers may still run
-                          0: gateway only (the direct provider tiers are never contacted)
+  ENGINE_GATEWAY_FALLBACK 0 (default): STRICT - the gateway is the ONLY LLM route. Model fallback / rotation happens INSIDE the
+                          gateway; the engine never contacts a provider SDK / API or a local model directly.
+                          1: legacy escape hatch - when the gateway is down, the old direct free-tier provider chain may still run
 """
 from __future__ import annotations
 
 from .core import env, truthy
 
-DEFAULT_GATEWAY = "http://localhost:8000/v1"
+DEFAULT_GATEWAY = "http://localhost:8000/v1"      # same default in scripts/trend_researcher.py and scripts/auto_inject_keys.py
 
 
 def gateway_base() -> str:
@@ -41,4 +42,10 @@ def gateway_enabled() -> bool:
 
 
 def gateway_fallback() -> bool:
-    return truthy("ENGINE_GATEWAY_FALLBACK", True)
+    """Direct provider tiers / local model as a backup route. Off by default: every LLM call goes through the gateway."""
+    return truthy("ENGINE_GATEWAY_FALLBACK", False)
+
+
+def gateway_strict() -> bool:
+    """True = ENGINE_USE_GATEWAY=1 and no fallback: 100% of LLM calls are routed through FreeLLMAPI."""
+    return gateway_enabled() and not gateway_fallback()

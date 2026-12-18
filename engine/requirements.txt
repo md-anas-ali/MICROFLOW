@@ -1,5 +1,7 @@
 numpy==2.5.5
 pillow==11.3.0
-edge-tts
-google-genai>=1.0.0
+edge-tts>=7.0
+faster-whisper>=1.1.0
 manim>=0.19
+# No LLM SDKs: every model call goes through the FreeLLMAPI gateway (http://localhost:8000/v1) with plain HTTP.
+# System tools (installed by the workflow / apt): ffmpeg, blender, sox (optional voice chain), libraqm + cairo/pango (captions, Manim).

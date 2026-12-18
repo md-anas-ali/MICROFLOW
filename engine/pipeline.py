@@ -16,7 +16,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import languages
+from . import config, languages
 from .ai import agents
 from .ai.router import Finder
 from .assets import library
@@ -26,7 +26,7 @@ from .design import thumbnail
 from .evolution.memory import Memory
 from .evolution.releases import ReleaseStore
 from .quality import checks
-from .render import code_lab, overlay
+from .render import code_lab, hardware, overlay, typography
 from .story import direction, prompts, styles, validators
 from .visual import dispatch as visual_dispatch
 
@@ -34,7 +34,8 @@ BLENDER_SCENE = Path(__file__).resolve().parent / "render" / "blender_scene.py"
 GL_HINTS = ("opengl", "gpu", "egl", "glx", "eevee", "context", "libgl", "display", "failed to create", "gpu_")
 W, H, FPS = 1080, 1920, 30
 BASE_PALETTES = {"tech": ("#04080c", "#38bdf8", "#fb923c", "#e6f1f7"), "nature": ("#9cc4e8", "#3f8f4e", "#f5b83d", "#ffffff"),
-                 "data": ("#0c1626", "#22d3ee", "#f472b6", "#ffffff"), "story": ("#1b1208", "#ffb36b", "#9ec5ff", "#fff3e0")}
+                 "data": ("#0c1626", "#22d3ee", "#f472b6", "#ffffff"), "story": ("#1b1208", "#ffb36b", "#9ec5ff", "#fff3e0"),
+                 "zack_3d": ("#05070b", "#22d3ee", "#facc15", "#f1f5f9")}
 PALETTE_KEYS = ("bg", "accent", "accent2", "ink")
 
 
@@ -52,7 +53,7 @@ class UniversalEngine:
         self.fix_rounds = max(0, env_int("ENGINE_FIX_ROUNDS", 3))
         self.probe_w, self.probe_h, self.probe_samples = 540, 960, 10
         self.frame_s: float | None = None
-        self.renderer = (env("ENGINE_BLENDER_ENGINE", "EEVEE") or "EEVEE").upper()
+        self.renderer = (env("ENGINE_BLENDER_ENGINE", "") or "").upper()
         self.style, self.assets, self.pal, self.hints = "tech", {}, {}, {"hdri": [], "models": []}
         self.directives, self.code, self.scores, self.screen_path, self.source, self.fixlog = {}, {}, {}, {}, {}, {}
         self.credits: list[str] = []
@@ -67,7 +68,20 @@ class UniversalEngine:
         self.store = ReleaseStore(work)
         self.store.restore(self.memory_path, library.asset_dir())
         self.memory = Memory(self.memory_path)
+        if config.gateway_enabled():                                 # every LLM call goes through the gateway: say early if it is not there
+            try:
+                if not router.gateway_ok():
+                    log("gateway", f"WARNING: FreeLLMAPI gateway not reachable at {config.gateway_base()} - start it (or set FREELLMAPI_BASE_URL)")
+            except Exception:  # noqa: BLE001
+                pass
         self.exe: Path = library.ensure_blender()
+        self.hw = hardware.detect(self.exe)                          # NVIDIA GPU -> Cycles on OPTIX/CUDA; otherwise optimised EEVEE / Cycles-CPU
+        self.gpu = self.hw["gpu"]
+        if not self.renderer:
+            self.renderer = "CYCLES" if self.gpu else "EEVEE"
+        self.report["hardware"] = {**self.hw, "renderer": self.renderer}
+        if self.gpu:
+            self.probe_w, self.probe_h = 720, 1280
         self.polyhaven = library.PolyHaven(env("ENGINE_POLYHAVEN_RES", "1k"))
         self.audio_library = library.AudioFetcher() if truthy("ENGINE_ONLINE_AUDIO", True) else None
 
@@ -81,7 +95,9 @@ class UniversalEngine:
             cmd = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24"] + cmd
         # model-written code runs inside Blender: give it an environment without keys or tokens
         safe = {k: v for k, v in os.environ.items() if not re.search(r"KEY|TOKEN|SECRET|PASS|CRED|AUTH|BUNDLE", k, re.I)}
-        safe.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", MESA_GL_VERSION_OVERRIDE="4.5", MESA_GLSL_VERSION_OVERRIDE="450", PYTHONUNBUFFERED="1")
+        safe["PYTHONUNBUFFERED"] = "1"
+        if not self.gpu and prog.get("engine", "EEVEE") != "CYCLES":
+            safe.setdefault("MESA_GL_VERSION_OVERRIDE", "4.5")      # only a CPU-only box needs Mesa's help to give EEVEE a GL context; real GPUs get no override
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=safe)
             tail = ((r.stdout or "") + (r.stderr or ""))[-900:]
@@ -100,16 +116,23 @@ class UniversalEngine:
     def program(self, i: int, code: str, mode: str, **kw) -> dict:
         d = self.directives[i]
         prog = {"mode": mode, "w": self.probe_w, "h": self.probe_h, "fps": FPS, "durationSec": self.duration(i), "samples": self.probe_samples,
-                "engine": self.renderer, "motion_blur": False, "style": self.run_style, "palette": self.pal, "code": code, "tracks": d["tracks"],
+                "engine": self.renderer, "gpu": self.gpu, "motion_blur": False, "style": self.run_style, "palette": self.pal, "code": code, "tracks": d["tracks"],
                 "camera": d["camera"], "callouts": d["callouts"], "requiredAnchors": d["requiredAnchors"], "requiredTracks": d["requiredTracks"],
                 "assets": self.assets, "out_dir": str(self.work / f"b_{i}"), "times": [], "seed": i + 1, **kw}
+        if i == 0 and self.style == "zack_3d":                       # the 2-second curiosity hook: dolly zoom + a punch of shake on the first beat
+            prog["style"] = {**self.run_style, "rig": {"dolly_zoom": {"t0": 0.0, "t1": 2.0, "zoom": 1.35}, "shake": 0.0035, "shake_hits": [0.05]}}
         Path(prog["out_dir"]).mkdir(parents=True, exist_ok=True)
         return prog
 
     def overlay_program(self, i: int) -> dict:
         d = self.directives[i]
-        return {"lang": self.lang.code, "callouts": d["callouts"], "counters": d["counters"], "subs": [] if i in self.suppress_subs else voice.subtitle_chunks(self.voices[i]["lines"]),
-                "keywords": self.script["scenes"][i]["keywords"], "palette": self.pal, "brand": env("ENGINE_BRAND"), "screen_path": self.screen_path.get(i, {})}
+        kws = self.script["scenes"][i]["keywords"]
+        cap = (env("ENGINE_CAPTIONS_STYLE") or str(styles.STYLES[self.style].get("captions") or "zack")).lower()
+        words = [w for ln in self.voices[i]["lines"] for w in ln["words"]]
+        zack = [] if (i in self.suppress_subs or cap != "zack") else typography.zack_chunks(words, kws)
+        return {"lang": self.lang.code, "callouts": d["callouts"], "counters": d["counters"], "subs": [] if (i in self.suppress_subs or zack) else voice.subtitle_chunks(self.voices[i]["lines"]),
+                "caption_style": cap, "zack": zack,
+                "keywords": kws, "palette": self.pal, "brand": env("ENGINE_BRAND"), "screen_path": self.screen_path.get(i, {})}
 
     def probe_times(self, i: int) -> list[float]:
         dur, times = self.duration(i), []
@@ -189,21 +212,23 @@ class UniversalEngine:
             except PipelineError as e:
                 self.report["limits"].append("research skipped: " + str(e)[:140])
                 self.research = {"angle": self.o.topic, "facts": []}
-        wmin, wmax = env_int("ENGINE_WORDS_MIN", self.n * 14), env_int("ENGINE_WORDS_MAX", self.n * 28)
+        pace = styles.STYLES[self.style].get("pacing") or {}
+        dw = tuple(pace.get("wps") or ()) or (14, 28)               # words per scene: zack_3d is fast (12-17), everything else as before
+        wmin, wmax = env_int("ENGINE_WORDS_MIN", self.n * dw[0]), env_int("ENGINE_WORDS_MAX", self.n * dw[1])
         self.script = self.writer.write(self.o.topic, self.research, self.n, wmin, wmax, self.style, self.memory.lessons_block("script"))
         if not self.script["tags"]:
             self.script["tags"] = ["shorts", self.lang.name]
 
     def record_voices(self) -> None:
-        self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang) for i, s in enumerate(self.script["scenes"])]
+        self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang, s.get("keywords") or (), i == 0) for i, s in enumerate(self.script["scenes"])]
         used = {v["source"] for v in self.voices}
         if len(used) > 1 and "fake" not in used:
-            # Gemini ran out of quota part-way: one narrator for the whole video, so everything is voiced again with the fallback engine
+            # the voice engine changed part-way: one narrator for the whole video, so everything is voiced again with the fallback engine
             log("voice", f"mixed narrators {sorted(used)}: re-voicing every scene with edge-tts")
             voice.force_provider("edge")
             try:
-                self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang) for i, s in enumerate(self.script["scenes"])]
-                self.report["limits"].append("Gemini TTS quota ended mid-run: all scenes re-voiced with edge-tts")
+                self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang, s.get("keywords") or (), i == 0) for i, s in enumerate(self.script["scenes"])]
+                self.report["limits"].append("the first voice engine failed mid-run: all scenes re-voiced with edge-tts")
             except PipelineError as e:
                 self.report["limits"].append("mixed narrators kept (re-voice failed: " + str(e)[:80] + ")")
             finally:
@@ -311,7 +336,7 @@ class UniversalEngine:
             self.report["render_plan"] = {"engine": "none (no Blender scene)", **self.alt}
             return {"w": self.alt["w"], "h": self.alt["h"], "fps": self.alt["fps"], "samples": 1, "fits": True}
         plan = code_lab.plan_render(self.frame_s, self.probe_w * self.probe_h, self.probe_samples, [self.duration(i) for i in blender_scenes], budget,
-                                    env_int("ENGINE_BLENDER_W", 360 if self.draft else 720), env_int("ENGINE_BLENDER_SAMPLES", 8 if self.draft else 24))
+                                    env_int("ENGINE_BLENDER_W", 360 if self.draft else (1080 if self.gpu else 720)), env_int("ENGINE_BLENDER_SAMPLES", 8 if self.draft else (64 if self.gpu else 24)))
         if env("ENGINE_BLENDER_FPS"):
             plan["fps"] = max(6, min(30, env_int("ENGINE_BLENDER_FPS", plan["fps"])))
         self.report["render_plan"] = {**plan, "engine": self.renderer}
@@ -364,7 +389,9 @@ class UniversalEngine:
         fps_in = plan["fps"] if self.gen.get(i, "blender") == "blender" else self.alt["fps"]
         dur, look = self.duration(i), styles.STYLES[self.style]
         audio, segment = self.work / f"audio_{i}.wav", self.work / f"seg_{i}.mp4"
-        cues = soundscape.plan_cues(self.directives[i], dur, i == 0, look["sfx_default"])
+        sc = self.script["scenes"][i]
+        cues = soundscape.plan_cues(self.directives[i], dur, i == 0, look["sfx_default"], last=i == self.n - 1,
+                                    hint=f'{sc.get("narration", "")} {sc.get("show", "")}')
         soundscape.mix(self.work / f"voice_{i}.wav", dur, cues, look.get("ambient"), audio, self.audio_library, seed=i + 3, credits=self.credits)
         overlay.compose(frames, fps_in, FPS, W, H, dur, self.overlay_program(i), look["grade"], audio, segment,
                         interp=env("ENGINE_INTERP", "blend"), crf=env_int("ENGINE_CRF", 18), threads=env_int("MICROFLOW_FFMPEG_THREADS", 2))
@@ -402,7 +429,8 @@ class UniversalEngine:
         joined, mix, final = self.work / "joined.mp4", self.work / "mix_final.m4a", self.out / "final.mp4"
         mastering.concat_segments([self.work / f"seg_{i}.mp4" for i in range(self.n)], joined)
         total = checks.probe_duration(joined)
-        hit = self.audio_library.bgm(styles.STYLES[self.style]["bgm"]) if self.audio_library and not truthy("ENGINE_SYNTH_BGM") else None
+        online_bgm = self.audio_library and not truthy("ENGINE_SYNTH_BGM") and (self.style != "zack_3d" or truthy("ENGINE_ONLINE_BGM"))   # zack_3d: the procedural dark bed is the signature
+        hit = self.audio_library.bgm(styles.STYLES[self.style]["bgm"]) if online_bgm else None
         if hit:
             bgm, credit = hit
             self.credits.insert(0, credit)
