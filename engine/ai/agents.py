@@ -1,9 +1,11 @@
-"""The five AI sub-engines. Each owns its prompt, its validator and its budget; all share ONE router
-(Gemini -> Groq -> Cerebras -> Mistral -> OpenRouter -> Cloudflare -> local Qwen3-4B as the last resort)."""
+"""The five AI sub-engines (ScriptWriter, SceneDirector, CodeGenerator, VisionCritic, ThumbnailDesigner). Each owns its prompt, its
+validator and its budget; all share ONE router, and in the default strict mode (ENGINE_USE_GATEWAY=1) that router talks ONLY to the
+FreeLLMAPI gateway (engine/config.py), which does the model fallback itself. No agent holds a provider key or imports a provider SDK."""
 from __future__ import annotations
 
+from .. import config
 from ..core import PipelineError, env_int
-from ..story import direction, prompts, validators
+from ..story import direction, prompts, styles, validators
 from ..render import code_lab
 from .router import Finder
 
@@ -13,7 +15,7 @@ class Agent:
         self.router, self.report, self.lang = router, report, lang
 
     def ask(self, task: str, pair: tuple, key: str | None = None, **kw):
-        kw.setdefault("runner_ok", True)
+        kw.setdefault("runner_ok", not config.gateway_strict())      # a local model is a second LLM route: never in gateway-only mode
         result, who = self.router.ask(task, *pair, **kw)
         stages = self.report["stages"]
         if key is None:
@@ -31,8 +33,11 @@ class ScriptWriter(Agent):
         return self.ask("research", prompts.research(topic, self.lang), validate=validators.research_validator, max_attempts=8, max_tokens=1800, repair_rounds=1)
 
     def write(self, topic, research, n, wmin, wmax, style, lessons):
+        look = styles.STYLES.get(style, {})
+        hook_max, loop = (10, True) if look.get("loop") else (14, False)      # zack_3d: 2-second hook + seamless loop ending
         return self.ask("script", prompts.script(topic, research, n, wmin, wmax, style, self.lang, lessons),
-                        validate=validators.script_validator(n, wmin, wmax, self.lang), max_attempts=12, max_tokens=4200, repair_rounds=2, timeout=100)
+                        validate=validators.script_validator(n, wmin, wmax, self.lang, hook_max=hook_max, loop=loop),
+                        max_attempts=12, max_tokens=4200, repair_rounds=2, timeout=100)
 
 
 class SceneDirector(Agent):
@@ -57,7 +62,7 @@ class CodeGenerator(Agent):
         return code
 
     def write(self, i, pair):
-        return self.ask("scene_code", pair, key=str(i + 1), json_mode=False, validate=self._validate, max_attempts=10, max_tokens=12000,
+        return self.ask("scene_code", pair, key=str(i + 1), json_mode=False, validate=self._validate, max_attempts=10, max_tokens=16000,
                         thinking=env_int("ENGINE_3D_THINKING", 1024))
 
 

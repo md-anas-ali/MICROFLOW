@@ -1,10 +1,13 @@
 """Free Model Finder + Provider Finder + Controller (one reusable instance for every AI step).
 
-TIER 0 (when reachable): the central FreeLLMAPI gateway (engine/config.py, default http://localhost:8000/v1). One OpenAI-compatible
-endpoint that already aggregates the free providers. It is probed once per run; when it is down the tiers below work as before,
-when ENGINE_GATEWAY_FALLBACK=0 they are never contacted at all.
+TIER 0 = THE ONLY ROUTE (default, ENGINE_USE_GATEWAY=1 + ENGINE_GATEWAY_FALLBACK=0, "strict mode"): the central FreeLLMAPI gateway
+(engine/config.py, default http://localhost:8000/v1). One OpenAI-compatible endpoint that aggregates the free providers and performs
+the automatic model fallback / key rotation / rate-limit benching ITSELF (model id "auto"). In strict mode 100% of the engine's LLM
+calls (script, research, visual direction, scene code, vision QC, thumbnails, trend research) go through it: no provider SDK, no
+direct provider API and no local model is ever contacted. The engine only retries the gateway (ENGINE_GATEWAY_RETRIES) and re-probes it
+every few seconds while it is down.
 
-SIX CLOUD TIERS next, in this fixed order (a tier is skipped when it has no key or its limit is used up):
+LEGACY TIERS (only with ENGINE_GATEWAY_FALLBACK=1, i.e. NOT strict): six cloud tiers in this fixed order (skipped when no key / limit used up):
   1 Google Gemini    gemini-2.5-flash, gemini-2.5-flash-lite
   2 Groq             llama-3.3-70b-versatile, qwen/qwen3-32b
   3 Cerebras         llama-3.3-70b, qwen-3-32b
@@ -113,6 +116,8 @@ class Finder:
         self.discover_retry: dict[str, float] = {}  # provider -> earliest time to retry a failed discovery
         self.bad_streak: dict[str, int] = {}      # model -> consecutive answers that failed validation
         self.gw_alive: bool | None = None         # None = not probed yet
+        self.gw_probed_at = 0.0                   # strict mode re-probes a dead gateway every GW_REPROBE seconds
+        self.strict = config.gateway_strict()     # True: the gateway is the ONLY LLM route (no direct tiers, no local model)
         self.calls = 0
         self.max_calls = env_int("ENGINE_MAX_AI_CALLS", 300)
         self.usage: dict[str, int] = {}
@@ -140,6 +145,8 @@ class Finder:
         self.history: list[dict] = []
         allowed = [x.strip() for x in env("ENGINE_BACKUP_PROVIDERS").split(",") if x.strip()]
         self.providers = [p for p in PROVIDER_ORDER if p in allowed] if allowed else list(CLOUD_TIERS)
+        if self.strict:
+            self.providers = []                   # never contact a provider directly
         for p, k in KEY_ENV.items():
             add_secret(env(k))
 
@@ -159,7 +166,7 @@ class Finder:
         self.local_factory, self.local_stopper, self.local_tried = factory, stopper, False
 
     def _start_local(self) -> bool:
-        if self.local_tried or not self.local_factory or self.runner_url:
+        if self.strict or self.local_tried or not self.local_factory or self.runner_url:
             return False
         self.local_tried = True
         log("finder", "every cloud tier is exhausted -> starting the LAST-RESORT local model (tier 7)")
@@ -283,12 +290,18 @@ class Finder:
         return has_usable_key(KEY_ENV[c.provider], c.model)
 
     # --------------------------------------------------------------- gateway
+    GW_REPROBE = 5.0
+
     def gateway_ok(self) -> bool:
-        """Probe the central gateway ONCE per run (3 s). A reachable gateway answering 401 still counts as reachable:
-        the call itself then blocks it with a clear log line."""
+        """Probe the central gateway (3 s). A reachable gateway answering 401 still counts as reachable: the call itself then blocks
+        it with a clear log line. Non-strict mode probes ONCE per run; strict mode (the gateway is the only route) re-probes a dead
+        gateway every few seconds, because a gateway that is still booting must not fail the whole run."""
         if not config.gateway_enabled():
             return False
-        if self.gw_alive is None:
+        now = time.time()
+        if self.gw_alive is None or (self.strict and not self.gw_alive and now - self.gw_probed_at >= self.GW_REPROBE):
+            self.gw_probed_at = now
+            was_dead = self.gw_alive is False
             try:
                 http_json(config.gateway_base() + "/models", headers={"Authorization": "Bearer " + config.gateway_key()}, timeout=3)
                 self.gw_alive = True
@@ -296,10 +309,13 @@ class Finder:
                 self.gw_alive = True
             except Exception as e:  # noqa: BLE001 - connection refused / timeout: the gateway is simply not running here
                 self.gw_alive = False
-                log("finder", f"tier 0 FreeLLMAPI gateway not reachable at {config.gateway_base()} ({type(e).__name__}); using the direct provider tiers")
+                if not was_dead:
+                    log("finder", f"tier 0 FreeLLMAPI gateway not reachable at {config.gateway_base()} ({type(e).__name__}); "
+                        + ("STRICT mode: no other LLM route exists, retrying the gateway" if self.strict else "using the direct provider tiers"))
             if self.gw_alive:
                 add_secret(config.gateway_key())
-                log("finder", f"tier 0 FreeLLMAPI gateway is live at {config.gateway_base()} (model '{config.gateway_model()}')")
+                log("finder", f"tier 0 FreeLLMAPI gateway is live at {config.gateway_base()} (model '{config.gateway_model()}', "
+                    + ("strict: gateway-only" if self.strict else "with direct fallback") + ")")
         return bool(self.gw_alive)
 
     def _gateway_cand(self, skip=()) -> Cand | None:
@@ -307,7 +323,7 @@ class Finder:
             return None
         c = Cand(GATEWAY, config.gateway_model(), "central-gateway(free-tier aggregator)", vision=True, url=config.gateway_base())
         # the gateway rotates its own free models behind one id, so a bad answer may be retried (bounded) before the direct tiers run
-        if list(skip).count(c.key) >= max(1, env_int("ENGINE_GATEWAY_RETRIES", 3)) or c.key in self.blocked_model or self.cooldown.get(c.key, 0) > time.time():
+        if list(skip).count(c.key) >= max(1, env_int("ENGINE_GATEWAY_RETRIES", 6 if self.strict else 3)) or c.key in self.blocked_model or self.cooldown.get(c.key, 0) > time.time():
             return None
         return c
 
@@ -321,6 +337,8 @@ class Finder:
             q.append(gw)
             if not full:
                 return q
+        if self.strict:                                   # gateway-only: nothing else may be contacted (direct providers, local model)
+            return q
         gateway_only = bool(self.gw_alive) and not config.gateway_fallback()
         for p in ([] if gateway_only else self.providers):
             if p in self.blocked_provider or not has_usable_key(KEY_ENV[p]):
@@ -339,6 +357,9 @@ class Finder:
         """{model key: seconds until usable again} for cloud models that are only RESTING (rate-limited), not dead or blocked."""
         out: dict[str, float] = {}
         now = time.time()
+        gk = f"{GATEWAY}|{config.gateway_model()}"
+        if self.strict and self.gw_alive and gk not in self.blocked_model and self.cooldown.get(gk, 0) > now:
+            out[gk] = self.cooldown[gk] - now                 # the gateway itself is only resting (rate limit / hiccup)
         for p in self.providers:
             if p in self.blocked_provider or not split_keys(env(KEY_ENV[p])):
                 continue
@@ -491,9 +512,12 @@ class Finder:
             except Exception as e:  # noqa: BLE001 - timeout / connection / anything else -> next candidate
                 if c.runner:
                     self.runner_fails += 1
-                self.cooldown[c.key] = time.time() + (30 if c.runner else 60)
+                self.cooldown[c.key] = time.time() + (30 if c.runner else (6 if (c.provider == GATEWAY and self.strict) else 60))
                 self.history.append({"task": task, "provider": c.provider, "model": c.model, "tier": c.tier, "ok": False, "err": type(e).__name__})
                 log("ai", f"{task}: tier {c.tier} {c.provider}/{c.model} failed ({type(e).__name__}: {redact(str(e))[:140]}); next")
+        if self.strict and not self.gw_alive:
+            raise PipelineError(f"{task}: the FreeLLMAPI gateway is not reachable at {config.gateway_base()} "
+                                "(ENGINE_USE_GATEWAY=1 and ENGINE_GATEWAY_FALLBACK=0: it is the only LLM route; start it or set FREELLMAPI_BASE_URL)")
         raise PipelineError(f"{task}: no free model produced a valid answer (tried {len(tried)}: {', '.join(tried[-6:])})")
 
     def _penalize(self, c: Cand, code: int, err: urllib.error.HTTPError | None = None):
@@ -502,6 +526,9 @@ class Finder:
                 self.blocked_model.add(c.key)
             # cloud providers: every key was tried and the rejected ones are dropped by the key pool;
             # queue() skips the provider once no usable key is left, so nothing to block here
+        elif c.provider == GATEWAY and code != 402:
+            # the gateway rotates its own models behind one id, so 400/413/429/5xx are short hiccups of ONE upstream model
+            self.cooldown[c.key] = time.time() + (6.0 if self.strict else 20.0)
         elif code in (402, 404):
             self.blocked_model.add(c.key)         # 402 = would be billed: never retry this model
         elif code == 429:
@@ -527,4 +554,5 @@ class Finder:
             t = tiers.setdefault(f"tier{h.get('tier', '?')}:{h['provider']}", {"ok": 0, "failed": 0})
             t["ok" if h["ok"] else "failed"] += 1
         return {"calls": self.calls, "per_provider": self.usage, "per_tier": tiers, "blocked_providers": self.blocked_provider,
+                "gateway": {"url": config.gateway_base(), "strict": self.strict, "alive": self.gw_alive},
                 "local_last_resort_started": bool(self.local_tried and self.runner_url), "history": self.history[-60:]}
