@@ -23,13 +23,112 @@ on:
 permissions:
   contents: read
 
+# One lane per job (was a single global lane) so parallel dispatches can run side by side on the GPU pool.
 concurrency:
-  group: video-engine
+  group: video-engine-${{ github.event.client_payload.job_id || github.run_id }}
   cancel-in-progress: false
 
 jobs:
-  produce:
+  # ---------------------------------------------------------------------------
+  # Pre-job: priority-based multi-provider GPU auto-wake (no GPU model name is hard-coded anywhere).
+  #   1. Probe  : is a gpu-labelled self-hosted runner already online AND idle?  -> use it.
+  #   2. Wake   : none -> scripts/wake_gpu_pool.py wakes ONE free GPU, cycling through the providers in
+  #               priority order and rotating the comma-separated accounts of each secret:
+  #                 P1 Modal (MODAL_TOKENS), Hugging Face Spaces (HF_TOKENS + HF_TOKEN)
+  #                 P2 Kaggle (KAGGLE_KEYS), Lightning AI (LIGHTNING_API_KEYS)
+  #                 P3 Saturn Cloud (SATURN_API_TOKENS), Colab (active-runner check),
+  #                    Paperspace (PAPERSPACE_API_KEYS), custom webhooks (CUSTOM_GPU_WAKE_WEBHOOKS)
+  #   3. Poll   : up to 120 s for the woken runner to register; otherwise ubuntu-latest (CPU) is the last resort.
+  # Every woken runner is --ephemeral: it takes this one job, deregisters and shuts its machine down.
+  # Needs the repository secret GPU_RUNNER_PAT (Administration: read/write). Without it we safely use the CPU runner.
+  # ---------------------------------------------------------------------------
+  check-gpu-runner:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      use_gpu: ${{ steps.wake.outputs.use_gpu || steps.probe.outputs.use_gpu }}
+      gpu_online: ${{ steps.wake.outputs.gpu_online || steps.probe.outputs.gpu_online }}
+      runs_on: ${{ steps.wake.outputs.runs_on || steps.probe.outputs.runs_on }}
+      woke: ${{ steps.wake.outputs.woke }}
+    steps:
+      - name: Probe - is a GPU runner already online and idle?
+        id: probe
+        env:
+          GH_TOKEN: ${{ secrets.GPU_RUNNER_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          set +e
+          ONLINE=0; IDLE=0
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::Secret GPU_RUNNER_PAT is not set - cannot query or wake runners, using the CPU runner"
+          else
+            RESP=$(gh api "repos/$REPO/actions/runners?per_page=100" 2>/tmp/gh_err)
+            if [ $? -eq 0 ]; then
+              ONLINE=$(echo "$RESP" | jq '[.runners[] | select(.status == "online") | select(any(.labels[]; .name == "gpu"))] | length')
+              IDLE=$(echo "$RESP" | jq '[.runners[] | select(.status == "online" and .busy == false) | select(any(.labels[]; .name == "gpu"))] | length')
+              echo "online gpu runners: $ONLINE (idle: $IDLE)"
+            else
+              echo "::warning::Runner query failed ($(head -c 200 /tmp/gh_err))"
+            fi
+          fi
+          case "$ONLINE" in ''|*[!0-9]*) ONLINE=0 ;; esac
+          case "$IDLE" in ''|*[!0-9]*) IDLE=0 ;; esac
+          if [ "$IDLE" -gt 0 ]; then
+            echo "use_gpu=true" >> "$GITHUB_OUTPUT"
+            echo 'runs_on=["self-hosted","gpu"]' >> "$GITHUB_OUTPUT"
+            echo "### Runner routing" >> "$GITHUB_STEP_SUMMARY"
+            echo "$IDLE idle self-hosted GPU runner(s) already online -> **GPU pool**" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "use_gpu=false" >> "$GITHUB_OUTPUT"
+            echo 'runs_on="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          fi
+          echo "gpu_online=$ONLINE" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout wake scripts
+        if: steps.probe.outputs.use_gpu != 'true'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        if: steps.probe.outputs.use_gpu != 'true'
+        with:
+          python-version: '3.12'
+
+      - name: Auto-wake a free GPU (Modal/HF > Kaggle/Lightning > Saturn/Colab/Paperspace/webhooks)
+        id: wake
+        if: steps.probe.outputs.use_gpu != 'true'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ secrets.GPU_RUNNER_PAT }}
+          MODAL_TOKENS: ${{ secrets.MODAL_TOKENS }}
+          HF_TOKENS: ${{ secrets.HF_TOKENS }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          KAGGLE_KEYS: ${{ secrets.KAGGLE_KEYS }}
+          LIGHTNING_API_KEYS: ${{ secrets.LIGHTNING_API_KEYS }}
+          SATURN_API_TOKENS: ${{ secrets.SATURN_API_TOKENS }}
+          PAPERSPACE_API_KEYS: ${{ secrets.PAPERSPACE_API_KEYS }}
+          CUSTOM_GPU_WAKE_WEBHOOKS: ${{ secrets.CUSTOM_GPU_WAKE_WEBHOOKS }}
+          CUSTOM_GPU_WAKE_AUTH: ${{ secrets.CUSTOM_GPU_WAKE_AUTH }}
+          # optional repository VARIABLES (Settings > Secrets and variables > Actions > Variables); all may stay empty
+          MODAL_GPU: ${{ vars.MODAL_GPU }}
+          HF_SPACE_NAME: ${{ vars.HF_SPACE_NAME }}
+          HF_SPACE_HARDWARE: ${{ vars.HF_SPACE_HARDWARE }}
+          LIGHTNING_MACHINE: ${{ vars.LIGHTNING_MACHINE }}
+          LIGHTNING_STUDIO_NAME: ${{ vars.LIGHTNING_STUDIO_NAME }}
+          LIGHTNING_TEAMSPACE: ${{ vars.LIGHTNING_TEAMSPACE }}
+          SATURN_BASE_URL: ${{ vars.SATURN_BASE_URL }}
+          SATURN_RESOURCE_NAME: ${{ vars.SATURN_RESOURCE_NAME }}
+          PAPERSPACE_NOTEBOOK_ID: ${{ vars.PAPERSPACE_NOTEBOOK_ID }}
+          GPU_WAKE_POLL_SECONDS: '120'
+        run: python3 scripts/wake_gpu_pool.py
+
+  produce:
+    needs: check-gpu-runner
+    runs-on: ${{ fromJSON(needs.check-gpu-runner.outputs.runs_on || '"ubuntu-latest"') }}
     timeout-minutes: 180
     env:
       ENGINE_TOPIC: ${{ github.event.client_payload.topic || inputs.topic }}
@@ -45,11 +144,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Runner info
+        run: |
+          echo "runner: ${{ runner.name }} | gpu pool: ${{ needs.check-gpu-runner.outputs.use_gpu }} (${{ needs.check-gpu-runner.outputs.gpu_online }} online)"
+          (nvidia-smi -L || rocm-smi --showid) 2>/dev/null || echo "no GPU visible on this runner (CPU)"
+
       - name: System packages
         timeout-minutes: 15
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb openbox xdotool x11-utils ffmpeg imagemagick fontconfig \
+          SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo"
+          export DEBIAN_FRONTEND=noninteractive
+          $SUDO apt-get update
+          $SUDO apt-get install -y xvfb openbox xdotool x11-utils ffmpeg imagemagick fontconfig \
             fonts-noto-core fonts-noto-color-emoji libcairo2-dev libpango1.0-dev pkg-config python3-dev
 
       - uses: actions/setup-python@v5
