@@ -35,6 +35,12 @@ DATA / PEOPLE:
 MOTION (stateless: call every frame with an absolute progress p = ctx.T('name')):
  K.explode(list_of_objects,gap=0.4,p,axis='z')   K.slide(obj,[dx,dy,dz],p)   f=K.flow([[x,y,z],...],count,size,color,speed,spread,seed) then f.update(ctx.t) every frame.
 LIGHT: the stage already has world, HDRI/sky, key + rim lights and a floor. Extra: K.light('AREA'|'POINT'|'SPOT'|'SUN',loc,energy,color,size,target).  (W for area/point/spot, strength for sun.)
+ K.studio_light(target=(0,0,0.9), key=1.0, fill=0.35, rim=1.1, hdri=0.5)  three-point studio rig (warm key + cool fill + accent rim) that REPLACES the default stage lights; call it once in build().
+CINEMA (use them: they make the picture look like a film, not a diagram):
+ K.xray(target=obj_or_list_or_None, color, opacity=0.1, rim=2.6) -> translucent X-RAY shell material: clear in the middle, glowing at the silhouette, so parts INSIDE stay visible. In update(): K.xray_fade(mat, p) with p = ctx.T('xray') (0 solid body -> 1 full X-ray).
+ K.cutaway(obj, axis='y', offset=0.0, keep_negative=False) -> slices a mesh open (anatomical / mechanical cross-section; the cut follows the object when it moves).
+ K.cam_rig(profile='hook'|'steady'|'impact'|'truck', dolly_zoom={'t0':0,'t1':2,'zoom':1.35}, track={'t0','t1','dx'}, shake=0.003, shake_hits=[0.05]) -> adds a dolly zoom / lateral truck / handheld shake / impact shake ON TOP of the director's camera (you still never create a camera).
+ K.focus(anchor='name', fstop=1.8)  keep one anchor razor sharp (background falls off);  K.focus(keys=[(0,'a'),(3.0,'b')], rack=0.6) racks the focus from anchor a to anchor b.
 HELPERS: K.rng(seed)->random.Random   K.smooth(a,b,x)   K.pulse(t,speed,phase)   K.lerp   K.clamp01   K.ease('inOut'|'out'|'in'|'soft',t)"""
 
 
@@ -48,7 +54,8 @@ RULES = """CONTRACT
 - QUALITY BAR (photorealism): physically plausible PBR values (metal 0 or 1, rough 0.15-0.7, coat on glossy paint), bevelled edges everywhere (pass bevel= or let the engine bevel), emissive accents ONLY with K.glow / emit=, real surface kinds with K.surface for big areas, scale variety, imperfections (slightly different rotations, rng jitter), small parts everywhere.
 - ULTRA-FINE DETAIL IS REQUIRED: at least 3 kinds of small parts per hero object (screws, vias / traces, vents, ribs, labels, rivets, cables, LEDs) and every zoom target (the anchors the camera looks at) must carry visible fine structure (grid lines with K.mat(lines=True), K.circuit, rows of tiny boxes). A viewer who freezes a frame and zooms must find craftsmanship, not blocks.
 - EXPLAIN, don't decorate: when the narration says something opens / moves / flows / lights up, a tracked animation must show exactly that at that time.
-- Performance (CPU render): < 900 objects, < 1.2 M triangles, use K.scatter / linked duplicates for repeats, seg <= 48. 70-200 lines. Simplify rather than leave code unfinished."""
+- Performance: up to 2500 objects and 2.5 M triangles are allowed (the engine purges unused data and bevels only what fits), but use K.scatter / linked duplicates for repeats and seg <= 64. Up to 350 lines of code (aim for 120-300). Simplify rather than leave code unfinished.
+- CINEMA: when the narration says "inside", "under the skin", "cross-section", "x-ray" or "opens", show it: K.xray on the outer shell + K.xray_fade driven by a track, K.cutaway for a sliced view, the hidden mechanism lit by a K.glow core, K.focus on the anchor the camera looks at."""
 
 
 EXAMPLE = '''```python
@@ -77,6 +84,7 @@ def update(ctx):
 
 
 STYLE_CODE_HINT = {
+    "zack_3d": "Zack D. Films look: a sealed hero object that turns X-RAY (K.xray shell + K.xray_fade(ctx.T('xray'))) and is sliced open (K.cutaway) to reveal the hidden anatomy / mechanism: nested layers, a glowing core (K.glow + K.emit pulse), ribs, pipes or vessels (K.tube) with K.flow particles, micro cells (K.scatter), screws / vias / circuits on every plate. Dark studio floor, K.studio_light three-point rig, K.focus on the part being explained, K.cam_rig(profile='impact') when something snaps or drops. Mechanical subjects: gears, pistons, rotors that turn as a pure function of ctx.t. Biological subjects: translucent organs, vessels with flowing particles, a heartbeat K.pulse. Every explanation is something you can SEE moving inside the object.",
     "tech": "Dark studio: precision hardware. Exploded view of real layers, micro-circuits, glowing traces, screws, vents, glass, brushed metal. Floor is a glossy black stage.",
     "nature": "Daylight outdoors: use K.surface('soil'|'grass'|'rock') for ground patches, K.scatter for grass / stones / plants (cones, spheres, thin boxes), K.model(...) for real plants or rocks if listed in ASSETS, water as K.surface('water') plane with low roughness. Cross-sections (a cut-away block of soil with roots, layers, water drops as K.flow) explain what the eye cannot see. Colours stay natural.",
     "data": "3-D infographic: K.bars / stacked blocks / rings (K.torus) / a K.tube line chart that grow with ctx.T('grow') (K.grow(bar,p) staggered per bar), bright clean colours with colour coding, glossy coat, thin base plate with K.screws + K.mat(lines=True) grid, one highlighted element that glows. Leave empty space above the objects for labels. Value labels as Latin digits with K.text only when helpful.",
@@ -109,19 +117,32 @@ Rules: 5-8 facts. Prefer surprising, human or counter-intuitive ones. Mark confi
 def classify(topic: str, lang: Language):
     return sys_json(lang), f"""Choose the visual style for a vertical {lang.name} 3D video about: "{topic}".
 Styles:
+- zack_3d: hook-driven "how it works INSIDE" explainers: anatomy, organs, cells, engines, devices, mechanisms, "what really happens when...", anything that can be shown as an X-ray / cross-section / cutaway -> dark studio, X-ray shells, dolly zoom. PREFERRED whenever a cut-away makes the idea clearer (this is the signature look)
 - tech   : machines, electronics, how things work inside, engineering, space, software made tangible -> dark studio, exploded view, micro-zoom
 - nature : farming, plants, weather, water, animals, geography, real places and events -> photorealistic daylight environment
 - data   : statistics, rankings, comparisons, money, population, history in numbers -> 3D infographic and charts
 - story  : an emotional human story, memory, struggle, hope, a moral tale -> warm cinematic scene with a figure
-Return JSON: {{"style": "tech|nature|data|story", "why": "one short English sentence",
+Return JSON: {{"style": "zack_3d|tech|nature|data|story", "why": "one short English sentence",
  "palette": {{"bg": "#hex", "accent": "#hex", "accent2": "#hex", "ink": "#hex"}},
  "hdri_words": ["2-4 English words describing the lighting environment"],
  "model_words": ["0-3 English nouns of real objects that should appear"]}}"""
 
 
+ZACK_RULES = """ZACK-STYLE SHORTS RULES (mandatory for this look):
+- 2-SECOND CURIOSITY HOOK: sentence one is at most 8 words, speakable in about 2 seconds, and opens a gap the viewer must close ("Your heart is not what you think.", "This tiny part decides everything."). It is shown over the SEALED hero object with a dolly-zoom.
+- FAST EDUCATIONAL PACE: the whole narration is 30-40 seconds. Scenes of 2-3 short sentences, no filler, no repetition, one hard fact per scene, an unexpected comparison with every number. Every scene ends on a reason to keep watching.
+- X-RAY STORYTELLING: in the 'show' field of each scene name the camera and cross-section move in English: "dolly-zoom on the sealed object", "shell turns X-ray", "slice opens a cross-section", "micro-zoom into the valve", "rack focus from the casing to the core", "exploded view". Scenes 2 to n-1 must each reveal a NEW hidden layer or mechanism.
+- SEAMLESS LOOP: the LAST sentence is built to flow into the FIRST sentence when the video restarts. It must reuse the key noun or phrase of the hook and end open (or on a connecting word) so that "last sentence + hook" reads as one continuous thought, e.g. hook "Your heart is not what you think." -> last line "...and that is exactly why, deep down, your heart is". Never end with a goodbye, a question to the audience or a call to action.
+- Write all of it in natural {lang}."""
+
+
 def script(topic: str, rs: dict, n: int, wmin: int, wmax: int, style: str, lang: Language, lessons: str = ""):
     facts = [f for f in rs.get("facts", []) if str(f.get("confidence")) == "high"] or rs.get("facts", [])
     st = BS.STYLES[style]
+    zack = ZACK_RULES.format(lang=lang.name) if st.get("loop") else ""
+    last_rule = ("5. Short spoken lines, concrete comparisons, use ? ! ... so the voice acts. The LAST sentence is the LOOP LINE described below (no call to action, no question to the comments)."
+                 if st.get("loop") else
+                 "5. Short spoken lines, concrete comparisons, use ? ! ... so the voice acts. The last scene ends with ONE question for the comments.")
     return sys_json(lang), f"""Write a {n}-scene vertical {lang.name} ({lang.code}) 3D video with one narrator. Visual style: {st['label']}. Each scene shows ONE idea the viewer can SEE while listening.
 Topic: "{topic}"
 Angle: {rs.get('angle', '')}
@@ -129,11 +150,12 @@ Verified facts (use ONLY these as facts; never invent numbers): {json.dumps(fact
 Myths to avoid: {json.dumps(rs.get('avoid', [])[:4], ensure_ascii=False)}
 
 RETENTION (mandatory):
-1. HOOK: the FIRST SENTENCE of scene 1 has at most 10 words and starts inside a surprising picture or question. No greeting, no channel, no "in this video".
+1. HOOK: the FIRST SENTENCE of scene 1 has at most {10 if not st.get('loop') else 8} words and starts inside a surprising picture or question. No greeting, no channel, no "in this video".
 2. OPEN LOOP: the hook raises a question that is answered only in the last two scenes. Every earlier scene ends with a small reason to stay.
 3. Story arc for this style: {st['arc']}.
 4. Drama curve: curiosity -> tension -> surprise -> payoff. Where it fits: one exploded view and one deep zoom, each announced by the narration so picture and word land together.
-5. Short spoken lines, concrete comparisons, use ? ! ... so the voice acts. The last scene ends with ONE question for the comments.
+{last_rule}
+{zack}
 HARD RULES: every narration, title, description, tag, thumbText and label is natural {lang.name}. In narration write numbers as {lang.name} WORDS, never digits. No emoji. Exactly {n} scenes, {wmin}-{wmax} words in total.
 For each scene 'show' = ONE or TWO English sentences telling the 3D artist what is on screen (objects, which part moves / opens / lights up, camera, light). 'numbers' = 0-1 big on-screen figures from the facts.
 Look to match: {st['scene_hint']}.
@@ -178,6 +200,13 @@ Rules:
 - {lang.name} text must be correct, natural and short."""
     user += (f"\n\nSTYLE NOTE ({style}): {BS.STYLES[style]['label']}. az/el in degrees. For nature/story use slower wider moves (dist 3-9, el 5-18) with one close-up; "
              "for data keep el 12-30 and push in on the highlight; for tech use a deep micro-zoom (dist 0.3-0.9) and exploded views.")
+    if style == "zack_3d":
+        user += ("\nZACK NOTE: " + ("FIRST SCENE: the first 2 seconds show the SEALED hero from outside (the pipeline adds a dolly-zoom on top), so keep the camera at dist 4-5, el 12-20 until the hook is spoken; "
+                 if i == 0 else "") +
+                 "name an 'xray' track (0 -> 1: the shell turns translucent) and an 'explode' or 'cutaway' track; start the X-ray at the verb that reveals the inside. "
+                 "Use fov keys for drama: 28-32 for a tight micro shot, 40-50 for a wide reveal; 'roll' of 3-6 degrees on the surprise word. "
+                 "Camera path: wide sealed -> push to the shell -> through the cut-away to the hidden part -> micro-zoom (dist 0.3-0.9) -> pull back. "
+                 "Every scene ends on a callout with the exact figure.")
     return sys_json(lang), user
 
 
@@ -191,7 +220,7 @@ def scene_code(topic, i, n, narration, show, bible_obj, d, dur, style, hint, lan
     fixblock = ""
     if fix:
         fixblock = (f"\n\nYOUR PREVIOUS CODE WAS REJECTED. Fix every problem below, keep everything that works, and return the COMPLETE corrected code.\n"
-                    f"PROBLEMS:\n{fix}\nPREVIOUS CODE:\n```python\n{prev[:9000]}\n```")
+                    f"PROBLEMS:\n{fix}\nPREVIOUS CODE:\n```python\n{prev[:16000]}\n```")
     user = f"""Write the 3D scene {i + 1}/{n} of a video about "{topic}" ({dur:.1f} s). Style: {style} - {STYLE_CODE_HINT[style]}
 Narration ({lang.name}, for meaning): {narration}
 What must be seen: {show}

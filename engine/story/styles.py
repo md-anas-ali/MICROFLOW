@@ -1,5 +1,8 @@
-"""The four looks of the universal 3D engine and the keyword fallback that picks one when the AI classifier is unavailable.
+"""The five looks of the universal 3D engine and the keyword fallback that picks one when the AI classifier is unavailable.
 
+  zack_3d  Zack D. Films style 3D Shorts: 2-second curiosity hook, fast 30-40 s educational narration, X-ray / anatomical / mechanical
+           cross-sections, dolly-zoom + rack-focus camera, dark studio with three-point light, 1-2 word pop-in captions, SEAMLESS LOOP ending
+           (the last line flows straight back into the opening hook). The default when the AI is unsure.
   tech   dark studio, glossy floor, HDRI reflections only, exploded views + micro-zoom, bloom on glowing accents
   nature daylight photoreal outdoor: sky / outdoor HDRI, sun, real PBR ground, CC0 models (plants, rocks...), shallow DoF
   data   clean 3-D infographic: bars / rings / big numbers on a glossy light-navy stage, crisp and bright
@@ -12,6 +15,26 @@ from __future__ import annotations
 import re
 
 STYLES: dict[str, dict] = {
+    "zack_3d": {
+        "label": "Zack D. Films 3D (hook-first X-ray / cross-section explainer, seamless loop)",
+        "run": {"bg": "#05070b", "floor": "studio", "floor_color": "#070b10", "floor_rough": 0.12, "hide_env_from_camera": True, "world_strength": 0.5, "dof": True,
+                "fstop": 1.8, "shake": 0.003, "exposure": 0.15, "bloom_threshold": 0.8, "bloom_mix": -0.45, "detail": 1.3,
+                "rig": {"shake": 0.003},                      # scene 1 additionally gets the dolly-zoom hook (pipeline.program)
+                "lights": [{"kind": "AREA", "loc": (3.6, -3.8, 4.4), "energy": 1000, "color": "#fff1e0", "size": 2.4},
+                           {"kind": "AREA", "loc": (-4.0, -2.6, 2.2), "energy": 380, "color": "#9ec5ff", "size": 4.0},
+                           {"kind": "AREA", "loc": (-1.4, 4.2, 3.6), "energy": 1300, "color": "@accent", "size": 1.8}]},
+        "hdri": {"queries": ["studio", "small", "softbox"], "key": "hdri_studio", "categories": ["studio"]},
+        "textures": {"metal": ["metal plate", "brushed metal"], "concrete": ["concrete wall"]},
+        "bgm": "zack_3d", "sfx_default": ["impact", "whoosh", "click", "heartbeat"], "ambient": None,
+        "grade": "eq=contrast=1.1:saturation=1.15:gamma=0.97,colorbalance=rs=-0.04:bs=0.06:rh=0.05:bh=-0.04,vignette=PI/5,noise=alls=3:allf=t",
+        "arc": ("HOOK (first 2 seconds): an impossible question or a shocking claim over the sealed hero object with a dolly-zoom -> the object turns X-ray "
+                "(translucent shell, glowing silhouette) -> cut-away / cross-section to the first hidden mechanism -> micro-zoom into the part that "
+                "does the work, with a labelled number -> the surprising reason it works -> a final line that flows straight back into the opening hook (LOOP)"),
+        "scene_hint": ("dark studio, three-point light (warm key, cool fill, accent rim), translucent X-ray shells with glowing edges, anatomical / mechanical "
+                       "cross-sections, exploded layers, glowing flow of particles, micro detail, shallow depth of field with rack focus"),
+        "pacing": {"wps": (12, 17), "hook_seconds": 2.0, "target_seconds": (30, 40)},      # words per scene: 7 scenes -> 84-119 words -> 30-40 s
+        "loop": True, "captions": "zack",
+    },
     "tech": {
         "label": "Dark studio 3D (exploded view + micro-zoom)",
         "run": {"bg": "#04080c", "floor": "studio", "floor_color": "#0a1117", "floor_rough": 0.16, "hide_env_from_camera": True, "world_strength": 0.55, "dof": True,
@@ -69,6 +92,9 @@ STYLES: dict[str, dict] = {
 }
 
 KEYWORDS = {
+    "zack_3d": ["ভেতরে", "ভিতরে", "কীভাবে কাজ করে", "এক্স-রে", "অ্যানাটমি", "শরীর", "হৃৎপিণ্ড", "মস্তিষ্ক", "কোষ", "অঙ্গ", "inside", "how it works", "x-ray", "xray", "anatomy",
+                "cross-section", "cross section", "cutaway", "heart", "brain", "organ", "cell", "dna", "muscle", "bone", "blood", "lung", "engine", "turbine", "gear", "mechanism",
+                "inner workings", "under the hood", "what happens", "secret"],
     "data": ["পরিসংখ্যান", "শতাংশ", "তুলনা", "র‍্যাংক", "র্যাংক", "জিডিপি", "অর্থনীতি", "বাজেট", "জনসংখ্যা", "রেকর্ড", "সংখ্যা", "হার", "ডেটা", "statistics", "percent", "compare", "gdp", "ranking", "population", "data", "economy", "price", "market"],
     "nature": ["কৃষি", "চাষ", "ফসল", "ধান", "মাটি", "নদী", "বন", "গাছ", "বৃষ্টি", "বন্যা", "ঝড়", "পাহাড়", "সমুদ্র", "প্রাণী", "পাখি", "জলবায়ু", "পরিবেশ", "সূর্য", "agriculture", "farm", "crop", "soil", "river", "forest", "tree", "rain", "flood", "storm", "mountain", "ocean", "animal", "climate", "weather", "volcano", "earthquake"],
     "story": ["গল্প", "মা ", "বাবা", "স্মৃতি", "ভালোবাসা", "কষ্ট", "স্বপ্ন", "একাকী", "বন্ধু", "শৈশব", "সংগ্রাম", "জীবন", "প্রতীক্ষা", "ঈদ", "ফিরে", "story", "mother", "father", "memory", "love", "lonely", "dream", "childhood", "struggle", "sad", "hope"],
@@ -76,11 +102,14 @@ KEYWORDS = {
 }
 
 
+DEFAULT_STYLE = "zack_3d"
+
+
 def classify_keywords(topic: str) -> str:
     t = f" {topic.lower()} "
     score = {k: sum(1 for w in ws if w.lower() in t) for k, ws in KEYWORDS.items()}
-    best = max(score, key=lambda k: (score[k], k == "tech"))
-    return best if score[best] > 0 else "tech"
+    best = max(score, key=lambda k: (score[k], k == "zack_3d", k == "tech"))        # ties go to the signature look
+    return best if score[best] > 0 else DEFAULT_STYLE
 
 
 def resolve_style(name: str | None, topic: str) -> str:
@@ -92,7 +121,7 @@ def run_style(name: str, accent: str, bg: str | None = None, overrides: dict | N
     """The `style` dict handed to blender_runner.py: '@accent' placeholders become the real accent colour."""
     s = {**STYLES[name]["run"], **(overrides or {})}
     s["lights"] = [{**ln, "color": accent if ln.get("color") == "@accent" else ln.get("color", "#ffffff")} for ln in s.get("lights", [])]
-    if bg and name in ("tech", "data"):
+    if bg and name in ("tech", "data", "zack_3d"):
         s["bg"] = bg
     return s
 
@@ -101,8 +130,11 @@ def selftest() -> None:
     assert classify_keywords("microSD কার্ড কীভাবে কাজ করে") == "tech"
     assert classify_keywords("ধান চাষে মাটির ভূমিকা") == "nature"
     assert classify_keywords("বাংলাদেশের জনসংখ্যা তুলনা") == "data"
-    assert classify_keywords("zzz") == "tech"
+    assert classify_keywords("zzz") == DEFAULT_STYLE == "zack_3d"
+    assert classify_keywords("how the human heart works inside") == "zack_3d"
+    assert STYLES["zack_3d"]["pacing"]["target_seconds"] == (30, 40) and STYLES["zack_3d"]["loop"]
     assert resolve_style("NATURE", "x") == "nature" and resolve_style("bogus", "বৃষ্টি") == "nature"
+    assert run_style("zack_3d", "#22d3ee")["lights"][2]["color"] == "#22d3ee"
     st = run_style("tech", "#38bdf8")
     assert all(not ln["color"].startswith("@") for ln in st["lights"])
     assert re.fullmatch(r"#[0-9a-f]{6}", st["lights"][1]["color"])

@@ -35,7 +35,18 @@ def _fit_scene_count(sc: list, n: int) -> list:
     return sc
 
 
-def script_validator(n: int, wmin: int, wmax: int, lang: Language):
+_STOP = {"this", "that", "with", "from", "have", "what", "your", "their", "there", "which", "about", "into", "than", "then", "when", "does", "been", "just", "only", "every"}
+
+
+def loop_ok(hook: str, last: str) -> bool:
+    """Seamless-loop check: the final sentence must reuse a content word (stem of 4+ letters) of the opening hook, so that
+    'last line + hook' reads as one continuous thought when the Short restarts."""
+    toks = lambda t: [w for w in re.findall(r"\w+", t.lower()) if len(w) >= 4 and w not in _STOP]      # noqa: E731
+    stems = {w[:4] for w in toks(hook)}
+    return bool(stems & {w[:4] for w in toks(last)})
+
+
+def script_validator(n: int, wmin: int, wmax: int, lang: Language, hook_max: int = 14, loop: bool = False):
     def v(o):
         if not isinstance(o, dict):
             raise ValueError("not an object")
@@ -60,10 +71,15 @@ def script_validator(n: int, wmin: int, wmax: int, lang: Language):
         if not wmin <= words <= wmax:
             raise ValueError(f"total words {words} outside {wmin}-{wmax}")
         first = re.split(r"(?<=[।?!.؟۔])\s+|\.\.\.\s*", sc[0]["narration"])[0].strip()
-        if len(first.split()) > 14:
-            raise ValueError(f"the FIRST SENTENCE has {len(first.split())} words: make it a hook of at most 10 words")
+        if len(first.split()) > hook_max:
+            raise ValueError(f"the FIRST SENTENCE has {len(first.split())} words: make it a hook of at most {min(hook_max, 10)} words (about 2 seconds)")
         if any(first.lower().startswith(b) for b in lang.banned_openers):
             raise ValueError("the script starts with a greeting/intro: start with a surprising picture or question")
+        if loop:
+            last = [x for x in re.split(r"(?<=[।?!.؟۔])\s+|\.\.\.\s*", sc[-1]["narration"].strip()) if x.strip()][-1]
+            if not loop_ok(first, last):
+                raise ValueError("SEAMLESS LOOP: the LAST sentence must reuse the key word / phrase of the opening hook and end open, so that "
+                                 f"'last sentence + hook' reads as one thought. Hook: \"{first}\". Last sentence now: \"{last}\"")
         for k in ("title", "description", "thumbText"):
             if not str(o.get(k, "")).strip():
                 raise ValueError(f"missing {k}")
