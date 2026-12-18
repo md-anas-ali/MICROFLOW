@@ -121,12 +121,12 @@ jobs:
 
       - name: Checkout wake scripts
         if: steps.probe.outputs.use_gpu != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           sparse-checkout: scripts
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: steps.probe.outputs.use_gpu != 'true'
         with:
           python-version: '3.12'
@@ -171,13 +171,13 @@ jobs:
           (nvidia-smi -L || rocm-smi --showid) 2>/dev/null || echo "no GPU visible on this runner (CPU)"
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -192,7 +192,7 @@ jobs:
             libcairo2-dev libpango1.0-dev fonts-noto-core fonts-noto-color-emoji fonts-dejavu-core libraqm0
 
       - name: Cache npm and pip
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/pip
@@ -309,7 +309,7 @@ jobs:
 
       - name: Upload artifact (kept for the MacroFlow dispatcher)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: video-${{ inputs.job_id }}
           path: |
