@@ -332,10 +332,13 @@ SFX_TERMS = {
     "birds": ["birds morning"], "crowd": ["crowd murmur"], "water": ["stream water"], "fire": ["fire crackling"],
     "servo": ["servo motor", "mechanical whirr"], "beep": ["beep electronic"], "glitch": ["glitch digital"], "tractor": ["tractor engine"],
     "magnet": ["magnetic click"], "zoom": ["whoosh zoom"], "reveal": ["magic reveal", "sparkle"], "typing": ["keyboard typing"],
+    "bass_drop": ["bass drop", "cinematic sub drop", "trailer hit"], "mechanical_click": ["mechanical click", "latch click"], "fluid_whoosh": ["water whoosh", "liquid swoosh"],
+    "air_whoosh": ["air whoosh", "wind swoosh"], "xray_scan": ["scanner sweep", "scan beep"],
 }
 BGM_TERMS = {
     "tech": ["tech electronic ambient", "futuristic ambient", "synth ambient"], "nature": ["acoustic ambient nature", "gentle guitar", "peaceful ambient"],
-    "data": ["corporate ambient", "minimal electronic", "upbeat documentary"], "story": ["emotional piano", "cinematic strings", "sad piano"],
+    "data": ["corporate ambient", "minimal electronic", "upbeat documentary"],
+    "zack_3d": ["dark ambient suspense", "cinematic tension drone", "dark ambient"], "story": ["emotional piano", "cinematic strings", "sad piano"],
 }
 PD_LICENSES = ("cc0", "pdm", "pd", "public domain", "cc-zero")
 
