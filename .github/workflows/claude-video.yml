@@ -3,8 +3,9 @@ name: AI Video Factory (FreeLLMAPI hybrid engine)
 run-name: video ${{ inputs.job_id }}
 
 # Fully autonomous, zero-cost video factory on a headless ubuntu-latest runner:
-#   FreeLLMAPI gateway (:8000) -> trend_researcher.py (browser-use) -> python -m engine (hybrid visuals, Gemini/Edge voice)
+#   FreeLLMAPI gateway (:8000) -> trend_researcher.py (browser-use) -> python -m engine (Zack-style 3D visuals, Edge voice, word captions)
 #   -> finalize.py -> GitHub Release (the .mp4 survives the runner).
+# GPU: a free ephemeral multi-GPU pool is auto-woken by the check-gpu-runner job (see docs/FREE_GPU_SETUP.md); CPU runner = last resort.
 # Every LLM call of every tool goes through http://localhost:8000/v1. The previous Claude-Code-agent version of this file
 # is kept in docs/legacy/claude-video-agent.yml.bak.
 
@@ -38,14 +39,18 @@ on:
         required: false
         default: 'auto'
       style:
-        description: 'Optional engine look: tech | nature | data | story (empty = AI decides)'
+        description: 'Engine look: zack_3d | tech | nature | data | story (empty = zack_3d / AI decides)'
+        required: false
+        default: 'zack_3d'
+      runner:
+        description: 'Optional manual runner label override (empty = automatic: free GPU pool, else ubuntu-latest CPU)'
         required: false
         default: ''
 
 permissions:
   contents: write
 
-# One lane per job_id (was a single global lane): this is what lets several video jobs run in parallel on the GPU pool.
+# One lane per job_id (was a single global lane): lets several video jobs run in parallel on the GPU pool.
 # The same job_id is still never run twice at once.
 concurrency:
   group: ai-video-factory-${{ inputs.job_id || github.run_id }}
@@ -156,17 +161,17 @@ jobs:
 
   factory:
     needs: check-gpu-runner
-    runs-on: ${{ fromJSON(needs.check-gpu-runner.outputs.runs_on || '"ubuntu-latest"') }}
+    runs-on: ${{ inputs.runner || fromJSON(needs.check-gpu-runner.outputs.runs_on || '"ubuntu-latest"') }}
     timeout-minutes: 180
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Runner info
         run: |
           echo "runner: ${{ runner.name }} | gpu pool: ${{ needs.check-gpu-runner.outputs.use_gpu }} (${{ needs.check-gpu-runner.outputs.gpu_online }} online)"
           (nvidia-smi -L || rocm-smi --showid) 2>/dev/null || echo "no GPU visible on this runner (CPU)"
+
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
@@ -176,15 +181,15 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: System packages (xvfb, ffmpeg, blender, fonts, cairo/pango)
+      - name: System packages (xvfb, ffmpeg, sox, blender, fonts, cairo/pango for Manim)
         timeout-minutes: 15
         run: |
           # self-hosted notebooks usually run as root without sudo (connect_gpu_runner.py adds a shim); tolerate both
           SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo"
           export DEBIAN_FRONTEND=noninteractive
           $SUDO apt-get update -y
-          $SUDO apt-get install -y xvfb ffmpeg blender jq pkg-config python3-dev \
-            libcairo2-dev libpango1.0-dev fonts-noto-core fonts-noto-color-emoji libraqm0
+          $SUDO apt-get install -y xvfb ffmpeg sox libsox-fmt-all blender jq pkg-config python3-dev \
+            libcairo2-dev libpango1.0-dev fonts-noto-core fonts-noto-color-emoji fonts-dejavu-core libraqm0
 
       - name: Cache npm and pip
         uses: actions/cache@v4
@@ -196,7 +201,7 @@ jobs:
           key: ${{ runner.os }}-video-factory-v2-${{ hashFiles('engine/requirements.txt', 'engine/visual/remotion_template/package-lock.json') }}
           restore-keys: ${{ runner.os }}-video-factory-v2-
 
-      - name: Python deps - engine (Manim, Edge-TTS, google-genai) in the main environment
+      - name: Python deps - engine (Manim, Edge-TTS, faster-whisper) in the main environment
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r engine/requirements.txt opencv-python-headless
@@ -215,8 +220,9 @@ jobs:
         working-directory: engine/visual/remotion_template
         run: npm ci --no-audit --no-fund
 
-      - name: Claude Code CLI
-        run: npm install -g @anthropic-ai/claude-code
+      - name: Prefetch the faster-whisper alignment model (word-level caption fallback)
+        continue-on-error: true
+        run: python -c "from faster_whisper import WhisperModel; WhisperModel('tiny', device='cpu', compute_type='int8'); print('whisper tiny ready')"
 
       - name: Start FreeLLMAPI on :8000 and add provider keys
         # `npx freellmapi` is only a client-config CLI (setup-claude, launch, keys); the gateway SERVER is the freellmapi repo.
@@ -268,9 +274,11 @@ jobs:
       - name: Produce the video (engine - hybrid visuals and dual voice)
         timeout-minutes: 150
         env:
-          # the gateway is the ONLY LLM route: no provider keys are handed to the engine (Gemini key is for TTS only)
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # the gateway is the ONLY LLM route: no provider keys are handed to the engine; voice = Edge TTS (free, word timestamps)
+          ENGINE_USE_GATEWAY: '1'
           ENGINE_GATEWAY_FALLBACK: '0'
+          ENGINE_TTS_ORDER: 'edge'
+          ENGINE_GPU: 'auto'
           ENGINE_LOCAL_MODELS: '0'          # no local Qwen download: FreeLLMAPI is the only LLM route
           ENGINE_GATEWAY_RETRIES: '8'       # the gateway benches a stalled model itself, so retrying it reaches a healthy one
           ENGINE_TOPIC: ${{ inputs.topic }}
@@ -282,8 +290,6 @@ jobs:
           ENGINE_KEEP_WORK: '0'
           COMFYUI_URL: ${{ secrets.COMFYUI_URL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ANTHROPIC_BASE_URL: http://127.0.0.1:8000
-          ANTHROPIC_AUTH_TOKEN: ${{ env.FREELLMAPI_API_KEY }}
         run: |
           mkdir -p output
           ARGS=(--language "$ENGINE_LANGUAGE" --scenes "$ENGINE_SCENES" --out output)
