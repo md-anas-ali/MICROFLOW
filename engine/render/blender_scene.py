@@ -14,8 +14,15 @@ Scene code contract (Z up, metres, floor at z=0, hero fits about 3 x 3 x 2 aroun
   ends with nothing special: build and update are looked up by name.  K is the toolkit documented in prompts_blender.API_DOC.
 Everything in the stage (world, HDRI, lights, floor, camera, DoF, shake, motion blur, bloom, colour management) is done HERE, not by the model.
 Ultra-fine detail is ENFORCED after build(): every mesh gets a bevel, every material gets micro-bump + roughness variation.
+
+Cinema helpers on the kit (Zack-style 3D): K.xray / K.cutaway (translucent anatomical cross-sections), K.studio_light (three-point + HDRI),
+K.cam_rig (dolly zoom, tracking truck, handheld / impact shake) and K.focus (depth-of-field focus + rack focus).
+Hardware: program.json "gpu" = "OPTIX" | "CUDA" | "" (decided by engine/render/hardware.py). With a GPU Cycles renders on it, without one it
+falls back to an optimised Cycles-CPU / EEVEE setup. Both denoise; motion blur follows program.json "motion_blur". No software-GL override here.
+Limits (relaxed): 350 lines of scene code, 2500 objects, 2.5 M triangles - memory is purged after build and before every render.
 """
 import ast
+import gc
 import json
 import math
 import os
@@ -29,11 +36,16 @@ import bpy
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Euler, Matrix, Quaternion, Vector
 
+MAX_LINES, MAX_OBJECTS, MAX_TRIS = 350, 2500, 2_500_000
+BEVEL_BUDGET = 1400                      # bevel modifiers are the costliest "free" detail: beyond this only the biggest meshes get one
 ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 PROG = json.load(open(ARGS[0], encoding="utf-8"))
 REPORT = ARGS[1]
 SCENE = bpy.context.scene
 ERRORS, WARNINGS = [], []
+HW = {"device": "CPU", "backend": "", "denoiser": ""}      # filled by setup_render(), written into the report
+# camera rig layered ON TOP of the director's camera (see Kit.cam_rig / Kit.focus). All values are optional.
+RIG = {"dolly_zoom": None, "track": None, "shake": None, "shake_hits": [], "hit_amp": 0.03, "focus_keys": [], "rack": 0.6, "fstop": None}
 T0 = time.time()
 
 
@@ -118,6 +130,63 @@ def shake(t, amp):
     """Subtle handheld camera shake: a sum of incommensurate sines (deterministic, smooth)."""
     s = lambda f, p: math.sin(t * f + p)                                                # noqa: E731
     return (amp * (s(5.3, 0.3) + 0.5 * s(11.7, 1.9)), amp * (s(4.1, 2.2) + 0.5 * s(9.3, 0.7)), amp * 0.6 * (s(6.7, 1.1) + 0.5 * s(13.1, 2.5)))
+
+
+def rig_apply(t, pos, look, fov, rig, resolve_focus=None):
+    """Layer the rig on the director's camera. Pure maths (no bpy): returns (pos, look, fov, extra_shake_xyz).
+    dolly zoom : the camera moves along its view axis while the lens zooms the opposite way, so the hero keeps its size and the room warps
+    track      : a lateral truck (+ optional lift) in the camera's own right / up direction, the look-at follows by `parallax` (0..1)"""
+    P, L = Vector(pos), Vector(look)
+    fwd = L - P
+    if fwd.length < 1e-6:
+        return list(pos), list(look), fov, (0.0, 0.0, 0.0)
+    fwd.normalize()
+    right = fwd.cross(Vector((0, 0, 1)))
+    right = right.normalized() if right.length > 1e-4 else Vector((1, 0, 0))
+    up = right.cross(fwd).normalized()
+    dz = rig.get("dolly_zoom")
+    if dz:
+        t0, t1 = float(dz.get("t0", 0.0)), float(dz.get("t1", 2.0))
+        u = EASE.get(dz.get("ease"), EASE["inOut"])(max(0.0, min(1.0, (t - t0) / max(1e-6, t1 - t0))))
+        zoom = max(0.2, min(4.0, float(dz.get("zoom", 1.4))))
+        fov2 = max(12.0, min(80.0, fov * zoom ** u))
+        k = math.tan(math.radians(fov) / 2) / max(1e-6, math.tan(math.radians(fov2) / 2))   # keeps the subject width constant
+        P = L + (P - L) * k
+        fov = fov2
+    tr = rig.get("track")
+    if tr:
+        t0, t1 = float(tr.get("t0", 0.0)), float(tr.get("t1", 3.0))
+        u = EASE.get(tr.get("ease"), EASE["inOut"])(max(0.0, min(1.0, (t - t0) / max(1e-6, t1 - t0))))
+        off = right * float(tr.get("dx", 0.6)) * u + up * float(tr.get("dz", 0.0)) * u
+        P, L = P + off, L + off * float(tr.get("parallax", 0.5))
+    sx = sy = sz = 0.0
+    hits = rig.get("shake_hits") or []
+    if hits:
+        a = float(rig.get("hit_amp", 0.03))
+        for h in hits:
+            if t >= h:
+                d = math.exp(-(t - h) / 0.14) * a
+                sx += d * math.sin((t - h) * 58.0)
+                sz += d * math.sin((t - h) * 71.0 + 1.3)
+    return list(P), list(L), fov, (sx, sy, sz)
+
+
+def rig_focus_distance(t, keys, rack, cam_pos, resolve, default):
+    """Distance from the camera to the focus target, with smooth rack-focus between keys [(t, anchor), ...]."""
+    if not keys:
+        return default
+    cp = Vector(cam_pos)
+
+    def dist_of(anchor):
+        p = resolve(anchor)
+        return (Vector(p) - cp).length if p else default
+    keys = sorted(keys, key=lambda k: k[0])
+    cur = dist_of(keys[0][1])
+    for (_, a0), (tk, a1) in zip(keys, keys[1:]):
+        u = max(0.0, min(1.0, (t - (tk - rack)) / max(1e-6, rack)))
+        if u > 0:
+            cur = lerp(dist_of(a0), dist_of(a1), EASE["soft"](u))
+    return max(0.05, cur)
 
 
 # ------------------------------------------------------------------------------------ the kit ----
@@ -651,14 +720,152 @@ class Kit:
             o.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
         return o
 
+    # ---- CINEMA: X-ray / cutaway shaders ---------------------------------------------------------------------------------
+    def xray(self, target=None, color="#38bdf8", opacity=0.12, rim=2.6, core="#06121c", name="xray"):
+        """Translucent X-ray shell: transparent in the middle, glowing at the silhouette (fresnel), so the parts INSIDE stay visible.
+        target = object / list of objects whose materials are replaced (None: just return the material). opacity = how solid the
+        centre is (0 = glass-clear .. 1 = opaque). Fade it in a scene with K.xray_fade(mat, p) from update() (p 0 = solid body, 1 = X-ray)."""
+        m = self.mat(color="#000000", rough=0.35, name=name, micro=0.0)
+        m["xray"], m["x_op"] = 1, float(opacity)
+        nt = m.node_tree
+        out, pr = nt.nodes.get("Material Output"), nt.nodes.get("Principled BSDF")
+        _val(pr, "Base Color", hexc(core))
+        _val(pr, "Roughness", 0.5)
+        lw, mr = nt.nodes.new("ShaderNodeLayerWeight"), nt.nodes.new("ShaderNodeMapRange")
+        _val(lw, "Blend", 0.25)
+        nt.links.new(lw.outputs["Fresnel"], mr.inputs["Value"])
+        _val(mr, "From Min", 0.0)
+        _val(mr, "From Max", 1.0)
+        _val(mr, "To Min", float(opacity))
+        _val(mr, "To Max", 1.0)
+        em, tr, add, mix = (nt.nodes.new("ShaderNodeEmission"), nt.nodes.new("ShaderNodeBsdfTransparent"),
+                            nt.nodes.new("ShaderNodeAddShader"), nt.nodes.new("ShaderNodeMixShader"))
+        _val(em, "Color", hexc(color))
+        mulr = nt.nodes.new("ShaderNodeMath")
+        mulr.operation = "MULTIPLY"
+        nt.links.new(lw.outputs["Fresnel"], mulr.inputs[0])
+        mulr.inputs[1].default_value = float(rim)
+        nt.links.new(mulr.outputs[0], em.inputs["Strength"])
+        nt.links.new(pr.outputs["BSDF"], add.inputs[0])
+        nt.links.new(em.outputs["Emission"], add.inputs[1])
+        nt.links.new(mr.outputs["Result"], mix.inputs["Fac"])
+        nt.links.new(tr.outputs["BSDF"], mix.inputs[1])
+        nt.links.new(add.outputs["Shader"], mix.inputs[2])
+        nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+        m["x_node"] = mr.name
+        for prop, val in (("blend_method", "BLEND"), ("surface_render_method", "BLENDED"), ("show_transparent_back", False), ("use_backface_culling", False)):
+            _set(m, prop, val)
+        if target is not None:
+            for o in (target if isinstance(target, (list, tuple)) else [target]):
+                if getattr(o, "data", None) is not None and hasattr(o.data, "materials"):
+                    o.data.materials.clear()
+                    o.data.materials.append(m)
+        return m
+
+    def xray_fade(self, mat, p):
+        """p = 0 -> the shell is solid, p = 1 -> full X-ray. Keyed on the current frame so the baked animation carries it."""
+        try:
+            node = mat.node_tree.nodes[mat["x_node"]]
+            s = node.inputs["To Min"]
+            s.default_value = lerp(1.0, float(mat.get("x_op", 0.12)), max(0.0, min(1.0, float(p))))
+            try:
+                s.keyframe_insert("default_value", frame=SCENE.frame_current)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001 - a missing node must never kill update()
+            pass
+
+    def cutaway(self, obj, axis="y", offset=0.0, keep_negative=True, size=8.0):
+        """Slice a mesh open (boolean difference with an invisible box that is parented to it, so it follows explode / rotate)."""
+        ax = "xyz".index(axis.lower())
+        loc = [0.0, 0.0, 0.0]
+        loc[ax] = offset + (size / 2 if keep_negative else -size / 2)           # the cutter fills the half-space that is removed
+        cutter = self.box(size, size, size, None, tuple(loc), name="cutter", parent=obj)
+        cutter["no_detail"] = 1
+        cutter.hide_render = True
+        _set(cutter, "display_type", "WIRE")
+        md = obj.modifiers.new("cutaway", "BOOLEAN")
+        _set(md, "operation", "DIFFERENCE")
+        _set(md, "operand_type", "OBJECT")
+        md.object = cutter
+        _set(md, "solver", "FAST")
+        return cutter
+
+    # ---- CINEMA: three-point + HDRI studio light ---------------------------------------------------------------------------
+    def studio_light(self, target=(0, 0, 0.8), key=1.0, fill=0.35, rim=1.1, key_color="#fff1e0", fill_color="#9ec5ff", rim_color=None,
+                     hdri=None, radius=4.5, replace=True):
+        """Key (warm, front-right, high) + fill (cool, front-left, soft) + rim / back light (accent colour, behind and above) around `target`,
+        plus an optional HDRI strength (reflections / ambient). replace=True removes the stage's default lights first. Returns the 3 lights."""
+        tv = target.matrix_world.translation.copy() if isinstance(target, bpy.types.Object) else Vector(target)
+        if replace:
+            for o in list(SCENE.objects):
+                if o.type == "LIGHT" and o.name.startswith("stage"):
+                    bpy.data.objects.remove(o, do_unlink=True)
+        accent = rim_color or (self.p.get("palette") or {}).get("accent") or "#38bdf8"
+        R = float(radius)
+        lights = {
+            "key": self.light("AREA", (tv.x + R * 0.80, tv.y - R * 0.90, tv.z + R * 0.90), 950 * key, key_color, 2.4, tv, name="studio_key"),
+            "fill": self.light("AREA", (tv.x - R * 0.90, tv.y - R * 0.60, tv.z + R * 0.35), 380 * fill, fill_color, 4.0, tv, name="studio_fill"),
+            "rim": self.light("AREA", (tv.x - R * 0.30, tv.y + R * 0.90, tv.z + R * 0.75), 1300 * rim, accent, 1.8, tv, name="studio_rim")}
+        if hdri is not None and SCENE.world and SCENE.world.use_nodes:
+            for n in SCENE.world.node_tree.nodes:
+                if n.type == "BACKGROUND":
+                    _val(n, "Strength", float(hdri))
+        return lights
+
+    # ---- CINEMA: camera rig + depth of field -------------------------------------------------------------------------------
+    def cam_rig(self, profile=None, dolly_zoom=None, track=None, shake=None, shake_hits=None, hit_amp=None, focus=None, fstop=None):
+        """Dynamic camera layered on the director's plan (the director still aims the camera; the rig adds cinema moves on top).
+          profile    'hook' (dolly zoom over the first 2 s + soft handheld) | 'steady' | 'impact' (shake hits) | 'truck' (slow lateral track)
+          dolly_zoom {t0, t1, zoom}   zoom > 1: camera pushes in while the lens widens (vertigo); < 1: pulls back while the lens tightens
+          track      {t0, t1, dx, dz, parallax}   lateral truck in metres
+          shake      handheld amplitude in metres (0.002 subtle .. 0.01 documentary); shake_hits = [t, ...] decaying impacts (e.g. a bass drop)
+          focus      anchor name to keep in focus;  fstop  aperture (1.4 very shallow .. 8 deep)"""
+        presets = {"hook": {"dolly_zoom": {"t0": 0.0, "t1": 2.0, "zoom": 1.35}, "shake": 0.0035, "shake_hits": [0.05]},
+                   "impact": {"shake": 0.003, "shake_hits": [0.05]}, "truck": {"track": {"t0": 0.0, "t1": 4.0, "dx": 0.7, "parallax": 0.6}, "shake": 0.0025},
+                   "steady": {"shake": 0.0015}}
+        cfg = dict(presets.get(profile or "", {}))
+        for k, v in (("dolly_zoom", dolly_zoom), ("track", track), ("shake", shake), ("shake_hits", shake_hits), ("hit_amp", hit_amp)):
+            if v is not None:
+                cfg[k] = v
+        for k, v in cfg.items():
+            if k == "dolly_zoom" and v is not None:
+                v = dict(v) if isinstance(v, dict) else ({"t0": v[0], "t1": v[1], "zoom": v[2]} if isinstance(v, (list, tuple)) and len(v) == 3 else {"t0": 0.0, "t1": 2.0, "zoom": 1.35})
+            elif k == "track" and isinstance(v, (list, tuple)):
+                v = {"t0": v[0], "t1": v[1], "dx": v[2]}
+            elif k == "shake_hits":
+                v = [float(x) for x in (v or [])][:12]
+            RIG[k] = v
+        if focus is not None or fstop is not None:
+            self.focus(focus, fstop)
+        return RIG
+
+    def focus(self, anchor=None, fstop=None, keys=None, rack=None):
+        """Depth-of-field control. anchor: keep this anchor sharp (everything else falls off with the f-stop). keys=[(t, anchor), ...]
+        racks focus from one anchor to the next over `rack` seconds (default 0.6) before each key time. fstop: 1.4 .. 8."""
+        if keys:
+            RIG["focus_keys"] = [(float(t), str(a)) for t, a in keys][:8]
+        elif anchor is not None:
+            RIG["focus_keys"] = [(0.0, str(anchor))]
+        if rack is not None:
+            RIG["rack"] = max(0.1, float(rack))
+        if fstop is not None:
+            RIG["fstop"] = max(0.8, min(22.0, float(fstop)))
+        return RIG
+
+    dof = focus                                                  # alias: K.dof(anchor, fstop)
+
     # ---- ENFORCED micro-detail (runs after build, whatever the model wrote)
     def enforce_detail(self):
-        stats = {"bevel": 0, "bump": 0, "meshes": 0}
+        stats = {"bevel": 0, "bump": 0, "meshes": 0, "bevel_skipped": 0}
         for o in list(SCENE.objects):
             if o.type != "MESH" or o.get("no_detail"):
                 continue
             stats["meshes"] += 1
             if o.name.startswith("FLOOR"):
+                continue
+            if stats["bevel"] >= BEVEL_BUDGET and len(o.data.polygons) > 400:     # huge scenes: keep the bevel for small / hero meshes only
+                stats["bevel_skipped"] += 1
                 continue
             if not any(md.type == "BEVEL" for md in o.modifiers) and len(o.data.polygons) < 30000:
                 dims = [x for x in o.dimensions if x > 1e-5]
@@ -678,20 +885,71 @@ class Kit:
 
 
 K = Kit(PROG)
+try:
+    K.cam_rig(**(PROG.get("style", {}).get("rig") or {}))              # the style preset (e.g. zack_3d: dolly-zoom hook) sets the default rig
+except Exception as _e:  # noqa: BLE001
+    WARNINGS.append(f"style rig ignored ({str(_e)[:80]})")
 
 
 # ------------------------------------------------------------------------------------- stage ----
+def configure_cycles(c):
+    """Cycles on the best device: an NVIDIA GPU (OPTIX, else CUDA) when program.json says so / one is found, otherwise an optimised CPU
+    setup. Always denoised. Never raises: any device problem degrades to CPU."""
+    want = str(PROG.get("gpu") or "").upper()
+    used = "CPU"
+    if want in ("OPTIX", "CUDA", "AUTO"):
+        try:
+            prefs = bpy.context.preferences.addons["cycles"].preferences
+            for dev_type in ([want] if want in ("OPTIX", "CUDA") else ["OPTIX", "CUDA"]):
+                if not _set(prefs, "compute_device_type", dev_type):
+                    continue
+                try:
+                    prefs.get_devices()
+                except Exception:  # noqa: BLE001 - the refresh call was renamed between Blender versions
+                    try:
+                        prefs.refresh_devices()
+                    except Exception:  # noqa: BLE001
+                        pass
+                gpus = [d for d in prefs.devices if d.type == dev_type]
+                if gpus:
+                    for d in prefs.devices:
+                        d.use = d.type == dev_type              # GPU only: a CPU in the mix only slows the tiles down
+                    used = dev_type
+                    break
+        except Exception as e:  # noqa: BLE001
+            WARNINGS.append(f"GPU setup failed, CPU used ({str(e)[:90]})")
+    c.device = "GPU" if used != "CPU" else "CPU"
+    c.samples = int(PROG.get("samples", 24))
+    _set(c, "use_adaptive_sampling", True)
+    _set(c, "adaptive_threshold", 0.02 if used != "CPU" else 0.04)
+    _set(c, "use_denoising", True)                                  # denoising lets a low sample count look clean (also with motion blur)
+    den = "OPTIX" if used == "OPTIX" else "OPENIMAGEDENOISE"
+    _set(c, "denoiser", den)
+    _set(c, "denoising_use_gpu", used != "CPU")
+    if used == "CPU":                                               # optimised CPU path: fewer bounces, no caustics, persistent BVH
+        _set(c, "max_bounces", 4)
+        _set(c, "diffuse_bounces", 2)
+        _set(c, "glossy_bounces", 3)
+        _set(c, "transmission_bounces", 4)
+        _set(c, "transparent_max_bounces", 6)
+        _set(c, "caustics_reflective", False)
+        _set(c, "caustics_refractive", False)
+        _set(c, "sample_clamp_indirect", 8.0)
+    else:
+        _set(c, "max_bounces", 8)
+        _set(c, "transparent_max_bounces", 10)
+        _set(c, "sample_clamp_indirect", 12.0)
+    _set(SCENE.render, "use_persistent_data", True)                 # keep the BVH between frames of the animation
+    _set(SCENE.render, "threads_mode", "AUTO")
+    HW.update(device="GPU" if used != "CPU" else "CPU", backend=used if used != "CPU" else "", denoiser=den)
+
+
 def setup_render():
     sc = SCENE
     eng = (PROG.get("engine") or "EEVEE").upper()
     if eng == "CYCLES":
         sc.render.engine = "CYCLES"
-        c = sc.cycles
-        c.device = "CPU"
-        c.samples = int(PROG.get("samples", 24))
-        _set(c, "use_denoising", True)
-        _set(c, "use_adaptive_sampling", True)
-        _set(c, "max_bounces", 6)
+        configure_cycles(sc.cycles)
     else:
         for name in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
             if _set(sc.render, "engine", name):
@@ -726,20 +984,23 @@ def setup_render():
             break
     vs.exposure = float(PROG["style"].get("exposure", 0.0))
     # --- bloom / glare in the compositor
-    sc.use_nodes = True
-    nt = sc.node_tree
-    nt.nodes.clear()
-    rl, comp = nt.nodes.new("CompositorNodeRLayers"), nt.nodes.new("CompositorNodeComposite")
-    gl = nt.nodes.new("CompositorNodeGlare")
-    for kind in ("BLOOM", "FOG_GLOW"):
-        if _set(gl, "glare_type", kind):
-            break
-    _set(gl, "quality", "MEDIUM")
-    _set(gl, "threshold", max(1.0, float(PROG["style"].get("bloom_threshold", 0.9))))
-    _set(gl, "size", 5)
-    _set(gl, "mix", min(-0.7, float(PROG["style"].get("bloom_mix", -0.55))))
-    nt.links.new(rl.outputs["Image"], gl.inputs["Image"])
-    nt.links.new(gl.outputs["Image"], comp.inputs["Image"])
+    try:
+        sc.use_nodes = True
+        nt = sc.node_tree
+        nt.nodes.clear()
+        rl, comp = nt.nodes.new("CompositorNodeRLayers"), nt.nodes.new("CompositorNodeComposite")
+        gl = nt.nodes.new("CompositorNodeGlare")
+        for kind in ("BLOOM", "FOG_GLOW"):
+            if _set(gl, "glare_type", kind):
+                break
+        _set(gl, "quality", "MEDIUM")
+        _set(gl, "threshold", max(1.0, float(PROG["style"].get("bloom_threshold", 0.9))))
+        _set(gl, "size", 5)
+        _set(gl, "mix", min(-0.7, float(PROG["style"].get("bloom_mix", -0.55))))
+        nt.links.new(rl.outputs["Image"], gl.inputs["Image"])
+        nt.links.new(gl.outputs["Image"], comp.inputs["Image"])
+    except Exception as e:  # noqa: BLE001 - the compositor API changed in Blender 5.x: render without bloom rather than fail
+        WARNINGS.append(f"bloom compositor skipped ({type(e).__name__}: {str(e)[:70]})")
     r.image_settings.file_format = "JPEG" if PROG.get("mode") == "render" else "PNG"
     r.image_settings.quality = 96
 
@@ -862,6 +1123,8 @@ def lint(code):
             errs.append(f"line {n.lineno}: {n.value.id}.{n.attr} is not allowed")
         elif isinstance(n, ast.Attribute) and n.attr in ("time",) and isinstance(n.value, ast.Name) and n.value.id == "random":
             errs.append(f"line {n.lineno}: non-deterministic call; use K.rng(seed)")
+    if len(SRC_LINES) > MAX_LINES:
+        errs.append(f"the code has {len(SRC_LINES)} lines (limit {MAX_LINES}): write a leaner scene")
     if not any(isinstance(n, ast.FunctionDef) and n.name == "build" for n in ast.walk(tree)):
         errs.append("build(ctx) is missing")
     if not any(isinstance(n, ast.FunctionDef) and n.name == "update" for n in ast.walk(tree)):
@@ -912,8 +1175,11 @@ def make_camera():
 def cam_pose(t):
     global CAM_PREV_Q
     pos, look, dist, fov, roll = camera_at(PROG["camera"], t, CTX.resolve)
-    amp = float(PROG["style"].get("shake", 0.0035)) * min(1.0, dist / 2.0 + 0.2)
+    pos, look, fov, hit = rig_apply(t, pos, look, fov, RIG)        # cinema moves on top of the director's plan (dolly zoom, truck, impacts)
+    dist = max(0.05, (Vector(pos) - Vector(look)).length)
+    amp = (float(RIG["shake"]) if RIG.get("shake") is not None else float(PROG["style"].get("shake", 0.0035))) * min(1.0, dist / 2.0 + 0.2)
     sx, sy, sz = shake(t, amp)
+    sx, sy, sz = sx + hit[0], sy + hit[1], sz + hit[2]
     pos = [pos[0] + sx, pos[1] + sy, pos[2] + sz]
     look = [look[0] + sx * 0.5, look[1] + sy * 0.5, look[2] + sz * 0.5]
     CAM.location = Vector(pos)
@@ -926,7 +1192,9 @@ def cam_pose(t):
     CAM_PREV_Q = q.copy()
     CAM.rotation_quaternion = q
     CAM.data.angle = math.radians(max(12.0, min(80.0, fov)))
-    CAM.data.dof.focus_distance = max(0.05, dist)
+    CAM.data.dof.focus_distance = rig_focus_distance(t, RIG.get("focus_keys"), float(RIG.get("rack", 0.6)), pos, CTX.resolve, max(0.05, dist))
+    if RIG.get("fstop"):
+        CAM.data.dof.aperture_fstop = float(RIG["fstop"])
 
 
 def screen_of(name):
@@ -939,6 +1207,19 @@ def screen_of(name):
     return [round(float(v.x), 4), round(1.0 - float(v.y), 4), 1 if ok else 0]
 
 
+def cleanup_memory():
+    """Drop everything nothing uses any more (removed default lights, replaced materials, orphan meshes / images) and collect garbage:
+    scenes of up to 2500 objects / 2.5 M triangles must leave room for the render itself."""
+    try:
+        for coll in (bpy.data.meshes, bpy.data.curves, bpy.data.materials, bpy.data.lights, bpy.data.images, bpy.data.textures, bpy.data.node_groups):
+            for blk in list(coll):
+                if blk.users == 0:
+                    coll.remove(blk)
+    except Exception:  # noqa: BLE001 - cleanup is best effort
+        pass
+    gc.collect()
+
+
 def mesh_stats():
     tris = objs = 0
     for o in SCENE.objects:
@@ -949,7 +1230,8 @@ def mesh_stats():
 
 
 def write_report(extra):
-    rep = {"ok": not ERRORS, "errors": ERRORS[:10], "warnings": WARNINGS[:12], "engine": SCENE.render.engine, "blender": bpy.app.version_string, "seconds": round(time.time() - T0, 1)}
+    rep = {"ok": not ERRORS, "errors": ERRORS[:10], "warnings": WARNINGS[:12], "engine": SCENE.render.engine, "blender": bpy.app.version_string, "seconds": round(time.time() - T0, 1),
+           "hardware": dict(HW)}
     rep.update(extra)
     json.dump(rep, open(REPORT, "w", encoding="utf-8"), ensure_ascii=False)
 
@@ -976,11 +1258,13 @@ def main():
             ERRORS.append(f"anchor '{need}' was never registered: call ctx.anchor('{need}', <object>, [dx,dy,dz]) in build() on the real part it means")
     det = K.enforce_detail()
     bpy.context.view_layer.update()
+    cleanup_memory()
     objs, tris = mesh_stats()
     if objs < 3:
         ERRORS.append(f"the scene has only {objs} mesh object(s): build the hero object from many parts (layers, screws, ribs, traces)")
-    if objs > 1800 or tris > 1_800_000:
-        ERRORS.append(f"too heavy ({objs} objects, {tris} triangles): use linked duplicates (K.scatter), fewer segments; limits 1800 objects / 1.8M triangles")
+    if objs > MAX_OBJECTS or tris > MAX_TRIS:
+        ERRORS.append(f"too heavy ({objs} objects, {tris} triangles): use linked duplicates (K.scatter), fewer segments; limits {MAX_OBJECTS} objects / {MAX_TRIS / 1e6:.1f}M triangles")
+        cleanup_memory()
     # ---- probe poses: errors in update(), NaN, anchors on screen when their callouts are shown
     times = [float(x) for x in PROG.get("times", [])] or [PROG["durationSec"] * 0.5]
     screen, offscreen = {}, []
@@ -1060,6 +1344,7 @@ def main():
         return write_report({"detail": det})
     SCENE.frame_start, SCENE.frame_end = 0, n - 1
     SCENE.render.filepath = os.path.join(PROG["out_dir"], "f_")
+    cleanup_memory()
     done = {"n": 0}
 
     def _post(*_a):

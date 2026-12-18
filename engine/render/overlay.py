@@ -28,6 +28,11 @@ def hex_rgb(h: str, d=(56, 189, 248)):
         return d
 
 
+def typography_rgb(h: str) -> tuple:
+    h = h.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
 def clamp01(v):
     return 0.0 if v < 0 else 1.0 if v > 1 else v
 
@@ -56,6 +61,8 @@ class Overlay:
         self.path = prog.get("screen_path") or {}                   # {anchor: [[x,y,vis], ...]} one entry per RENDERED frame
         self.rfps = float(prog.get("render_fps") or 30)
         self.grad = self._bottom_gradient()
+        self.zack = prog.get("caption_style") == "zack" and bool(prog.get("zack"))
+        self._zsp: dict = {}
 
     # ---------------------------------------------------------------- helpers ----
     def font(self, size: int):
@@ -278,20 +285,81 @@ class Overlay:
         sp = self._sprites[key]
         self.paste(img, sp, ((W - sp.width) / 2, H - H * 0.085 - sp.height))
 
+    # ------------------------------------------------------------- zack captions ----
+    @staticmethod
+    def _pop(age: float) -> tuple[float, float]:
+        """(scale, opacity) of the pop-in: 60% -> 118% -> 100% over 0.21 s (easeOutBack-like), fade-in over 0.06 s."""
+        if age >= 0.21:
+            return 1.0, 1.0
+        if age < 0.11:
+            return 0.6 + (1.18 - 0.6) * ease_out(age / 0.11), min(1.0, age / 0.06)
+        return 1.18 - 0.18 * ease_out((age - 0.11) / 0.10), 1.0
+
+    def _zack_sprite(self, ch: dict, fs: int) -> Image.Image:
+        """1-2 bold uppercase words, heavy black outline (~11% of the size) + blurred drop shadow; keyword words yellow / cyan."""
+        key = (id(ch), fs)
+        if key in self._zsp:
+            return self._zsp[key]
+        W = self.W
+        words = [(typography.display_text(w["w"]), w.get("color")) for w in ch["words"]]
+        if self.lang.rtl:
+            words = words[::-1]
+        d0 = ImageDraw.Draw(Image.new("L", (4, 4)))
+        while True:
+            f = self.font(fs)
+            gap = fs * 0.28
+            widths = [d0.textlength(t, font=f) for t, _ in words]
+            total = sum(widths) + gap * (len(words) - 1)
+            if total <= W * 0.9 or fs <= 28:
+                break
+            fs = int(fs * 0.93)
+        sw = max(3, int(fs * 0.11))
+        pad = sw * 3 + int(fs * 0.25)
+        ph = int(fs * 1.45) + pad * 2
+        im = Image.new("RGBA", (int(total) + pad * 2, ph), (0, 0, 0, 0))
+        sh = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        ds, d = ImageDraw.Draw(sh), ImageDraw.Draw(im)
+        x = pad
+        for (t, col), ww in zip(words, widths):
+            ds.text((x + fs * 0.05, pad + fs * 0.09), t, font=f, fill=(0, 0, 0, 200), stroke_width=sw, stroke_fill=(0, 0, 0, 200))
+            d.text((x, pad), t, font=f, fill=(typography_rgb(col) if col else (255, 255, 255)) + (255,), stroke_width=sw, stroke_fill=(0, 0, 0, 255))
+            x += ww + gap
+        sh = sh.filter(ImageFilter.GaussianBlur(max(2, fs * 0.05)))
+        out = Image.alpha_composite(sh, im)
+        if len(self._zsp) > 300:
+            self._zsp = {}
+        self._zsp[key] = out
+        return out
+
+    def draw_zack(self, img, t):
+        W, H = self.W, self.H
+        ch = next((c for c in self.p.get("zack", []) if c["start"] <= t < c["end"]), None)
+        if not ch:
+            return
+        sp = self._zack_sprite(ch, int(W * 0.135))
+        sc, op = self._pop(max(0.0, t - ch["start"]))
+        if abs(sc - 1.0) > 0.005:
+            sp = sp.resize((max(1, int(sp.width * sc)), max(1, int(sp.height * sc))), Image.BICUBIC)
+        self.paste(img, sp, ((W - sp.width) / 2, (H - sp.height) / 2), op)
+
     def _is_kw(self, w: str) -> bool:
         b = w.strip("।,?!.…")
         return len(b) > 1 and any(b in x or x in b for x in self.kw)
 
     # ------------------------------------------------------------------ frame ----
     def frame(self, img: Image.Image, t: float, override: dict | None = None) -> Image.Image:
-        g, y = self.grad
-        img.paste((0, 0, 0), (0, y), g)                              # soft dark band so the subtitle is always readable
+        if not self.zack:
+            g, y = self.grad
+            img.paste((0, 0, 0), (0, y), g)                              # soft dark band so the subtitle is always readable
         self.draw_callouts(img, t, override)
         self.draw_counters(img, t)
         if self.p.get("brand"):
             sp = self.text_sprite(self.p["brand"], int(30 * self.k), (255, 255, 255), weight_shadow=True)
             self.paste(img, sp, (30 * self.k, 30 * self.k), 0.85)
-        self.draw_subs(img, t)
+        if self.zack:
+            self.draw_zack(img, t)
+        else:
+            self.draw_subs(img, t)
         return img
 
 

@@ -1,4 +1,5 @@
-"""Pure helpers of the Blender code generator: extract / lint model code, render budget, critic parsing, safe fallback scene."""
+"""Pure helpers of the Blender code generator: extract / lint model code (up to 350 lines), render budget, critic parsing, and a cinematic fallback scene
+(X-ray shell, glowing core, exploded discs, flowing particles) so even a failed AI scene looks designed, not like generic primitives."""
 from __future__ import annotations
 
 import ast
@@ -6,6 +7,9 @@ import json
 import re
 
 FPS_STEPS = (30, 24, 20, 15, 12, 10, 8, 6)
+# generated-scene limits (relaxed for the cinema-grade engine; blender_scene.py enforces the same numbers inside Blender)
+MAX_LINES, MAX_CHARS = 350, 42000
+MAX_OBJECTS, MAX_TRIS = 2500, 2_500_000
 HARD = {"dark", "missing_subject", "cut_off", "blown_out"}
 
 
@@ -22,8 +26,10 @@ def py_lint(code: str) -> list[str]:
     if len(code) < 150:
         errs.append("the answer contains no scene code (expected one ```python block defining build(ctx) and update(ctx))")
         return errs
-    if len(code) > 26000:
-        errs.append(f"the code is too long ({len(code)} chars, limit 26000): write a leaner scene")
+    if len(code.splitlines()) > MAX_LINES:
+        errs.append(f"the code has {len(code.splitlines())} lines (limit {MAX_LINES}): write a leaner scene")
+    if len(code) > MAX_CHARS:
+        errs.append(f"the code is too long ({len(code)} chars, limit {MAX_CHARS}): write a leaner scene")
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
@@ -83,32 +89,72 @@ NAMES = __ANCHORS__
 TRACKS = __TRACKS__
 S = {}
 
+def _try(fn, *a, **k):
+    # the cinema helpers are optional polish: a failure there must never sink the fallback scene
+    try:
+        return fn(*a, **k)
+    except Exception:
+        return None
+
 def build(ctx):
     P = ctx.palette
-    acc = P.get('accent', '#38bdf8')
-    root = K.group('root', (0, 0, 0.35)); S['root'] = root; S['layers'] = []
-    cols = ['#1d2733', '#243447', '#1f3b3a', '#2b2f45', '#33261f']
-    n = max(3, min(6, len(NAMES) + 1))
+    acc, acc2 = P.get('accent', '#22d3ee'), P.get('accent2', '#facc15')
+    _try(K.studio_light, target=(0, 0, 0.9), key=1.0, fill=0.4, rim=1.2, hdri=0.5)
+    _try(K.cam_rig, shake=0.003)      # the pipeline adds the dolly-zoom hook to scene 1 only
+    root = K.group('root', (0, 0, 0.1)); S['root'] = root
+    root.scale = (0.72, 0.72, 0.72)       # keeps the exploded stack inside a 9:16 frame at the director's default distance
+    # --- base plate: machined slab with screws, a micro-circuit and a glowing edge
+    base = K.box(3.0, 2.4, 0.12, K.mat('#141b24', metal=0.85, rough=0.3, coat=0.3, lines=True, emit=acc), (0, 0, 0), name='base', bevel=0.02, parent=root)
+    K.screws(base, 4)
+    K.circuit(base, 2.7, 2.1, 0.06, seed=7, density=1.1)
+    K.box(3.02, 2.42, 0.014, K.glow(acc, 2.6), (0, 0, -0.06), name='edge', parent=base)
+    # --- stacked discs (explode apart): each one a different engineered material
+    cols = ['#1d2733', '#27415a', '#1f4a44', '#3a2f55', '#4a3326', '#243447']
+    n = max(4, min(6, len(NAMES) + 2))
+    S['layers'] = []
     for i in range(n):
-        top = (i == n - 1)
-        mat = K.mat(cols[i % len(cols)], metal=0.7, rough=0.32, coat=0.5, lines=top, emit=acc)
-        slab = K.box(2.4 - 0.08 * i, 1.6, 0.1, mat, (0, 0, i * 0.16), name='layer%d' % i, bevel=0.014, parent=root)
-        K.screws(slab, 4)
-        if i == n - 2:
-            K.circuit(slab, 2.2 - 0.08 * i, 1.4, 0.05, seed=i + 3)
-        K.box(2.41 - 0.08 * i, 1.61, 0.012, K.glow(acc, 2.4), (0, 0, -0.045), name='edge', parent=slab)
-        S['layers'].append(slab)
+        mat = K.mat(cols[i % len(cols)], metal=0.8, rough=0.32, coat=0.3, lines=(i % 2 == 0), emit=acc)
+        d = K.cyl(0.95 - 0.04 * i, 0.07, mat, (0, 0, 0.35 + i * 0.2), name='disc%d' % i, bevel=0.012, parent=root)
+        K.torus(0.95 - 0.04 * i, 0.012, K.glow(acc if i % 2 else acc2, 3.0), (0, 0, 0.0), name='rim%d' % i, parent=d, seg=64, rseg=8)
+        for k in range(8):
+            K.box(0.06, 0.06, 0.02, K.glow(acc2, 4.0), (0.6 * math.cos(k * 0.785), 0.6 * math.sin(k * 0.785), 0.045), name='led', parent=d)
+        S['layers'].append(d)
+    # --- glowing core with orbiting rings (the thing the viewer should look at)
+    S['core_mat'] = K.glow(acc2, 5.0)
+    core = K.sphere(0.26, S['core_mat'], (0, 0, 0.35 + n * 0.1), name='core', parent=root)
+    S['rings'] = [K.torus(0.42 + 0.12 * j, 0.012, K.glow(acc, 3.0), (0, 0, 0.35 + n * 0.1), (70 * j, 25 * j, 0), name='ring%d' % j, parent=root) for j in range(3)]
+    # --- X-ray shell + ribs: translucent, glowing silhouette, sliced open to show the inside
+    S['xmat'] = _try(K.xray, None, color=acc, opacity=0.1, rim=2.8)
+    shell = K.cyl(1.18, 1.75, S['xmat'] or K.glass(acc, 0.12), (0, 0, 0.35 + n * 0.1), name='shell', parent=root, seg=64)
+    _try(K.cutaway, shell, 'y', -0.05, False)
+    rib = K.mat('#9aa7b5', metal=1.0, rough=0.28)
+    for k in range(7):                      # ribs only on the far half: the near half is sliced away so the inside stays visible
+        a = k * 0.5236
+        K.box(0.035, 0.035, 1.7, rib, (1.2 * math.cos(a), 1.2 * math.sin(a), 0.35 + n * 0.1), name='rib', parent=root, bevel=0.008)
+    # --- pipes with flowing particles + micro cells floating inside the shell
+    pts = [[-1.0, -0.4, 0.5], [-0.7, 0.0, 0.9], [-0.2, 0.2, 0.55 + n * 0.1], [0.2, 0.05, 0.9 + n * 0.1]]
+    K.tube(pts, 0.035, K.mat('#2a3340', metal=0.9, rough=0.3), name='pipe', parent=root)
+    S['flow'] = K.flow(pts, count=70, color=acc, speed=0.22, size=0.022)
+    S['flow2'] = K.flow([[1.0, 0.4, 0.45], [0.6, 0.0, 0.8], [0.2, -0.1, 0.6 + n * 0.1]], count=50, color=acc2, speed=0.3, size=0.018, seed=5)
+    cell = K.sphere(0.035, K.glow(acc2, 2.2), (0, 0, -9), name='cell_proto', seg=12)
+    K.scatter(cell, 90, area=(-0.8, -0.8, 0.8, 0.8), seed=4, scale=(0.5, 1.3), z=0.5 + n * 0.1)
     for k, nm in enumerate(NAMES):
-        ctx.anchor(nm, S['layers'][k % n], [0.5 * ((k % 3) - 1), 0.25 * (1 if k % 2 else -1), 0.06])
-    S['flow'] = K.flow([[-1.0, 0.5, 0.9], [-0.2, 0.2, 0.5], [0.5, 0.4, 0.2], [1.0, 0.3, 0.7]], count=60, color=acc)
+        ctx.anchor(nm, S['layers'][k % n], [0.3 * ((k % 3) - 1), 0.2 * (1 if k % 2 else -1), 0.06])
+    _try(K.focus, NAMES[0] if NAMES else None, 2.0)
 
 def update(ctx):
-    p = ctx.T(TRACKS[0]) if TRACKS else K.smooth(ctx.dur * 0.25, ctx.dur * 0.6, ctx.t)
-    for tr in TRACKS[1:]:
-        ctx.T(tr)
-    K.explode(S['layers'], gap=0.45, p=p)
-    S['root'].rotation_euler.z = math.sin(ctx.t * 0.35) * 0.12
+    vals = [ctx.T(tr) for tr in TRACKS]
+    p = vals[0] if vals else K.smooth(ctx.dur * 0.25, ctx.dur * 0.6, ctx.t)
+    K.explode(S['layers'], gap=0.42, p=p)
+    xr = vals[1] if len(vals) > 1 else K.smooth(ctx.dur * 0.15, ctx.dur * 0.45, ctx.t)
+    if S.get('xmat'):
+        K.xray_fade(S['xmat'], xr)
+    for j, r in enumerate(S['rings']):
+        r.rotation_euler.z = ctx.t * (0.9 + 0.5 * j)
+    _try(K.emit, S['core_mat'], 4.0 + 3.0 * K.pulse(ctx.t, 1.1))
+    S['root'].rotation_euler.z = math.sin(ctx.t * 0.35) * 0.14
     S['flow'].update(ctx.t)
+    S['flow2'].update(ctx.t)
 '''
 
 
