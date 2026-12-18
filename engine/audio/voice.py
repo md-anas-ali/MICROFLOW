@@ -1,17 +1,20 @@
-"""Narration with word timings. DUAL ENGINE: Gemini TTS (google-genai, primary) -> Edge-TTS (free, word-timed, automatic fallback)
--> ElevenLabs (only when allowed).
+"""Narration with word timings. DEFAULT = Edge-TTS (free, neural, precise WORD-BOUNDARY timestamps), en-US-AndrewNeural (or BrianNeural).
 
-Gemini hits its free-tier quota or fails -> the very same text is voiced by Edge-TTS (en-US-ChristopherNeural / bn-BD-PradeepNeural ...,
-see languages.py). Once Gemini has failed in a run, the remaining scenes go straight to Edge-TTS, and pipeline.record_voices re-voices
-the scenes that Gemini already did, so the video never switches narrator mid-way.
+Pipeline per scene:  script text -> automatic SSML prosody / pause injection (dramatic breaks after ? ! ... , slower hook, keyword emphasis)
+-> Edge-TTS with word boundaries -> broadcast voice chain (EQ + compression + de-ess, audio/mastering.py) -> 48 kHz mono wav.
+Word timings come from Edge's WordBoundary events; when they are missing or do not match the script (other engines, odd tokenisation)
+faster-whisper aligns the audio to the script (word_timestamps=True), and only when that is not installed the words are spread evenly.
 
-  ENGINE_TTS_ORDER     comma list, default "gemini,edge,elevenlabs"
-  GEMINI_TTS_MODEL     default gemini-2.5-flash-preview-tts      GEMINI_TTS_VOICE  default Kore
-  EDGE_TTS_VOICE       overrides the language's Edge voice (must start with the language code)
+  ENGINE_TTS_ORDER     comma list, default "edge" (opt-in extras: "edge,gemini,elevenlabs"; Gemini needs `pip install google-genai`, it is no longer a default dependency)
+  EDGE_TTS_VOICE       overrides the language's Edge voice (en-US-AndrewNeural default, en-US-BrianNeural also good; must start with the language code)
+  EDGE_TTS_RATE        default +6%  (fast educational pace)      EDGE_TTS_PITCH  default -2Hz (a little darker)
+  ENGINE_SSML          1 (default) = prosody / pause injection    ENGINE_VOICE_CHAIN  1 (default) = EQ + compressor on the voice
+  ENGINE_WHISPER_MODEL faster-whisper model for the alignment fallback (default base)
 """
 from __future__ import annotations
 
 import asyncio
+import difflib
 import re
 import subprocess
 import wave
@@ -40,28 +43,85 @@ def write_wav(x: np.ndarray, out: Path, rate: int = SR) -> None:
         w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
 
 
-def _edge(text: str, out: Path, lang: Language) -> list[dict]:
-    import edge_tts
-    words: list[dict] = []
+_O, _C = "\ue000", "\ue001"            # private-use markers that carry our SSML tags through edge-tts' XML escaping
 
-    async def go():
+
+def ssml_prepare(text: str, keywords=(), hook: bool = False) -> str:
+    """Return the narration with SSML markers (breaks + prosody). Breaks: ... 480 ms, ? 380, ! 300, . 240, , 130 - a slightly longer pause makes
+    each sentence land like a trailer line. The FIRST sentence of the hook is slowed and darkened, keywords get a little emphasis (rate, pitch, volume)."""
+    if not truthy("ENGINE_SSML", True) or len(text.encode()) > 3400:      # one edge chunk only: a tag must never be split across messages
+        return text
+    kws = [k.strip() for k in keywords if k and k.strip()]
+
+    def tag(t: str) -> str:
+        return f"{_O}{t}{_C}"
+    out = text
+    out = re.sub(r"(\.\.\.|…)\s*", lambda m: m.group(1) + tag("break time='480ms'/") + " ", out)
+    out = re.sub(r"(?<!\.)([?؟])\s+", lambda m: m.group(1) + tag("break time='380ms'/") + " ", out)
+    out = re.sub(r"([!])\s+", lambda m: m.group(1) + tag("break time='300ms'/") + " ", out)
+    out = re.sub(r"(?<!\.)([.।۔])(?!\.)\s+", lambda m: m.group(1) + tag("break time='240ms'/") + " ", out)
+    out = re.sub(r"([,،;:])\s+", lambda m: m.group(1) + tag("break time='130ms'/") + " ", out)
+    head, rest = "", out
+    if hook:                                                          # the 2-second hook: slower and lower, then a beat of silence (no nested prosody)
+        m = re.match(rf"(.+?[.?!।؟])(?=\s|$|{_O})", out)
+        if m:
+            head = tag("prosody rate='-10%' pitch='-3Hz'") + m.group(1) + tag("/prosody") + tag("break time='320ms'/")
+            rest = re.sub(rf"^{_O}break[^{_C}]*{_C}", "", out[m.end(1):])
+    for k in sorted(set(kws), key=len, reverse=True)[:4]:
+        new_rest = re.sub(rf"(?<![\w{_O}'])({re.escape(k)})(?![\w{_C}'])", lambda m: tag("prosody rate='-8%' pitch='+3Hz' volume='+8%'") + m.group(1) + tag("/prosody"), rest, count=1)
+        if new_rest == rest and not head:
+            continue
+        rest = new_rest
+    out = head + rest
+    return out
+
+
+def ssml_strip(marked: str) -> str:
+    return re.sub(f"{_O}.*?{_C}", "", marked)
+
+
+def _edge(text: str, out: Path, lang: Language, marked: str | None = None) -> list[dict]:
+    import edge_tts
+    from edge_tts import communicate as ec
+    words: list[dict] = []
+    marked = marked if marked is not None else text
+    use_ssml = marked != text and hasattr(ec, "escape")
+
+    def tag_escape(t: str) -> str:                                    # XML-escape the text, then turn our markers back into real tags
+        from xml.sax.saxutils import escape
+        return re.sub(f"{_O}(.*?){_C}", lambda m: "<" + m.group(1).replace("&amp;", "&") + ">", escape(t))
+
+    async def go(payload: str):
         voice = env("EDGE_TTS_VOICE") or lang.voice
         if not voice.lower().startswith(lang.code + "-"):      # a voice of another language must never override the request
             voice = lang.voice
-        com = edge_tts.Communicate(text, voice, rate="+3%", boundary="WordBoundary")
+        com = edge_tts.Communicate(payload, voice, rate=env("EDGE_TTS_RATE", "+6%"), pitch=env("EDGE_TTS_PITCH", "-2Hz"), boundary="WordBoundary")
+        words.clear()
         with open(out, "wb") as f:
             async for ch in com.stream():
                 if ch["type"] == "audio":
                     f.write(ch["data"])
                 elif ch["type"] == "WordBoundary":
                     words.append({"w": ch["text"], "start": ch["offset"] / 1e7, "end": (ch["offset"] + ch["duration"]) / 1e7})
-    asyncio.run(go())
+    if use_ssml:
+        orig = ec.escape
+        ec.escape = tag_escape
+        try:
+            asyncio.run(go(marked))
+        except Exception as e:  # noqa: BLE001 - SSML rejected: the plain text always works
+            log("voice", f"SSML prosody rejected ({type(e).__name__}); plain text")
+            ec.escape = orig
+            asyncio.run(go(ssml_strip(marked)))
+        finally:
+            ec.escape = orig
+    else:
+        asyncio.run(go(ssml_strip(marked)))
     if out.stat().st_size < 1500:
         raise PipelineError("edge-tts returned too little audio")
     return words
 
 
-def _gemini(text: str, out: Path, lang: Language) -> list[dict]:
+def _gemini(text: str, out: Path, lang: Language, marked=None) -> list[dict]:
     """Gemini TTS through the official google-genai SDK. Returns [] (no word timings): narrate() spreads the words over the audio."""
     if not split_keys(env("GEMINI_API_KEY")):
         raise PipelineError("no GEMINI_API_KEY")
@@ -103,7 +163,7 @@ def _gemini(text: str, out: Path, lang: Language) -> list[dict]:
     raise PipelineError(f"Gemini TTS failed ({type(last).__name__ if last else 'no usable key'}: {str(last)[:120]})")
 
 
-def _elevenlabs(text: str, out: Path, lang: Language) -> list[dict]:
+def _elevenlabs(text: str, out: Path, lang: Language, marked=None) -> list[dict]:
     voice = env("ELEVENLABS_VOICE_ID")
     if not (truthy("ENGINE_ALLOW_ELEVENLABS") and split_keys(env("ELEVENLABS_API_KEY")) and voice):
         raise PipelineError("ElevenLabs not enabled")
@@ -113,7 +173,7 @@ def _elevenlabs(text: str, out: Path, lang: Language) -> list[dict]:
     return []
 
 
-def _fake(text: str, out: Path, lang: Language) -> list[dict]:
+def _fake(text: str, out: Path, lang: Language, marked=None) -> list[dict]:
     """Offline testing only (ENGINE_FAKE_TTS=1)."""
     t = np.arange(int(max(1.5, 0.33 * len(text.split())) * SR)) / SR
     write_wav((0.4 * (np.sin(2 * np.pi * 4.2 * t) > -0.2) * np.sin(2 * np.pi * 180 * t)).astype(np.float32), out)
@@ -129,19 +189,75 @@ def _even_words(words: list[str], dur: float) -> list[dict]:
     return out
 
 
-def narrate(text: str, out_wav: Path, lang: Language) -> dict:
-    """-> {dur, lines:[{text,start,end,words}], source}; the wav at out_wav is 48 kHz mono."""
+def _norm(w: str) -> str:
+    return re.sub(r"[^\w]", "", w.lower())
+
+
+def map_words(script_words: list[str], heard: list[dict]) -> list[dict] | None:
+    """Map recognised words (faster-whisper output [{w,start,end}]) onto the SCRIPT words by sequence alignment, so captions show the script text with
+    real timings. Script words with no match get times interpolated between their neighbours. None when nothing matched."""
+    a, b = [_norm(w) for w in script_words], [_norm(h["w"]) for h in heard]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    t: list[tuple[float, float] | None] = [None] * len(a)
+    for i, j, n in sm.get_matching_blocks():
+        for k in range(n):
+            t[i + k] = (heard[j + k]["start"], heard[j + k]["end"])
+    if not any(t):
+        return None
+    last_end = 0.0
+    i = 0
+    while i < len(t):
+        if t[i] is not None:
+            last_end = t[i][1]
+            i += 1
+            continue
+        j = i
+        while j < len(t) and t[j] is None:
+            j += 1
+        nxt = t[j][0] if j < len(t) else max(heard[-1]["end"], last_end)
+        step = max(0.0, nxt - last_end) / (j - i)
+        for k in range(i, j):
+            t[k] = (last_end + step * (k - i), last_end + step * (k - i + 1))
+        i = j
+    return [{"w": w, "start": float(x[0]), "end": float(x[1])} for w, x in zip(script_words, t)]
+
+
+_WHISPER = None
+
+
+def align_words(wav: Path, script_words: list[str], lang: Language) -> list[dict] | None:
+    """faster-whisper word timestamps for a finished narration wav (CPU int8, tiny cost for a 5-8 second scene). None if unavailable."""
+    global _WHISPER
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        return None
+    try:
+        if _WHISPER is None:
+            _WHISPER = WhisperModel(env("ENGINE_WHISPER_MODEL", "base"), device="auto", compute_type="int8")
+        segs, _ = _WHISPER.transcribe(str(wav), language=lang.code, word_timestamps=True, vad_filter=False, beam_size=1)
+        heard = [{"w": w.word.strip(), "start": w.start, "end": w.end} for sg in segs for w in (sg.words or []) if w.word.strip()]
+        return map_words(script_words, heard) if heard else None
+    except Exception as e:  # noqa: BLE001 - model download / decode problem: the caller spreads the words evenly
+        log("voice", f"faster-whisper alignment skipped ({type(e).__name__}: {str(e)[:80]})")
+        return None
+
+
+def narrate(text: str, out_wav: Path, lang: Language, keywords=(), hook: bool = False) -> dict:
+    """-> {dur, lines:[{text,start,end,words}], source}; the wav at out_wav is 48 kHz mono, voice-mastered.
+    keywords = words to emphasise (scene keywords); hook = True for the first scene (slower, darker opening sentence)."""
     raw = out_wav.with_suffix(".raw")
     table = {"gemini": _gemini, "edge": _edge, "elevenlabs": _elevenlabs}
-    order = [x.strip() for x in env("ENGINE_TTS_ORDER", "gemini,edge,elevenlabs").split(",") if x.strip() in table]
-    chain = [("fake", _fake)] if truthy("ENGINE_FAKE_TTS") else [(n, table[n]) for n in (order or ["gemini", "edge", "elevenlabs"])]
+    order = [x.strip() for x in env("ENGINE_TTS_ORDER", "edge").split(",") if x.strip() in table]
+    chain = [("fake", _fake)] if truthy("ENGINE_FAKE_TTS") else [(n, table[n]) for n in (order or ["edge"])]
     if _FORCED and not truthy("ENGINE_FAKE_TTS"):
         chain = [(n, f) for n, f in chain if n == _FORCED] or chain
     chain = [(n, f) for n, f in chain if n not in _SKIP] or chain
+    marked = ssml_prepare(text, keywords, hook)
     errors = []
     for name, fn in chain:
         try:
-            words = fn(text, raw, lang)
+            words = fn(text, raw, lang, marked) if name == "edge" else fn(text, raw, lang)
             x = decode(raw)
             if not x.size:
                 raise PipelineError("empty audio")
@@ -153,13 +269,28 @@ def narrate(text: str, out_wav: Path, lang: Language) -> dict:
                 _SKIP.add("gemini")                              # quota / outage: do not wait for it again on every scene
     else:
         raise PipelineError("no voice provider worked: " + ", ".join(errors))
-    dur, shown = len(x) / SR, text.split()
-    if len(words) == len(shown):
-        words = [{**w, "w": s} for w, s in zip(words, shown)]     # subtitles show the script text
-    else:
-        words = _even_words(shown, dur)
+    shown = text.split()
+    if truthy("ENGINE_VOICE_CHAIN", True) and name != "fake":
+        try:
+            from . import mastering
+            chained = out_wav.with_suffix(".vc.wav")
+            mastering.voice_chain(raw, chained)
+            y = decode(chained)
+            if y.size and abs(len(y) - len(x)) < 0.25 * SR:      # the chain must not change the length: word timings stay valid
+                x = y
+            chained.unlink(missing_ok=True)
+        except Exception as e:  # noqa: BLE001 - mastering is polish, never a reason to lose the narration
+            log("voice", f"voice chain skipped ({type(e).__name__}: {str(e)[:80]})")
+    dur = len(x) / SR
     write_wav(np.concatenate([x, np.zeros(int(SR * 0.16), dtype=np.float32)]), out_wav)
-    return {"dur": dur + 0.16, "lines": [{"text": text, "start": 0.0, "end": dur, "words": words}], "source": name}
+    if len(words) == len(shown):
+        words = [{**w, "w": s} for w, s in zip(words, shown)]     # subtitles show the script text, with Edge's exact word boundaries
+        src = name
+    else:
+        aligned = align_words(out_wav, shown, lang)
+        words, src = (aligned, name + "+whisper") if aligned else (_even_words(shown, dur), name)
+    words = [{**w, "end": min(max(w["end"], w["start"] + 0.04), dur)} for w in words]
+    return {"dur": dur + 0.16, "lines": [{"text": text, "start": 0.0, "end": dur, "words": words}], "source": name, "word_source": src}
 
 
 def subtitle_chunks(lines: list[dict], max_words: int = 6) -> list[dict]:
