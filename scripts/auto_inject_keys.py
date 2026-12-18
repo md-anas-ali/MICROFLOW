@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bootstrap a fresh FreeLLMAPI server on the runner.
+"""Bootstrap a fresh FreeLLMAPI server on the runner (default http://localhost:8000, override: FREELLMAPI_URL / FREELLMAPI_BASE_URL).
 
 1. Create the dashboard account (first-run /api/auth/setup, loopback only)
 2. Add every provider key found in the environment / secrets
@@ -12,7 +12,17 @@ import sys
 import urllib.request
 import urllib.error
 
-BASE = os.environ.get("FREELLMAPI_URL", "http://127.0.0.1:31415")
+DEFAULT_GATEWAY = "http://localhost:8000/v1"   # one default for engine/config.py, trend_researcher.py and this script
+
+
+def gateway_root() -> str:
+    """Dashboard/admin API root (no /v1). FREELLMAPI_URL wins; otherwise it is derived from FREELLMAPI_BASE_URL."""
+    raw = (os.environ.get("FREELLMAPI_URL") or os.environ.get("FREELLMAPI_BASE_URL")
+           or os.environ.get("ENGINE_GATEWAY_URL") or DEFAULT_GATEWAY).strip().rstrip("/")
+    return raw[:-3] if raw.endswith("/v1") else raw
+
+
+BASE = gateway_root()
 EMAIL = "runner@localhost.dev"
 PASSWORD = os.environ.get("FREELLMAPI_ADMIN_PASSWORD", "runner-local-only-pass")
 

@@ -37,7 +37,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")      # before browser-use is imported: no telemetry calls from the runner
-DEFAULT_GATEWAY = "http://localhost:8000/v1"
+DEFAULT_GATEWAY = "http://localhost:8000/v1"      # identical default in engine/config.py and scripts/auto_inject_keys.py (FREELLMAPI_BASE_URL overrides)
 CATEGORIES = ("science", "technology", "space", "mystery", "nature", "history", "health")
 START_PAGES = [
     "https://news.ycombinator.com/",
