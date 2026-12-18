@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""
+MICROFLOW - Priority-based multi-provider GPU auto-wake engine
+==============================================================
+
+Called by the `check-gpu-runner` pre-job of claude-video.yml / video-engine.yml when NO idle
+gpu-labelled self-hosted runner is online. It wakes ONE free GPU machine, then polls GitHub
+until that machine's runner registers (default 120 s). If nothing registers it tries the next
+candidate; when every candidate is exhausted the workflow falls back to ubuntu-latest (CPU).
+
+Priority order (each secret may hold SEVERAL accounts, comma or newline separated):
+  1  Modal                  MODAL_TOKENS            token_id:token_secret,token_id:token_secret
+     Hugging Face Spaces    HF_TOKENS (+ HF_TOKEN)  hf_xxx,hf_yyy
+  2  Kaggle                 KAGGLE_KEYS             username:key,username:key
+     Lightning AI           LIGHTNING_API_KEYS      user_id:api_key,user_id:api_key
+  3  Saturn Cloud           SATURN_API_TOKENS       token,token
+     Google Colab           (cannot be woken remotely - active-runner check only)
+     Paperspace Gradient    PAPERSPACE_API_KEYS     key,key
+     Custom webhooks        CUSTOM_GPU_WAKE_WEBHOOKS  https://a/wake,https://b/wake
+
+Account rotation: accounts of a provider are tried starting at (run_id mod N) so usage is spread
+evenly; an account whose wake call fails (limit hit, bad key, no quota) is skipped immediately and the
+next one is used.
+
+No GPU model name appears anywhere. Hardware is whatever the provider hands out; optional pins are
+plain env vars (MODAL_GPU, LIGHTNING_MACHINE, HF_SPACE_HARDWARE) that you set yourself.
+
+Security: providers never receive your PAT. This script asks GitHub for a short-lived (1 h),
+single-use registration token (+ remove token) and passes only those. Secrets are never printed.
+
+Outputs (GITHUB_OUTPUT): use_gpu, gpu_online, runs_on (JSON), woke
+Env: GH_TOKEN (=GPU_RUNNER_PAT), GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,
+     GPU_WAKE_POLL_SECONDS (120), GPU_WAKE_MAX_ATTEMPTS (3), GPU_WAKE_TOTAL_SECONDS (600),
+     GPU_RUNNER_IDLE_TIMEOUT (600), GPU_WAKE_DRY_RUN=1 (print the plan, wake nothing)
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+HERE = Path(__file__).resolve().parent
+CONNECT_SCRIPT = HERE / "connect_gpu_runner.py"
+API = "https://api.github.com"
+
+
+def log(msg: str) -> None:
+    print(f"[wake {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def envs(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def split_keys(*values: str) -> list[str]:
+    """'a,b\\nc' -> ['a','b','c'] (de-duplicated, order kept)."""
+    out: list[str] = []
+    for v in values:
+        for part in (v or "").replace("\n", ",").replace(";", ",").split(","):
+            p = part.strip()
+            if p and p not in out:
+                out.append(p)
+    return out
+
+
+def tag(secret: str) -> str:
+    """Safe-to-print fingerprint of a secret."""
+    return hashlib.sha256(secret.encode()).hexdigest()[:4]
+
+
+def set_output(key: str, value: str) -> None:
+    p = os.environ.get("GITHUB_OUTPUT")
+    if p:
+        with open(p, "a") as f:
+            f.write(f"{key}={value}\n")
+    log(f"output {key}={value}")
+
+
+def summary(text: str) -> None:
+    p = os.environ.get("GITHUB_STEP_SUMMARY")
+    if p:
+        with open(p, "a") as f:
+            f.write(text + "\n")
+
+
+def pip_install(*pkgs: str) -> None:
+    base = [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", *pkgs]
+    r = subprocess.run(base, capture_output=True, text=True)
+    if r.returncode != 0:  # PEP 668 "externally managed" system python
+        r = subprocess.run(base + ["--break-system-packages"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"pip install {' '.join(pkgs)} failed: {r.stderr.strip()[-200:]}")
+
+
+# ------------------------------------------------------------------- GitHub
+def gh(method: str, path: str, pat: str, body: bytes | None = None) -> dict:
+    req = urllib.request.Request(API + path, data=body, method=method, headers={
+        "Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "microflow-gpu-wake"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+@dataclass
+class Ctx:
+    repo: str
+    pat: str
+    run_id: str
+    run_label: str
+    idle_timeout: int
+    _tokens: tuple[str, str] | None = field(default=None, repr=False)
+
+    def runners(self) -> list[dict]:
+        return gh("GET", f"/repos/{self.repo}/actions/runners?per_page=100", self.pat).get("runners", [])
+
+    def tokens(self) -> tuple[str, str]:
+        if not self._tokens:
+            reg = gh("POST", f"/repos/{self.repo}/actions/runners/registration-token", self.pat, b"")["token"]
+            rem = gh("POST", f"/repos/{self.repo}/actions/runners/remove-token", self.pat, b"")["token"]
+            for t in (reg, rem):
+                print(f"::add-mask::{t}", flush=True)
+            self._tokens = (reg, rem)
+        return self._tokens
+
+    def runner_env(self, platform: str) -> dict[str, str]:
+        reg, rem = self.tokens()
+        return {"RUNNER_TOKEN": reg, "RUNNER_REMOVE_TOKEN": rem, "MICROFLOW_REPO": self.repo,
+                "RUNNER_EXTRA_LABELS": self.run_label, "RUNNER_IDLE_TIMEOUT": str(self.idle_timeout),
+                "RUNNER_PLATFORM": platform}
+
+
+def labels_of(r: dict) -> set[str]:
+    return {l.get("name", "") for l in r.get("labels", [])}
+
+
+def online_gpu(runners: list[dict]) -> list[dict]:
+    return [r for r in runners if r.get("status") == "online" and "gpu" in labels_of(r)]
+
+
+# ---------------------------------------------------------------- providers
+class WakeError(RuntimeError):
+    pass
+
+
+def wake_modal(ctx: Ctx, acct: str) -> bool:
+    """Spawn a detached GPU function that runs the ephemeral runner; the container ends with the job."""
+    if ":" not in acct:
+        raise WakeError("MODAL_TOKENS entry must look like token_id:token_secret")
+    tid, tsec = acct.split(":", 1)
+    pip_install("modal")
+    work = Path(tempfile.mkdtemp(prefix="mf-modal-"))
+    shutil.copy(CONNECT_SCRIPT, work / "connect_gpu_runner.py")
+    (work / "modal_runner_app.py").write_text('''\
+import json, os, subprocess, sys
+import modal
+
+GPU = os.environ.get("MODAL_GPU") or "any"          # provider decides the hardware unless you pin one
+MAX_SECONDS = int(os.environ.get("MF_MAX_SECONDS") or 12600)
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("curl", "git", "ca-certificates", "libicu-dev", "libssl-dev")
+    .add_local_file(os.path.join(HERE, "connect_gpu_runner.py"), "/app/connect_gpu_runner.py")
+)
+app = modal.App("microflow-gpu-runner", image=image)
+
+
+@app.function(gpu=GPU, timeout=MAX_SECONDS,
+              secrets=[modal.Secret.from_dict({"MF_RUNNER_ENV": os.environ.get("MF_RUNNER_ENV", "{}")})])
+def run_runner():
+    env = dict(os.environ)
+    env.update(json.loads(env.get("MF_RUNNER_ENV", "{}")))
+    subprocess.run([sys.executable, "/app/connect_gpu_runner.py", "--ephemeral", "--platform", "modal"], env=env)
+
+
+@app.local_entrypoint()
+def main():
+    call = run_runner.spawn()
+    print("spawned runner call", call.object_id)
+''')
+    env = {**os.environ, "MODAL_TOKEN_ID": tid, "MODAL_TOKEN_SECRET": tsec,
+           "MF_RUNNER_ENV": json.dumps(ctx.runner_env("modal"))}
+    r = subprocess.run([sys.executable, "-m", "modal", "run", "--detach", str(work / "modal_runner_app.py")],
+                       cwd=work, env=env, capture_output=True, text=True, timeout=600)
+    shutil.rmtree(work, ignore_errors=True)
+    if r.returncode != 0:
+        raise WakeError("modal run failed: " + _scrub((r.stderr or r.stdout)[-300:], ctx))
+    return True
+
+
+HF_DOCKERFILE = '''\
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl git ca-certificates libicu-dev libssl-dev \\
+ && rm -rf /var/lib/apt/lists/*
+COPY connect_gpu_runner.py /app/connect_gpu_runner.py
+EXPOSE 7860
+CMD ["sh", "-c", "python3 -m http.server 7860 --directory /tmp & exec python3 /app/connect_gpu_runner.py --ephemeral --platform huggingface --dir /tmp/microflow-runner"]
+'''
+
+
+def _blob_sha(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def wake_huggingface(ctx: Ctx, token: str) -> bool:
+    """Create/refresh a private Docker Space (once), hand it the run's tokens as secrets, restart it."""
+    pip_install("huggingface_hub")
+    from huggingface_hub import HfApi
+    api = HfApi(token=token)
+    user = api.whoami()["name"]
+    space = f"{user}/{envs('HF_SPACE_NAME') or 'microflow-gpu-runner'}"
+    api.create_repo(space, repo_type="space", space_sdk="docker", private=True, exist_ok=True)
+    files = {"Dockerfile": HF_DOCKERFILE.encode(), "connect_gpu_runner.py": CONNECT_SCRIPT.read_bytes()}
+    try:
+        have = {p.path: getattr(p, "blob_id", None) for p in
+                api.get_paths_info(space, list(files), repo_type="space")}
+    except Exception:          # brand-new Space: nothing there yet
+        have = {}
+    for path, data in files.items():           # upload only on change: every commit triggers a Space rebuild
+        if have.get(path) != _blob_sha(data):
+            api.upload_file(path_or_fileobj=data, path_in_repo=path, repo_id=space, repo_type="space")
+    env = ctx.runner_env("huggingface")
+    env["HF_TOKEN"] = token                     # lets the Space pause itself after the job
+    for k, v in env.items():
+        api.add_space_secret(space, k, v)
+    hw = envs("HF_SPACE_HARDWARE")              # optional pin; empty = keep whatever hardware/grant the Space has
+    if hw:
+        api.request_space_hardware(space, hw)
+    api.restart_space(space)
+    log(f"huggingface: restarted Space {space}")
+    return True
+
+
+def wake_kaggle(ctx: Ctx, acct: str) -> bool:
+    """Push a private script kernel with GPU enabled; it runs the ephemeral runner and ends with it."""
+    if ":" not in acct:
+        raise WakeError("KAGGLE_KEYS entry must look like username:key")
+    user, key = acct.split(":", 1)
+    pip_install("kaggle", "six", "python-slugify")
+    work = Path(tempfile.mkdtemp(prefix="mf-kaggle-"))
+    b64 = lambda b: base64.b64encode(b).decode()
+    (work / "kernel.py").write_text(
+        "import base64, json, os, sys\n"
+        f"os.environ.update(json.loads(base64.b64decode('{b64(json.dumps(ctx.runner_env('kaggle')).encode())}').decode()))\n"
+        f"src = base64.b64decode('{b64(CONNECT_SCRIPT.read_bytes())}').decode()\n"
+        "sys.argv = ['connect_gpu_runner.py', '--ephemeral', '--platform', 'kaggle']\n"
+        "exec(compile(src, 'connect_gpu_runner.py', 'exec'), {'__name__': '__main__'})\n")
+    slug = "microflow-gpu-runner"
+    (work / "kernel-metadata.json").write_text(json.dumps({
+        "id": f"{user}/{slug}", "title": slug, "code_file": "kernel.py", "language": "python",
+        "kernel_type": "script", "is_private": "true", "enable_gpu": "true", "enable_internet": "true",
+        "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": []}))
+    env = {**os.environ, "KAGGLE_USERNAME": user, "KAGGLE_KEY": key}
+    r = subprocess.run([sys.executable, "-c", "from kaggle.cli import main; main()", "kernels", "push",
+                        "-p", str(work), "-t", "12600"], env=env, capture_output=True, text=True, timeout=300)
+    shutil.rmtree(work, ignore_errors=True)
+    out = (r.stdout + r.stderr)
+    if r.returncode != 0 or "error" in out.lower():
+        raise WakeError("kaggle push failed: " + _scrub(out[-300:], ctx))
+    return True
+
+
+def _lightning_machine(Machine):
+    """Pin via LIGHTNING_MACHINE, else the cheapest single-accelerator GPU machine the SDK lists today."""
+    pinned = envs("LIGHTNING_MACHINE")
+    if pinned:
+        return pinned
+    gpus = [m for m in Machine if not m.is_cpu() and (m.accelerator_count or 0) == 1]
+    if not gpus:
+        raise WakeError("Lightning SDK lists no single-GPU machine")
+    gpus.sort(key=lambda m: m.cost if isinstance(m.cost, (int, float)) else float("inf"))   # stable: SDK order on ties
+    return gpus[0]
+
+
+def wake_lightning(ctx: Ctx, acct: str) -> bool:
+    """Start (creating once) a Studio on a GPU machine and launch the ephemeral runner inside it."""
+    if ":" not in acct:
+        raise WakeError("LIGHTNING_API_KEYS entry must look like user_id:api_key")
+    uid, key = acct.split(":", 1)
+    pip_install("lightning-sdk")
+    os.environ["LIGHTNING_USER_ID"], os.environ["LIGHTNING_API_KEY"] = uid, key
+    from lightning_sdk import Machine, Status, Studio
+    name, ts = envs("LIGHTNING_STUDIO_NAME") or "microflow-gpu-runner", envs("LIGHTNING_TEAMSPACE") or None
+    try:
+        studio = Studio(name=name, teamspace=ts)
+    except Exception:
+        studio = Studio.create(name=name, teamspace=ts)
+    machine = _lightning_machine(Machine)
+    log(f"lightning: starting studio '{name}' on {machine}")
+    if studio.status != Status.Running:
+        studio.start(machine)
+    work = Path(tempfile.mkdtemp(prefix="mf-lightning-"))
+    (work / "runner.env.json").write_text(json.dumps(ctx.runner_env("lightning")))
+    studio.upload_file(str(CONNECT_SCRIPT), "mf/connect_gpu_runner.py", progress_bar=False)
+    studio.upload_file(str(work / "runner.env.json"), "mf/runner.env.json", progress_bar=False)
+    shutil.rmtree(work, ignore_errors=True)
+    launcher = ("cd mf && env $(python3 -c \"import json;print(' '.join(f'{k}={v}' for k,v in "
+                "json.load(open('runner.env.json')).items()))\") "
+                "nohup python3 connect_gpu_runner.py --ephemeral --platform lightning > runner.log 2>&1 &")
+    studio.run_and_detach(launcher)
+    return True
+
+
+def _json_http(method: str, url: str, headers: dict, body: dict | None = None) -> object:
+    data = json.dumps(body).encode() if body is not None else None
+    h = {"User-Agent": "microflow-gpu-wake", **headers, **({"Content-Type": "application/json"} if data else {})}
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers=h), timeout=30) as r:
+        raw = r.read().decode() or "null"
+    return json.loads(raw)
+
+
+def wake_saturn(ctx: Ctx, token: str) -> bool:
+    """Start a pre-configured Saturn resource (UNVERIFIED endpoints - see docs). Its start script joins the pool."""
+    base = (envs("SATURN_BASE_URL") or "https://app.community.saturnenterprise.io").rstrip("/")
+    hdr = {"Authorization": f"token {token}"}
+    res = _json_http("GET", f"{base}/api/jupyter_servers", hdr)
+    items = res if isinstance(res, list) else next((v for v in (res or {}).values() if isinstance(v, list)), [])
+    want = envs("SATURN_RESOURCE_NAME")
+    items = [i for i in items if isinstance(i, dict) and (not want or want in str(i.get("name", "")))]
+    if not items:
+        raise WakeError("no Saturn resource found (set SATURN_RESOURCE_NAME)")
+    _json_http("POST", f"{base}/api/jupyter_servers/{items[0]['id']}/start", hdr)
+    return True
+
+
+def wake_paperspace(ctx: Ctx, key: str) -> bool:
+    """Start a pre-configured Paperspace notebook (UNVERIFIED endpoint - see docs)."""
+    nid = envs("PAPERSPACE_NOTEBOOK_ID")
+    if not nid:
+        raise WakeError("set the PAPERSPACE_NOTEBOOK_ID variable (the notebook that runs the runner)")
+    _json_http("POST", "https://api.paperspace.io/notebooks/v2/startNotebook", {"x-api-key": key}, {"notebookId": nid})
+    return True
+
+
+def wake_custom(ctx: Ctx, url: str) -> bool:
+    """POST everything a future provider needs to start a runner; any 2xx counts as 'woken'."""
+    body = {"event": "wake_gpu_runner", "repo": ctx.repo, "run_id": ctx.run_id, "runner_label": ctx.run_label,
+            "env": ctx.runner_env("custom"),
+            "command": "python3 connect_gpu_runner.py --ephemeral   # env above must be exported first"}
+    hdr = {"Authorization": envs("CUSTOM_GPU_WAKE_AUTH")} if envs("CUSTOM_GPU_WAKE_AUTH") else {}
+    _json_http("POST", url, hdr, body)
+    return True
+
+
+def check_colab(ctx: Ctx, _acct: str) -> bool:
+    """Colab cannot be started through an API; an open notebook shows up as an online runner (already checked)."""
+    n = sum(1 for r in ctx.runners() if r.get("status") == "online" and "gpu-colab" in labels_of(r))
+    log(f"colab: {n} online runner(s) - nothing to wake remotely, open the notebook to join the pool")
+    return False
+
+
+def _scrub(text: str, ctx: Ctx) -> str:
+    for t in (ctx._tokens or ()):
+        text = text.replace(t, "***")
+    return " ".join(text.split())
+
+
+@dataclass
+class Provider:
+    name: str
+    tier: int
+    accounts: list[str]
+    wake: Callable[[Ctx, str], bool]
+    labelled: bool = True        # runner carries our per-run label (False = pre-configured resource)
+
+
+def build_providers() -> list[Provider]:
+    hf = split_keys(envs("HF_TOKENS"), envs("HF_TOKEN"))
+    p = [
+        Provider("modal", 1, split_keys(envs("MODAL_TOKENS")), wake_modal),
+        Provider("huggingface", 1, hf, wake_huggingface),
+        Provider("kaggle", 2, split_keys(envs("KAGGLE_KEYS")), wake_kaggle),
+        Provider("lightning", 2, split_keys(envs("LIGHTNING_API_KEYS")), wake_lightning),
+        Provider("saturn", 3, split_keys(envs("SATURN_API_TOKENS")), wake_saturn, labelled=False),
+        Provider("colab", 3, ["-"], check_colab, labelled=False),
+        Provider("paperspace", 3, split_keys(envs("PAPERSPACE_API_KEYS")), wake_paperspace, labelled=False),
+        Provider("custom", 3, split_keys(envs("CUSTOM_GPU_WAKE_WEBHOOKS")), wake_custom),
+    ]
+    return sorted((x for x in p if x.accounts), key=lambda x: x.tier)   # stable: keeps order inside a tier
+
+
+def rotated(accounts: list[str], offset: int) -> list[tuple[int, str]]:
+    n = len(accounts)
+    return [((offset + i) % n, accounts[(offset + i) % n]) for i in range(n)]
+
+
+def poll(ctx: Ctx, labelled: bool, seconds: int) -> dict | None:
+    """Wait for the woken runner. Labelled wakes match only OUR run label (never steal another run's runner)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            for r in online_gpu(ctx.runners()):
+                ls = labels_of(r)
+                if labelled and ctx.run_label in ls:
+                    return r
+                if not labelled and not r.get("busy") and not any(l.startswith("mf-") for l in ls):
+                    return r
+        except Exception as e:
+            log(f"poll error: {e}")
+        time.sleep(5)
+    return None
+
+
+def finish(use_gpu: bool, runs_on: object, woke: str, online: int) -> None:
+    set_output("use_gpu", "true" if use_gpu else "false")
+    set_output("gpu_online", str(online))
+    set_output("runs_on", json.dumps(runs_on))
+    set_output("woke", woke)
+    summary("### GPU auto-wake\n" + (f"Woke **{woke}** -> GPU pool" if use_gpu else "No GPU came online -> **ubuntu-latest (CPU fallback)**"))
+
+
+def main() -> int:
+    repo, pat = envs("GITHUB_REPOSITORY"), envs("GH_TOKEN")
+    run_id = envs("GITHUB_RUN_ID") or "0"
+    label = f"mf-{run_id}-{envs('GITHUB_RUN_ATTEMPT') or '1'}"
+    dry = envs("GPU_WAKE_DRY_RUN") == "1"
+    poll_s = int(envs("GPU_WAKE_POLL_SECONDS") or 120)
+    max_attempts = int(envs("GPU_WAKE_MAX_ATTEMPTS") or 3)
+    deadline = time.monotonic() + int(envs("GPU_WAKE_TOTAL_SECONDS") or 600)
+    ctx = Ctx(repo, pat, run_id, label, int(envs("GPU_RUNNER_IDLE_TIMEOUT") or 600))
+
+    if not pat and not dry:
+        log("::notice::GPU_RUNNER_PAT is not set - cannot wake or query runners, using the CPU runner")
+        finish(False, "ubuntu-latest", "", 0)
+        return 0
+
+    providers = build_providers()
+    if not providers:
+        log("no provider secrets configured - nothing to wake")
+        finish(False, "ubuntu-latest", "", 0)
+        return 0
+    offset = int(run_id) if run_id.isdigit() else 0
+    plan = [(p, i, a) for p in providers for i, a in rotated(p.accounts, offset % len(p.accounts))]
+    log("wake plan (priority order): " + " -> ".join(f"P{p.tier}:{p.name}#{i + 1}" for p, i, _ in plan))
+    if dry:
+        return 0
+
+    attempts = 0
+    for p, i, acct in plan:
+        if attempts >= max_attempts or time.monotonic() > deadline:
+            break
+        who = f"{p.name} account #{i + 1} ({tag(acct)})"
+        try:
+            log(f"waking {who} ...")
+            if not p.wake(ctx, acct):
+                continue
+        except Exception as e:
+            log(f"::warning::{who} failed, rotating to the next: {_scrub(str(e)[:300], ctx)}")
+            continue
+        attempts += 1
+        log(f"{who} accepted the wake request - polling up to {poll_s}s for its runner")
+        r = poll(ctx, p.labelled, poll_s)
+        if r:
+            log(f"runner '{r.get('name')}' is online")
+            runs_on = ["self-hosted", "gpu", label] if p.labelled else ["self-hosted", "gpu"]
+            finish(True, runs_on, p.name, len(online_gpu(ctx.runners())))
+            return 0
+        log(f"::warning::{who}: no runner registered within {poll_s}s - trying the next candidate")
+
+    log("::warning::no GPU runner could be woken - falling back to the CPU runner")
+    finish(False, "ubuntu-latest", "", 0)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
