@@ -71,3 +71,32 @@ def render_remotion(spec: dict, i: int, dur: float, fps: int, w: int, h: int, pa
         raise PipelineError("remotion failed: " + ((r.stderr or "") + (r.stdout or ""))[-300:])
     video_to_frames(video, fps, w, h, out_dir, dur)
     log("remotion", f"scene {i + 1} rendered ({spec['kind']})")
+
+
+# ---------------------------------------------------------------------- AI 3D (FLUX keyframe -> Wan 2.2 clips)
+def join_clips(clips: list[Path], out: Path) -> Path:
+    """Concatenate Wan clips (re-encoded: they all share size/fps, but stream-copy concat of fresh mp4s is not frame-exact)."""
+    if len(clips) == 1:
+        return clips[0]
+    lst = out.with_suffix(".txt")
+    lst.write_text("".join(f"file '{c.as_posix()}'\n" for c in clips), encoding="utf-8")
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", str(out)],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 or not out.exists():
+        raise PipelineError("clip join failed: " + (r.stderr or "")[-200:])
+    return out
+
+
+def render_ai3d(clips: list[Path], i: int, dur: float, fps: int, w: int, h: int, work: Path, out_dir: Path) -> int:
+    """Wan clips of scene i -> f_0000.jpg ... exactly `dur` seconds at the shared frame size. A clip that is a little short is held on its last frame
+    (never looped: a visible loop point is worse than a 0.5 s hold); a long one is trimmed."""
+    joined = join_clips(clips, work / f"ai3d_{i}.mp4")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vf = f"tpad=stop_mode=clone:stop_duration={max(0.0, dur):.3f},fps={fps},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=yuvj420p"
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(joined), "-vf", vf, "-t", f"{dur:.3f}", "-q:v", "3", "-start_number", "0", str(out_dir / "f_%04d.jpg")],
+                       capture_output=True, text=True, timeout=600)
+    n = len(list(out_dir.glob("f_*.jpg")))
+    if r.returncode != 0 or n < 2:
+        raise PipelineError("ai3d frame extraction failed: " + (r.stderr or "")[-200:])
+    log("ai3d", f"scene {i + 1}: {len(clips)} clip(s) -> {n} frames")
+    return n

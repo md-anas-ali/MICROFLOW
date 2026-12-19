@@ -35,7 +35,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
 
-UA = "microflow-engine/1.0 (github actions; CC0 asset fetch)"
+UA = "microflow-engine/1.0 (CC0 asset fetch)"
 BLENDER_VERSION = os.environ.get("ENGINE_BLENDER_VERSION", "4.2.3")                    # 4.2 LTS: EEVEE Next, Glare node, stable bpy API
 BLENDER_MIRRORS = ["https://download.blender.org/release", "https://mirror.freedif.org/blender/release", "https://ftp.nluug.nl/pub/graphics/blender/release"]
 

@@ -4,6 +4,7 @@ Safety: nothing stored here is ever executed. Lessons and recipes only become pa
 writes still has to pass the same sandbox lint, Blender run and quality checks as any other code."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -20,7 +21,7 @@ def _tokens(text: str) -> set[str]:
 class Memory:
     def __init__(self, path: Path):
         self.path = path
-        self.data = {"version": 1, "runs": 0, "lessons": {}, "recipes": [], "render": {}}
+        self.data = {"version": 1, "runs": 0, "lessons": {}, "recipes": [], "render": {}, "research": {}}
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and loaded.get("version") == 1:
@@ -55,6 +56,25 @@ class Memory:
         best = max(pool, key=lambda r: (len(words & _tokens(r["brief"])), r["score"]))
         return ("A PROVEN SCENE from an earlier video (reuse its techniques and level of detail, NOT its subject):\n"
                 f"```python\n{best['code'][:6000]}\n```")
+
+    # ---- web research cache (engine/browser): sourced facts only, no cookies / session data ever lands here (this file goes to a GitHub Release)
+    @staticmethod
+    def _topic_key(topic: str) -> str:
+        return hashlib.sha1(" ".join(topic.lower().split()).encode()).hexdigest()[:16]
+
+    def remember_research(self, topic: str, result: dict, keep: int = 20) -> None:
+        facts = [{k: redact(str(f.get(k, "")))[:300] for k in ("claim", "confidence", "why_sure", "source")} for f in result.get("facts", []) if isinstance(f, dict)]
+        self.data.setdefault("research", {})[self._topic_key(topic)] = {"run": self.data["runs"], "topic": redact(topic)[:120], "angle": redact(str(result.get("angle", "")))[:300],
+                                                                          "facts": facts[:8], "avoid": [redact(str(x))[:120] for x in result.get("avoid", [])][:6],
+                                                                          "sources": [str(u)[:200] for u in result.get("sources", [])][:6]}
+        for k, _ in sorted(self.data["research"].items(), key=lambda kv: -kv[1].get("run", 0))[keep:]:
+            self.data["research"].pop(k, None)
+
+    def recall_research(self, topic: str, max_age_runs: int = 30) -> dict | None:
+        hit = self.data.get("research", {}).get(self._topic_key(topic))
+        if not hit or self.data["runs"] - hit.get("run", 0) > max_age_runs or len(hit.get("facts", [])) < 3:
+            return None
+        return {"angle": hit["angle"], "facts": hit["facts"], "avoid": hit.get("avoid", []), "sources": hit.get("sources", []), "method": "memory-cache"}
 
     def save(self) -> None:
         self.data["runs"] += 1

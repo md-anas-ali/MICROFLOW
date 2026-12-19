@@ -30,6 +30,8 @@ def fix_meta():
     changed = False
     raw = str(m.get("mode", "")).lower().replace(" ", "").replace("_", "").replace("-", "")
     mode = {"2d": "2d", "25d": "2.5d", "2.5d": "2.5d", "3d": "3d"}.get(raw)
+    if not mode and m.get("pipeline") == "3d-open":
+        mode = "3d"
     if not mode:
         code = open(RENDER, encoding="utf-8", errors="ignore").read() if os.path.isfile(RENDER) else ""
         mode = "3d" if ("bpy" in code or "toon3d" in code) else ("2.5d" if "parallax" in code.lower() else "2d")

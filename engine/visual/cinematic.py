@@ -141,9 +141,26 @@ def procedural_image(prompt: str, seed: int, pal: dict, out: Path) -> None:
     Image.blend(img, Image.composite(glow, img, Image.new("L", (W, H), 255)), 0.55).save(out, "JPEG", quality=92)
 
 
+_FLUX_PLAN: dict | None = None
+
+
+def set_flux_plan(plan: dict | None) -> None:
+    global _FLUX_PLAN
+    _FLUX_PLAN = plan
+
+
+def _flux_plan() -> dict | None:
+    return _FLUX_PLAN
+
+
 def make_image(prompt: str, seed: int, pal: dict, out: Path, report: dict | None = None) -> str:
     """-> name of the source that produced the image."""
     tries = []
+    if truthy("ENGINE_FLUX_IN_CINEMATIC", True) and config.image_backend() in ("auto", "flux", "comfy"):
+        from . import flux as _flux
+        plan = _flux_plan()
+        if plan and _flux.available(plan):
+            tries.append(("flux", lambda: _flux.keyframe(prompt, seed, out, 832, 1472, plan)))
     if comfy_available():
         tries.append(("comfyui", lambda: comfy_image(prompt, seed, out)))
     if truthy("ENGINE_IMAGE_VIA_GATEWAY"):

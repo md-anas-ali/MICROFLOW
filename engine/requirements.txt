@@ -5,3 +5,17 @@ faster-whisper>=1.1.0
 manim>=0.19
 # No LLM SDKs: every model call goes through the FreeLLMAPI gateway (http://localhost:8000/v1) with plain HTTP.
 # System tools (installed by the workflow / apt): ffmpeg, blender, sox (optional voice chain), libraqm + cairo/pango (captions, Manim).
+# ---- core (unchanged) -------------------------------------------------------------------------------------------------------------------------
+faster-whisper>=1.1.0        # Stage 6 captions + TTS word alignment
+# ---- AI browser (ENABLE_AI_BROWSER=1): `python -m playwright install --with-deps chromium` is run by the workflow --------------------------------
+playwright>=1.48
+beautifulsoup4>=4.12
+html2text>=2024.2.26
+# ---- Stage 4 voice: Kokoro-82M (needs the system package espeak-ng) ------------------------------------------------------------------------------
+kokoro>=0.9.4
+soundfile>=0.12
+# ---- model downloads ---------------------------------------------------------------------------------------------------------------------------
+huggingface_hub>=0.26
+# No LLM SDKs: model calls are plain HTTP (FreeLLMAPI gateway, or Ollama's OpenAI-compatible /v1 when LLM_BACKEND=ollama|auto).
+# GPU-only stages (FLUX via diffusers, Qwen3-TTS, TangoFlux) live in engine/requirements-gpu.txt so a CPU smoke test never downloads them.
+# System tools (installed by the workflow / apt): ffmpeg (with libass), xvfb, espeak-ng, blender (fallback renderer), sox (optional), libraqm + cairo/pango.

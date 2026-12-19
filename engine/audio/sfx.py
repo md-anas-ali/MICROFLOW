@@ -4,10 +4,13 @@ Foley set for the Zack-style shorts: bass_drop (hook hit: riser into a sub drop)
 (ratchet / latch with a resonant ring), fluid_whoosh (wet band-swept noise with bubbles), air_whoosh (airy filtered sweep), servo, xray_scan."""
 from __future__ import annotations
 
+import hashlib
 import wave
 from pathlib import Path
 
 import numpy as np
+
+from ..core import log, truthy
 
 SR = 48000
 CUES = ("whoosh", "pop", "ding", "rise", "impact", "tick", "thunder", "footsteps", "coin", "click", "heartbeat", "splash", "rain", "wind", "birds", "crowd", "water", "fire",
@@ -171,6 +174,122 @@ def cue_array(cue: str, dur: float, seed: int = 1) -> "np.ndarray":
     """Samples for one cue (ambient cues fill `dur`, short cues are capped at 1.6 s)."""
     if cue not in CUES:
         return np.zeros(0, dtype=np.float32)
+    if cue in _TANGO_BANK:                                                       # TangoFlux sample (Stage 5), else the numpy foley below
+        bank = _TANGO_BANK[cue]
+        return np.tile(bank, int(np.ceil(dur * SR / len(bank))) + 1)[: int(dur * SR)] if cue in AMBIENT else bank
     if cue in DURATIONS:
         return synth(cue, DURATIONS[cue], seed)
     return synth(cue, dur if cue in AMBIENT else min(1.6, max(0.3, dur)), seed)
+
+
+# ==================================================================== Stage 5: TangoFlux (44.1 kHz text-to-audio, flow matching)
+# LICENCE: the TangoFlux weights are released for NON-COMMERCIAL research use only (Stability AI Community licence + WavCaps). The engine therefore
+# refuses to use them until TANGOFLUX_NONCOMMERCIAL_OK=1 is set (the workflow exposes that as an explicit input). The numpy synth above is the default,
+# commercial-safe fallback and ALWAYS remains available.
+TANGO_PROMPTS = {
+    "whoosh": "a fast cinematic whoosh sweep", "air_whoosh": "an airy fast whoosh passing by", "fluid_whoosh": "a wet fluid whoosh swish",
+    "impact": "a heavy cinematic impact hit with a short tail", "bass_drop": "a deep sub bass drop hit, cinematic trailer boom",
+    "heartbeat": "a slow deep human heartbeat, thump thump, close mic", "mechanical_click": "precise mechanical clicks of metal gears and a latch",
+    "click": "a crisp single mechanical click", "tick": "a clock tick", "pop": "a soft bubble pop", "ding": "a clean bright notification ding",
+    "rise": "a rising cinematic tension riser", "servo": "a small servo motor whirring", "xray_scan": "a sci-fi scanner sweep with soft electronic hum",
+    "thunder": "distant rolling thunder", "footsteps": "footsteps on a hard floor", "coin": "a coin ringing", "splash": "a water splash",
+    "rain": "steady rain", "wind": "soft wind", "birds": "birds chirping in a forest", "crowd": "a distant crowd murmur", "water": "gentle flowing water", "fire": "a crackling fire",
+}
+_TANGO: dict = {}                 # {"model": TangoFluxInference}
+_TANGO_BANK: dict[str, np.ndarray] = {}   # cue -> 48 kHz mono float32
+
+
+def tango_license_ok() -> bool:
+    return truthy("TANGOFLUX_NONCOMMERCIAL_OK", False)
+
+
+def tango_available() -> tuple[bool, str]:
+    """(usable, reason when not). Never imports torch unless every cheap check passed."""
+    from .. import config
+    import importlib.util
+    if config.sfx_backend() == "synth":
+        return False, "SFX_BACKEND=synth"
+    if not tango_license_ok():
+        return False, "TangoFlux weights are non-commercial: set TANGOFLUX_NONCOMMERCIAL_OK=1 to accept (using the numpy synth)"
+    if importlib.util.find_spec("tangoflux") is None:
+        return False, "tangoflux is not installed (pip install git+https://github.com/declare-lab/TangoFlux)"
+    try:
+        import torch
+        gpu = torch.cuda.is_available()
+    except ImportError:
+        return False, "torch is not installed"
+    if not gpu and not truthy("TANGOFLUX_ALLOW_CPU"):
+        return False, "no GPU (TangoFlux on CPU is very slow; TANGOFLUX_ALLOW_CPU=1 to force)"
+    return True, ""
+
+
+def unload_tango() -> None:
+    _TANGO.clear()
+
+
+def _resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
+    if src == dst or not x.size:
+        return x.astype(np.float32)
+    n = int(round(len(x) * dst / src))
+    return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
+
+
+def _tidy(x: np.ndarray, want_s: float, ambient: bool) -> np.ndarray:
+    """mono 48 kHz, tail silence trimmed, faded, peak-normalised to -3 dBFS"""
+    if x.size == 0:
+        return x
+    if not ambient:
+        loud = np.where(np.abs(x) > 0.02 * max(1e-6, float(np.max(np.abs(x)))))[0]
+        x = x[: (int(loud[-1]) + SR // 20) if loud.size else len(x)]
+    x = x[: int(want_s * SR)] if ambient else x
+    f = min(len(x) // 4, int(0.02 * SR))
+    if f > 0:
+        x = x.copy()
+        x[:f] *= np.linspace(0, 1, f, dtype=np.float32)
+        x[-max(f, int(0.08 * SR)):] *= np.linspace(1, 0, min(len(x), max(f, int(0.08 * SR))), dtype=np.float32)
+    peak = float(np.max(np.abs(x))) or 1.0
+    return (x / peak * 0.7).astype(np.float32)
+
+
+def prepare(requests: dict[str, str], steps: int = 50, seed: int = 1) -> dict:
+    """Generate each requested cue ONCE with TangoFlux ({cue: description}), keep it in the in-memory bank that cue_array() reads, then unload the model.
+    Returns {"backend", "generated", "reason"}; a failure of any cue just leaves that cue to the numpy synth."""
+    ok, why = tango_available()
+    if not ok:
+        return {"backend": "synth", "generated": [], "reason": why}
+    import torch
+    from tangoflux import TangoFluxInference
+    from .. import runtime
+    cache = runtime.models_root() / "sfx_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    done = []
+    try:
+        for cue, desc in requests.items():
+            if cue not in CUES or cue in _TANGO_BANK:
+                continue
+            prompt = (desc or TANGO_PROMPTS.get(cue) or cue).strip()
+            want = DURATIONS.get(cue, 8.0 if cue in AMBIENT else 1.6)
+            key = cache / (hashlib.sha1(f"{cue}|{prompt}|{want}|{steps}|{seed}".encode()).hexdigest()[:16] + ".npy")
+            if key.is_file():
+                _TANGO_BANK[cue] = np.load(key)
+                done.append(cue)
+                continue
+            try:
+                if "model" not in _TANGO:
+                    _TANGO["model"] = TangoFluxInference(name="declare-lab/TangoFlux")
+                    runtime.register_unloader("tangoflux", unload_tango)
+                torch.manual_seed(seed)
+                audio = _TANGO["model"].generate(prompt, steps=steps, duration=max(1, int(np.ceil(want + 0.5))))
+                arr = np.asarray(audio.detach().cpu().float().numpy() if hasattr(audio, "detach") else audio, dtype=np.float32)
+                mono = arr.mean(axis=0) if arr.ndim == 2 else arr
+                x = _tidy(_resample(mono, 44100, SR), want, cue in AMBIENT)
+                if x.size > SR // 10:
+                    np.save(key, x)
+                    _TANGO_BANK[cue] = x
+                    done.append(cue)
+            except Exception as e:  # noqa: BLE001 - one cue failing must not stop the others
+                log("sfx", f"TangoFlux failed for '{cue}' ({type(e).__name__}: {str(e)[:100]}) - numpy synth used")
+    finally:
+        unload_tango()
+        runtime.release_memory("tangoflux")
+    return {"backend": "tangoflux", "generated": done, "reason": ""}

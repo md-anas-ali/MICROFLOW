@@ -94,3 +94,70 @@ def detect(exe: Path | str | None = None) -> dict:
         info["note"] = f"{smi['name']} present but Blender lists no {'/'.join(order)} device: CPU used"
     log("hardware", info["note"])
     return info
+
+
+# ==================================================================== ML hardware profile (3D open-source pipeline)
+# Blender detection above is unchanged. Everything below decides which open models (Ollama Qwen, FLUX, Wan 2.2, Kokoro / Qwen3-TTS, TangoFlux,
+# Faster-Whisper) a machine can really run, so the SAME workflow passes a dry-run on a 4-core CPU runner and runs at full quality once a GPU
+# runner is attached. Pure functions: easy to unit-test and to override (ENGINE_VRAM_MB, ENGINE_HW_TIER).
+
+TIERS = ("cpu", "gpu_lo", "gpu_mid", "gpu_hi", "gpu_xl")        # <6 GB or none | 6-11 | 12-19 | 20-39 | >=40 GB VRAM
+
+
+def tier_for(vram_mb: int) -> str:
+    if vram_mb >= 40_000:
+        return "gpu_xl"
+    if vram_mb >= 20_000:
+        return "gpu_hi"
+    if vram_mb >= 12_000:
+        return "gpu_mid"
+    if vram_mb >= 6_000:
+        return "gpu_lo"
+    return "cpu"
+
+
+def detect_ml() -> dict:
+    """-> {tier, gpu, vram_mb, ram_mb, cpus, disk_gb}. Never raises; no GPU (or ENGINE_USE_GPU=0) means tier 'cpu'."""
+    import os
+    from .. import runtime
+    smi = {} if env("ENGINE_USE_GPU").lower() in ("0", "false", "no", "off", "none") or env("ENGINE_GPU").lower() in ("cpu", "off") else nvidia_smi()
+    vram = env_int("ENGINE_VRAM_MB", smi.get("vram_mb", 0))
+    tier = env("ENGINE_HW_TIER").lower()
+    if tier not in TIERS:
+        tier = tier_for(vram)
+    return {"tier": tier, "gpu": smi.get("name", ""), "vram_mb": vram, "ram_mb": runtime.ram_mb().get("total", 0), "cpus": os.cpu_count() or 1,
+            "disk_gb": runtime.disk_free_gb(runtime.models_root())}
+
+
+def plan_models(hw: dict, *, dry_run: bool = False) -> dict:
+    """Which model variant each stage uses on this machine. Every decision can be forced with the env var named in the comment."""
+    from .. import modelcatalog as mc
+    tier, gpu = hw["tier"], hw["tier"] != "cpu"
+    # Stage 1 LLM (OLLAMA_MODEL)
+    llm = env("OLLAMA_MODEL") or (mc.OLLAMA_MODELS["gpu"] if gpu and not dry_run else mc.OLLAMA_MODELS["cpu"])
+    # Stage 2 keyframes (FLUX_VARIANT = fp8 | gguf | none)
+    flux = env("FLUX_VARIANT").lower() or ("fp8" if tier in ("gpu_hi", "gpu_xl") else "gguf" if gpu else "none")
+    # Stage 3 video (WAN_VARIANT = a14b-fp8 | a14b-gguf | 5b | 5b-fp16 | none)
+    wan = env("WAN_VARIANT").lower() or {"gpu_xl": "a14b-fp8", "gpu_hi": "a14b-fp8", "gpu_mid": "a14b-gguf", "gpu_lo": "5b"}.get(tier, "none")
+    if dry_run and wan != "none":
+        wan = "5b"                                       # smallest Wan checkpoint for the smoke test
+    # Stage 4 voice
+    qwen3 = "1.7B" if tier in ("gpu_mid", "gpu_hi", "gpu_xl") else "0.6B"
+    # Stage 6 captions
+    whisper = env("ENGINE_WHISPER_MODEL") or ("small" if gpu else "base")
+    dev = "cuda" if gpu else "cpu"
+    plan = {"tier": tier, "llm": llm, "flux": flux, "wan": wan, "qwen3_size": qwen3, "device": dev,
+            "whisper": {"model": whisper, "device": dev if gpu else "cpu", "compute_type": "float16" if gpu else "int8"},
+            "wan_capable": wan != "none" and flux != "none", "note": ""}
+    if not plan["wan_capable"]:
+        plan["note"] = f"tier '{tier}': FLUX + Wan 2.2 are skipped (need a GPU with >= 6 GB VRAM); scenes use the Blender / cinematic fallback"
+    return plan
+
+
+def bundles_for(plan: dict) -> list[str]:
+    """modelcatalog bundles that the plan needs on disk."""
+    out = []
+    if plan["flux"] in ("fp8", "gguf"):
+        out.append("flux_fp8" if plan["flux"] == "fp8" else "flux_gguf")
+    out += {"a14b-fp8": ["wan_a14b_fp8"], "a14b-gguf": ["wan_a14b_gguf"], "5b": ["wan_5b"], "5b-fp16": ["wan_5b_fp16"]}.get(plan["wan"], [])
+    return out

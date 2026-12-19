@@ -5,7 +5,10 @@ Pipeline per scene:  script text -> automatic SSML prosody / pause injection (dr
 Word timings come from Edge's WordBoundary events; when they are missing or do not match the script (other engines, odd tokenisation)
 faster-whisper aligns the audio to the script (word_timestamps=True), and only when that is not installed the words are spread evenly.
 
-  ENGINE_TTS_ORDER     comma list, default "edge" (opt-in extras: "edge,gemini,elevenlabs"; Gemini needs `pip install google-genai`, it is no longer a default dependency)
+  TTS_BACKEND          auto (default) | kokoro | qwen3 | edge. auto: Kokoro-82M for en/es/fr/hi/pt, Qwen3-TTS for de/ru (GPU only; or anywhere with
+                       TTS_ALLOW_CPU_QWEN3=1), edge-tts for every other language (Bangla, Urdu, Arabic, Tamil, ... are not supported by either model) -
+                       and edge-tts is ALWAYS the last fallback. QWEN3_REF_AUDIO + QWEN3_REF_TEXT (your own consented recording) switch Qwen3-TTS to voice cloning.
+  ENGINE_TTS_ORDER     (legacy, wins when set) comma list, default "edge" (opt-in extras: "edge,gemini,elevenlabs"; Gemini needs `pip install google-genai`, it is no longer a default dependency)
   EDGE_TTS_VOICE       overrides the language's Edge voice (en-US-AndrewNeural default, en-US-BrianNeural also good; must start with the language code)
   EDGE_TTS_RATE        default +6%  (fast educational pace)      EDGE_TTS_PITCH  default -2Hz (a little darker)
   ENGINE_SSML          1 (default) = prosody / pause injection    ENGINE_VOICE_CHAIN  1 (default) = EQ + compressor on the voice
@@ -173,6 +176,106 @@ def _elevenlabs(text: str, out: Path, lang: Language, marked=None) -> list[dict]
     return []
 
 
+# ---------------------------------------------------------------- Stage 4: Kokoro-82M and Qwen3-TTS (open weights, Apache-2.0)
+KOKORO_CODE = {"en": "a", "es": "e", "fr": "f", "hi": "h", "pt": "p"}
+KOKORO_VOICE = {"a": "am_michael", "e": "em_alex", "f": "ff_siwis", "h": "hm_omega", "p": "pm_alex"}
+QWEN3_LANG = {"en": "English", "es": "Spanish", "fr": "French", "de": "German", "pt": "Portuguese", "ru": "Russian"}
+_KOKORO: dict = {}
+_QWEN3: dict = {}
+
+
+def _device() -> str:
+    try:
+        import torch
+        return "cuda" if torch.cuda.is_available() and env("ENGINE_USE_GPU", "1").lower() not in ("0", "false", "no", "off") else "cpu"
+    except ImportError:
+        return "cpu"
+
+
+def unload_tts() -> None:
+    """Drop the cached TTS models (called by engine.runtime at the end of the TTS stage)."""
+    _KOKORO.clear()
+    _QWEN3.clear()
+
+
+def _kokoro(text: str, out: Path, lang: Language, marked=None) -> list[dict]:
+    """Kokoro-82M: fast on CPU (real time or better) and GPU. Returns [] - narrate() aligns the words with faster-whisper."""
+    code = KOKORO_CODE.get(lang.code)
+    if not code:
+        raise PipelineError(f"Kokoro has no {lang.name} voice")
+    try:
+        from kokoro import KPipeline
+    except ImportError as e:
+        raise PipelineError("kokoro is not installed (pip install kokoro soundfile; apt install espeak-ng)") from e
+    if code not in _KOKORO:
+        try:
+            _KOKORO[code] = KPipeline(lang_code=code, repo_id="hexgrad/Kokoro-82M", device=_device())
+        except TypeError:                                              # older kokoro: no device argument
+            _KOKORO[code] = KPipeline(lang_code=code, repo_id="hexgrad/Kokoro-82M")
+        from .. import runtime
+        runtime.register_unloader("tts", unload_tts)
+    chunks = []
+    for _, _, audio in _KOKORO[code](text, voice=env("KOKORO_VOICE") or KOKORO_VOICE[code], speed=float(env("KOKORO_SPEED", "1.08")), split_pattern=r"\n+"):
+        if audio is not None:
+            chunks.append(np.asarray(audio.detach().cpu().numpy() if hasattr(audio, "detach") else audio, dtype=np.float32))
+    if not chunks:
+        raise PipelineError("Kokoro returned no audio")
+    write_wav(np.concatenate(chunks), out, 24000)
+    return []
+
+
+def _qwen3(text: str, out: Path, lang: Language, marked=None) -> list[dict]:
+    """Qwen3-TTS (10 languages, 3-second voice cloning). With QWEN3_REF_AUDIO/QWEN3_REF_TEXT it clones that voice, otherwise it uses a stock speaker."""
+    name = QWEN3_LANG.get(lang.code)
+    if not name:
+        raise PipelineError(f"Qwen3-TTS does not support {lang.name}")
+    try:
+        import torch
+        from qwen_tts import Qwen3TTSModel
+    except ImportError as e:
+        raise PipelineError("qwen-tts is not installed (pip install qwen-tts)") from e
+    dev = _device()
+    if dev == "cpu" and not truthy("TTS_ALLOW_CPU_QWEN3"):
+        raise PipelineError("Qwen3-TTS on CPU is far slower than real time (set TTS_ALLOW_CPU_QWEN3=1 to allow it)")
+    ref_audio, ref_text = env("QWEN3_REF_AUDIO"), env("QWEN3_REF_TEXT")
+    size = env("QWEN3_SIZE", "1.7B" if dev == "cuda" else "0.6B")
+    repo = f"Qwen/Qwen3-TTS-12Hz-{size}-" + ("Base" if ref_audio else "CustomVoice")
+    if repo not in _QWEN3:
+        _QWEN3.clear()
+        _QWEN3[repo] = Qwen3TTSModel.from_pretrained(repo, device_map="cuda:0" if dev == "cuda" else "cpu", dtype=torch.bfloat16 if dev == "cuda" else torch.float32)
+        from .. import runtime
+        runtime.register_unloader("tts", unload_tts)
+    m = _QWEN3[repo]
+    if ref_audio:
+        wavs, sr = m.generate_voice_clone(text=text, language=name, ref_audio=ref_audio, ref_text=ref_text)
+    else:
+        speakers = list(m.get_supported_speakers())
+        spk = env("QWEN3_SPEAKER") or next((x for x in speakers if x.lower() == "ryan"), speakers[0])
+        wavs, sr = m.generate_custom_voice(text=text, language=name, speaker=spk, instruct=env("QWEN3_STYLE", "Energetic, clear documentary narrator, fast educational pace"))
+    write_wav(np.asarray(wavs[0], dtype=np.float32), out, int(sr))
+    return []
+
+
+def tts_chain(lang: Language) -> list[str]:
+    """Provider order for a language. edge is always present as the last entry unless the legacy ENGINE_TTS_ORDER says otherwise."""
+    legacy = env("ENGINE_TTS_ORDER")
+    if legacy:
+        return [x.strip() for x in legacy.split(",") if x.strip()]
+    from .. import config
+    want = config.tts_backend()
+    gpu = _device() == "cuda"
+    if want == "edge":
+        return ["edge"]
+    if want in ("kokoro", "qwen3"):
+        return [want, "edge"]
+    chain = []
+    if lang.code in KOKORO_CODE:
+        chain.append("kokoro")
+    if lang.code in QWEN3_LANG and (gpu or truthy("TTS_ALLOW_CPU_QWEN3")):
+        chain.append("qwen3")
+    return chain + ["edge"]
+
+
 def _fake(text: str, out: Path, lang: Language, marked=None) -> list[dict]:
     """Offline testing only (ENGINE_FAKE_TTS=1)."""
     t = np.arange(int(max(1.5, 0.33 * len(text.split())) * SR)) / SR
@@ -247,8 +350,8 @@ def narrate(text: str, out_wav: Path, lang: Language, keywords=(), hook: bool = 
     """-> {dur, lines:[{text,start,end,words}], source}; the wav at out_wav is 48 kHz mono, voice-mastered.
     keywords = words to emphasise (scene keywords); hook = True for the first scene (slower, darker opening sentence)."""
     raw = out_wav.with_suffix(".raw")
-    table = {"gemini": _gemini, "edge": _edge, "elevenlabs": _elevenlabs}
-    order = [x.strip() for x in env("ENGINE_TTS_ORDER", "edge").split(",") if x.strip() in table]
+    table = {"gemini": _gemini, "edge": _edge, "elevenlabs": _elevenlabs, "kokoro": _kokoro, "qwen3": _qwen3}
+    order = [x for x in tts_chain(lang) if x in table]
     chain = [("fake", _fake)] if truthy("ENGINE_FAKE_TTS") else [(n, table[n]) for n in (order or ["edge"])]
     if _FORCED and not truthy("ENGINE_FAKE_TTS"):
         chain = [(n, f) for n, f in chain if n == _FORCED] or chain
@@ -267,6 +370,8 @@ def narrate(text: str, out_wav: Path, lang: Language, keywords=(), hook: bool = 
             log("voice", f"{name} failed ({str(e)[:100]}); switching to the next voice engine")
             if name == "gemini":
                 _SKIP.add("gemini")                              # quota / outage: do not wait for it again on every scene
+            elif name in ("kokoro", "qwen3") and isinstance(e, PipelineError):
+                _SKIP.add(name)                                  # missing package / unsupported language / CPU refusal: will not fix itself on the next scene
     else:
         raise PipelineError("no voice provider worked: " + ", ".join(errors))
     shown = text.split()

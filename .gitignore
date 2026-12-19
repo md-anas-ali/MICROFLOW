@@ -3,3 +3,10 @@ output/
 .cache/
 __pycache__/
 node_modules/
+
+# 3D pipeline on CI
+.models/
+.pw-browsers/
+smoke_report*.json
+resources.log
+__pycache__/

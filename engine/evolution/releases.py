@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-from ..core import env, env_int, log
+from ..core import truthy, env, env_int, log
 
 MEMORY, PACK = "engine-memory.json", "engine-asset-pack.tar.gz"
 ASSET_TYPES = {".json", ".hdr", ".exr", ".jpg", ".jpeg", ".png", ".gltf", ".glb", ".bin", ".mp3", ".ogg", ".wav", ".flac"}
@@ -62,7 +62,7 @@ class ReleaseStore:
                 log("evolve", f"asset pack unreadable ({type(e).__name__})")
 
     def publish(self, memory_path: Path, asset_dir: Path) -> list[str]:
-        if not self.enabled:
+        if not self.enabled or truthy("ENGINE_NO_PUBLISH"):          # dry runs / smoke tests never write to the repository's Releases
             return []
         if not self._gh("view", self.tag) and not self._gh("create", self.tag, "--title", "Engine assets", "--latest=false",
                                                            "--notes", "Learned memory and CC0 asset pack. Updated automatically."):

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..core import env, truthy
 from . import sfx
 from .voice import SR, decode as _decode, write_wav
 
@@ -71,9 +72,22 @@ def _clip(x: np.ndarray, max_s: float, fade: float = 0.06) -> np.ndarray:
     return x / pk * 0.8 if pk > 1e-4 else x
 
 
+def duck_gain(voice: np.ndarray, n: int, depth: float = 0.45) -> np.ndarray:
+    """Gain curve (1 = full level) that dips under the narration: 25 ms envelope follower, ~150 ms release, normalised to the voice's own loudness."""
+    v = np.zeros(n, dtype=np.float32)
+    v[: min(n, len(voice))] = np.abs(voice[:n])
+    fast = np.convolve(v, np.ones(int(SR * 0.025), dtype=np.float32) / int(SR * 0.025), mode="same")
+    ref = float(np.percentile(fast, 95)) or 1.0
+    env = np.clip(fast / ref, 0.0, 1.0)
+    rel = int(SR * 0.15)
+    env = np.maximum(env, np.convolve(env, np.ones(rel, dtype=np.float32) / rel, mode="same"))     # hold a little after each word
+    return (1.0 - depth * env).astype(np.float32)
+
+
 def mix(voice_wav: Path, dur: float, plan: list[dict], ambient: str | None, out_wav: Path, fetcher, seed: int = 1, credits: list | None = None) -> dict:
     n = int(SR * dur)
     mx = np.zeros(n, dtype=np.float32)
+    fx = np.zeros(n, dtype=np.float32)                  # ambient + cues: kept apart from the voice so they can be ducked under it
     v = _decode(voice_wav)
     mx[: min(n, len(v))] += v[:n] * 0.95
     used, online = [], 0
@@ -89,7 +103,7 @@ def mix(voice_wav: Path, dur: float, plan: list[dict], ambient: str | None, out_
         if a is None and ambient in sfx.AMBIENT:
             a = sfx.cue_array(ambient, dur, seed)
         if a is not None:
-            mx[: len(a)] += a[:n] * 0.10
+            fx[: len(a)] += a[:n] * 0.10
             used.append(ambient)
     for i, p in enumerate(plan):
         cue = p["cue"]
@@ -107,8 +121,11 @@ def mix(voice_wav: Path, dur: float, plan: list[dict], ambient: str | None, out_
             continue
         at = int(max(0.0, min(dur - 0.05, float(p["at"]))) * SR)
         seg = arr[: max(0, n - at)]
-        mx[at: at + len(seg)] += seg * float(min(1.0, max(0.05, p.get("gain", 0.4)))) * 0.55
+        fx[at: at + len(seg)] += seg * float(min(1.0, max(0.05, p.get("gain", 0.4)))) * 0.55
         used.append(cue)
+    if truthy("ENGINE_SFX_DUCK", True) and len(v):
+        fx *= duck_gain(v, n, float(env("ENGINE_SFX_DUCK_DEPTH", "0.45")))
+    mx += fx
     if float(np.max(np.abs(mx))) > 0.98:
         mx = np.tanh(mx * 1.2) / np.tanh(1.2)
     write_wav(mx, out_wav)

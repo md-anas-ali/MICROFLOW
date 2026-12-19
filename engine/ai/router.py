@@ -1,5 +1,8 @@
 """Free Model Finder + Provider Finder + Controller (one reusable instance for every AI step).
 
+LLM_BACKEND (engine/config.py): gateway = everything below, unchanged. ollama = the gateway is off and the local Qwen 2.5 served by Ollama
+(engine/ai/local_model.py OllamaModel) fills the runner slot for every text task. auto = the gateway first, Ollama behind it.
+
 TIER 0 = THE ONLY ROUTE (default, ENGINE_USE_GATEWAY=1 + ENGINE_GATEWAY_FALLBACK=0, "strict mode"): the central FreeLLMAPI gateway
 (engine/config.py, default http://localhost:8000/v1). One OpenAI-compatible endpoint that aggregates the free providers and performs
 the automatic model fallback / key rotation / rate-limit benching ITSELF (model id "auto"). In strict mode 100% of the engine's LLM
@@ -439,6 +442,8 @@ class Finder:
         if time.time() > self.ai_deadline:
             raise PipelineError(f"{task}: the AI time budget of this run is used up")
         need_vision = bool(images)
+        if config.uses_ollama() and not need_vision:      # LLM_BACKEND=ollama|auto: the local Qwen 2.5 (Ollama) is an allowed route for EVERY text task
+            runner_ok = True
         repair_rounds = min(repair_rounds, self.max_repair)
         tried: list[str] = []
         t_task = time.time()

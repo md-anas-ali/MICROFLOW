@@ -7,14 +7,16 @@ Env: ENGINE_RUNNER_REPO (Qwen/Qwen3-4B-GGUF), ENGINE_RUNNER_FILE (Qwen3-4B-Q4_K_
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import shutil
 import subprocess
 import tarfile
 import time
 import urllib.request
 from pathlib import Path
 
-from ..core import env, http_json, log
+from ..core import env, env_int, http_json, log
 
 PORT = 8089
 # Pinned llama.cpp build: same tag + SHA-256 as internal/localmodel/spec.go (linux/amd64).
@@ -144,3 +146,136 @@ class LocalModel:
         if self.proc:
             self.proc.kill()
             self.proc = None
+
+
+# ==================================================================== Ollama (Stage 1: Qwen 2.5)
+# The router's last-resort slot ("runner") only needs an OpenAI-compatible URL, and Ollama serves one at /v1. So Ollama plugs in without touching
+# the router's prompt / validation / repair machinery. With LLM_BACKEND=ollama it is the ONLY route; with auto it backs the gateway up.
+OLLAMA_HOST = "127.0.0.1"
+OLLAMA_PORT = int(os.environ.get("OLLAMA_PORT") or 11434)
+
+
+def ollama_base() -> str:
+    return (env("OLLAMA_HOST_URL") or f"http://{OLLAMA_HOST}:{OLLAMA_PORT}").rstrip("/")
+
+
+def ollama_up(timeout: float = 2.5) -> bool:
+    try:
+        http_json(ollama_base() + "/api/version", timeout=timeout)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ollama_models() -> list[str]:
+    try:
+        return [m.get("name", "") for m in http_json(ollama_base() + "/api/tags", timeout=10).get("models", [])]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _has_model(model: str) -> bool:
+    have = ollama_models()
+    return model in have or (":" not in model and f"{model}:latest" in have)
+
+
+def ollama_pull(model: str, timeout: int = 1800) -> None:
+    """Pull a model through the Ollama API (streamed, so a stalled download is noticed). No-op when it is already there."""
+    if _has_model(model):
+        log("ollama", f"{model} already present")
+        return
+    log("ollama", f"pulling {model} (cached after the first run)")
+    req = urllib.request.Request(ollama_base() + "/api/pull", data=json.dumps({"model": model, "stream": True}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    t0, last = time.time(), 0.0
+    with urllib.request.urlopen(req, timeout=120) as r:
+        for line in r:
+            if time.time() - t0 > timeout:
+                raise TimeoutError(f"ollama pull {model} took more than {timeout}s")
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("error"):
+                raise RuntimeError("ollama pull failed: " + str(ev["error"])[:160])
+            if ev.get("total") and time.time() - last > 20:
+                last = time.time()
+                log("ollama", f"  {ev.get('status', '')} {100 * (ev.get('completed') or 0) // ev['total']}%")
+    if not _has_model(model):
+        raise RuntimeError(f"ollama pull of {model} finished but the model is not listed")
+
+
+def ollama_unload(model: str) -> None:
+    """keep_alive=0 makes Ollama free the model's RAM / VRAM immediately (the server stays up)."""
+    if not ollama_up(1.5):
+        return
+    try:
+        http_json(ollama_base() + "/api/generate", method="POST", body={"model": model, "keep_alive": 0, "prompt": ""}, timeout=30)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class OllamaModel:
+    """Adapter the router expects from its local factory: .url and .spec(label, qwen, timeout). `start()` returns self or None."""
+
+    def __init__(self, workdir: Path, model: str | None = None):
+        self.workdir, self.proc, self.url, self.model = workdir, None, "", model or env("OLLAMA_MODEL") or "qwen2.5:1.5b"
+        self.spawned = False
+        self.spec = type("spec", (), {"label": self.model, "qwen": False, "timeout": env_int("ENGINE_OLLAMA_TIMEOUT", 600)})   # Qwen2.5 has no /no_think switch (that is Qwen3)
+
+    def _serve(self) -> None:
+        if ollama_up():
+            return
+        exe = shutil.which("ollama")
+        if not exe:
+            if env("ENGINE_OLLAMA_AUTO_INSTALL") == "1":
+                log("ollama", "installing Ollama (official install script)")
+                subprocess.run("curl -fsSL https://ollama.com/install.sh | sh", shell=True, check=True, timeout=900)
+                exe = shutil.which("ollama")
+            if not exe:
+                raise RuntimeError("the `ollama` binary is not installed (the workflow installs it; or set ENGINE_OLLAMA_AUTO_INSTALL=1)")
+        server_env = {**os.environ, "OLLAMA_HOST": f"{OLLAMA_HOST}:{OLLAMA_PORT}", "OLLAMA_KEEP_ALIVE": env("OLLAMA_KEEP_ALIVE", "10m"),
+                      "OLLAMA_MAX_LOADED_MODELS": "1", "OLLAMA_NUM_PARALLEL": "1", "OLLAMA_FLASH_ATTENTION": "1",
+                      "OLLAMA_CONTEXT_LENGTH": env("OLLAMA_CONTEXT_LENGTH", "8192")}
+        if env("ENGINE_MODELS_DIR"):
+            server_env.setdefault("OLLAMA_MODELS", str(Path(env("ENGINE_MODELS_DIR")) / "ollama"))
+        self.proc = subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=server_env)
+        self.spawned = True
+        for _ in range(60):
+            time.sleep(1)
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"ollama serve exited early (code {self.proc.returncode})")
+            if ollama_up(1.5):
+                return
+        raise RuntimeError("ollama serve did not answer in 60 s")
+
+    def start(self):
+        try:
+            self._serve()
+            ollama_pull(self.model, env_int("ENGINE_OLLAMA_PULL_TIMEOUT", 1800))
+            self.url = ollama_base() + "/v1"
+            from .. import runtime
+            runtime.register_unloader("ollama", lambda: ollama_unload(self.model))
+            log("ollama", f"ready: {self.model} at {self.url}")
+            return self
+        except Exception as e:  # noqa: BLE001 - the router then reports "no model answered" and the pipeline uses its fallbacks
+            log("ollama", f"not available ({type(e).__name__}: {str(e)[:160]})")
+            self.stop()
+            return None
+
+    def unload(self) -> None:
+        ollama_unload(self.model)
+
+    def stop(self) -> None:
+        ollama_unload(self.model)
+        if self.proc and self.spawned:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=15)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+        self.proc = None
+        if self.url:
+            from .. import runtime
+            runtime.unregister_unloader("ollama")
+        self.url = ""

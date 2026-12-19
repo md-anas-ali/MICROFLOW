@@ -13,7 +13,7 @@ Usage
 Scene input (first found wins):
   --scene-json FILE|-      a scene object, or {"scenes":[...]} (then --idx picks)
   env SCENE_JSON           same, inline JSON
-  env PAYLOAD_JSON         GitHub Actions payload ({"scenes":[...]})
+  env PAYLOAD_JSON         payload ({"scenes":[...]})
   env SCENE_TEXT [SCENE_KEYWORDS=a,b] [SCENE_VISUAL]   legacy minimal form
 
 Scene keys (all optional but one of caption/text/voice):
