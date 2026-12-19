@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from .. import config
 from ..core import PipelineError, env_int
-from ..story import direction, prompts, styles, validators
+from ..story import direction, prompts, scene_prompts, styles, validators
 from ..render import code_lab
 from .router import Finder
 
@@ -86,3 +86,16 @@ class ThumbnailDesigner(Agent):
     def design(self, topic, title, draft, briefs):
         return self.ask("thumbnail", prompts.thumbnail(topic, title, draft, briefs, self.lang),
                         validate=validators.thumbnail_validator(len(briefs), self.lang), max_attempts=6, max_tokens=500, repair_rounds=1)
+
+
+class ScenePrompter(Agent):
+    """Stage 1b (3D open-source pipeline): FLUX keyframe prompt + Wan motion prompt + SFX cues for every scene. Falls back to script-derived prompts."""
+
+    def prompts(self, topic, script, style, durations, clip_s):
+        n = len(script["scenes"])
+        try:
+            return self.ask("scene_prompts", scene_prompts.prompt(topic, script, style, durations, clip_s), validate=scene_prompts.validator(n, durations),
+                            max_attempts=8, max_tokens=3200, repair_rounds=1, timeout=120)
+        except PipelineError as e:
+            self.report["limits"].append("scene prompts built from the script text (" + str(e)[:80] + ")")
+            return scene_prompts.fallback(script, style, durations)
