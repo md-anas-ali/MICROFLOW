@@ -7,6 +7,14 @@ Every LLM call of the engine (script, research, visual direction, scene code, vi
   FREELLMAPI_API_KEY      unified key of the gateway (FREELLMAPI_UNIFIED_KEY is accepted too)
   FREELLMAPI_MODEL        model id sent to the gateway, default "auto" (the gateway picks a free model)
   ENGINE_USE_GATEWAY      1 (default) / 0: switch the gateway tier off completely
+  LLM_BACKEND             gateway (default, unchanged behaviour) | ollama (local Qwen 2.5 via Ollama, no gateway) | auto (gateway when it answers, else Ollama)
+  ENABLE_AI_BROWSER       1 = headless Playwright research / fact-check agent (engine/browser) feeds the script stage   (default 0)
+  VIDEO_BACKEND           auto (default) | wan (FLUX.1 keyframe -> Wan 2.2 clip, via ComfyUI) | blender (the original renderer) | cinematic
+  IMAGE_BACKEND           auto | flux (diffusers FLUX.1 schnell) | comfy (ComfyUI FLUX workflow) | pollinations
+  TTS_BACKEND             auto (default) | kokoro | qwen3 | edge        (edge-tts is ALWAYS the last fallback; auto picks by language + hardware)
+  SFX_BACKEND             auto (default) | tangoflux | synth             (synth = the numpy foley of audio/sfx.py; tangoflux needs TANGOFLUX_NONCOMMERCIAL_OK=1)
+  CAPTION_BACKEND         auto (default) | whisper | off                 (word-level .srt/.ass from Faster-Whisper; ENGINE_CAPTIONS_BURN=ass burns them with FFmpeg)
+  ENGINE_DRY_RUN          1 = smoke test: tiny models, 2 scenes, short clips, no uploads
   ENGINE_GATEWAY_FALLBACK 0 (default): STRICT - the gateway is the ONLY LLM route. Model fallback / rotation happens INSIDE the
                           gateway; the engine never contacts a provider SDK / API or a local model directly.
                           1: legacy escape hatch - when the gateway is down, the old direct free-tier provider chain may still run
@@ -37,8 +45,30 @@ def gateway_model() -> str:
     return env("FREELLMAPI_MODEL", "auto") or "auto"
 
 
+def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    v = env(name, default).lower()
+    return v if v in allowed else default
+
+
+_EFFECTIVE_LLM: str | None = None      # set by the CLI when LLM_BACKEND=auto has probed the gateway
+
+
+def llm_backend() -> str:
+    """gateway | ollama | auto  (auto = gateway first, Ollama as the runner tier behind it)."""
+    return _EFFECTIVE_LLM or _choice("LLM_BACKEND", "gateway", ("gateway", "ollama", "auto"))
+
+
+def set_effective_llm(value: str | None) -> None:
+    global _EFFECTIVE_LLM
+    _EFFECTIVE_LLM = value
+
+
+def uses_ollama() -> bool:
+    return llm_backend() in ("ollama", "auto")
+
+
 def gateway_enabled() -> bool:
-    return truthy("ENGINE_USE_GATEWAY", True)
+    return truthy("ENGINE_USE_GATEWAY", True) and llm_backend() != "ollama"
 
 
 def gateway_fallback() -> bool:
@@ -47,5 +77,40 @@ def gateway_fallback() -> bool:
 
 
 def gateway_strict() -> bool:
-    """True = ENGINE_USE_GATEWAY=1 and no fallback: 100% of LLM calls are routed through FreeLLMAPI."""
-    return gateway_enabled() and not gateway_fallback()
+    """True = ENGINE_USE_GATEWAY=1 and no fallback: 100% of LLM calls are routed through FreeLLMAPI. Never strict when Ollama is a configured route."""
+    return gateway_enabled() and not gateway_fallback() and llm_backend() == "gateway"
+
+
+# ------------------------------------------------------------------ 3D pipeline toggles
+def ai_browser_enabled() -> bool:
+    return truthy("ENABLE_AI_BROWSER", False)
+
+
+def video_backend() -> str:
+    return _choice("VIDEO_BACKEND", "auto", ("auto", "wan", "blender", "cinematic"))
+
+
+def image_backend() -> str:
+    return _choice("IMAGE_BACKEND", "auto", ("auto", "flux", "comfy", "pollinations"))
+
+
+def tts_backend() -> str:
+    return _choice("TTS_BACKEND", "auto", ("auto", "kokoro", "qwen3", "edge"))
+
+
+def sfx_backend() -> str:
+    return _choice("SFX_BACKEND", "auto", ("auto", "tangoflux", "synth"))
+
+
+def caption_backend() -> str:
+    return _choice("CAPTION_BACKEND", "auto", ("auto", "whisper", "off"))
+
+
+def dry_run() -> bool:
+    return truthy("ENGINE_DRY_RUN", False)
+
+
+def summary() -> dict:
+    """What the toggles resolve to (written into qc_report.json so a run can be audited afterwards)."""
+    return {"llm": llm_backend(), "browser": ai_browser_enabled(), "video": video_backend(), "image": image_backend(), "tts": tts_backend(),
+            "sfx": sfx_backend(), "captions": caption_backend(), "dry_run": dry_run(), "gateway": gateway_enabled(), "gateway_strict": gateway_strict()}

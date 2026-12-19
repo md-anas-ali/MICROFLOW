@@ -16,11 +16,11 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, languages
+from . import config, languages, runtime
 from .ai import agents
 from .ai.router import Finder
 from .assets import library
-from .audio import mastering, soundscape, voice
+from .audio import captions, mastering, sfx, soundscape, voice
 from .core import PipelineError, env, env_int, log, truthy, write_json
 from .design import thumbnail
 from .evolution.memory import Memory
@@ -28,7 +28,9 @@ from .evolution.releases import ReleaseStore
 from .quality import checks
 from .render import code_lab, hardware, overlay, typography
 from .story import direction, prompts, styles, validators
+from .visual import cinematic, comfy
 from .visual import dispatch as visual_dispatch
+from .visual import director as visual_director
 
 BLENDER_SCENE = Path(__file__).resolve().parent / "render" / "blender_scene.py"
 GL_HINTS = ("opengl", "gpu", "egl", "glx", "eevee", "context", "libgl", "display", "failed to create", "gpu_")
@@ -48,6 +50,8 @@ class UniversalEngine:
         self.writer, self.director = agents.ScriptWriter(*args), agents.SceneDirector(*args)
         self.coder, self.critic, self.thumbs = agents.CodeGenerator(*args), agents.VisionCritic(*args), agents.ThumbnailDesigner(*args)
         self.critic.available = truthy("ENGINE_CRITIC", True)
+        self.prompter = agents.ScenePrompter(*args)
+        self.scene_prompts: list[dict] = []
 
         self.draft = truthy("ENGINE_DRAFT")
         self.fix_rounds = max(0, env_int("ENGINE_FIX_ROUNDS", 3))
@@ -74,14 +78,102 @@ class UniversalEngine:
                     log("gateway", f"WARNING: FreeLLMAPI gateway not reachable at {config.gateway_base()} - start it (or set FREELLMAPI_BASE_URL)")
             except Exception:  # noqa: BLE001
                 pass
-        self.exe: Path = library.ensure_blender()
+        # ---- open-source 3D pipeline: which models this machine can run, and whether FLUX -> Wan 2.2 is usable (Blender stays the fallback renderer)
+        self.ml = hardware.detect_ml()
+        self.mplan = hardware.plan_models(self.ml, dry_run=config.dry_run())
+        self.report["models"] = {"hardware": self.ml, "plan": self.mplan, "toggles": config.summary()}
+        ok3d, why3d = self.ai3d_ready()
+        visual_director.set_ai3d(self.mplan if ok3d else None, why3d)
+        cinematic.set_flux_plan(self.mplan if self.mplan["flux"] != "none" else None)
+        if config.video_backend() == "wan" and not ok3d:
+            self.report["limits"].append("VIDEO_BACKEND=wan requested but unavailable (" + why3d + "): Blender / cinematic fallback used")
+        self.report["stages"]["video_backend"] = "ai3d (FLUX.1 + Wan 2.2 " + self.mplan["wan"] + ")" if ok3d else "fallback: " + why3d
+        self.exe: Path | None = None
+        self.hw = {"gpu": "", "name": "", "vram_mb": 0, "mode": "off", "note": "Blender not needed yet"}
+        self.gpu = ""
+        if config.video_backend() == "blender" or (config.video_backend() == "auto" and not ok3d):
+            self.ensure_exe()
+        elif config.video_backend() == "cinematic":
+            os.environ["ENGINE_BLENDER_AVAILABLE"] = "0"
+        self.report["hardware"] = {**self.hw, "renderer": self.renderer or "none"}
+        self.polyhaven = library.PolyHaven(env("ENGINE_POLYHAVEN_RES", "1k"))
+        self.audio_library = library.AudioFetcher() if truthy("ENGINE_ONLINE_AUDIO", True) else None
+
+    # ------------------------------------------------------------------------- open-source 3D pipeline helpers ----
+    def ai3d_ready(self) -> tuple[bool, str]:
+        if config.video_backend() not in ("auto", "wan"):
+            return False, f"VIDEO_BACKEND={config.video_backend()}"
+        if not self.mplan["wan_capable"]:
+            return False, self.mplan["note"] or "no capable GPU"
+        if miss := comfy.have_models(self.mplan):
+            return False, "model files missing (" + ", ".join(miss[:3]) + "): run scripts/ci/models.py fetch"
+        if not (comfy.up() or (Path(env("COMFYUI_DIR") or Path.home() / "ComfyUI") / "main.py").is_file()):
+            return False, "ComfyUI is not installed (COMFYUI_DIR / COMFYUI_URL)"
+        return True, ""
+
+    def ensure_exe(self) -> bool:
+        """Blender on demand (350 MB download): the fallback renderer, only fetched when a scene really needs it."""
+        if self.exe:
+            return True
+        try:
+            self.exe = library.ensure_blender()
+        except Exception as e:  # noqa: BLE001
+            self.report["limits"].append("Blender unavailable (" + str(e)[:90] + "): cinematic visuals are the fallback")
+            os.environ["ENGINE_BLENDER_AVAILABLE"] = "0"
+            return False
         self.hw = hardware.detect(self.exe)                          # NVIDIA GPU -> Cycles on OPTIX/CUDA; otherwise optimised EEVEE / Cycles-CPU
         self.gpu = self.hw["gpu"]
         if not self.renderer:
             self.renderer = "CYCLES" if self.gpu else "EEVEE"
-        self.report["hardware"] = {**self.hw, "renderer": self.renderer}
         if self.gpu:
             self.probe_w, self.probe_h = 720, 1280
+        self.report["hardware"] = {**self.hw, "renderer": self.renderer}
+        return True
+
+    def cue_plan(self, i: int) -> list[dict]:
+        """Soundscape cues of scene i: the director's own plan + the cues the scene prompter asked for (deduplicated by cue name)."""
+        look, sc, dur = styles.STYLES[self.style], self.script["scenes"][i], self.duration(i)
+        plan = soundscape.plan_cues(self.directives[i], dur, i == 0, look["sfx_default"], last=i == self.n - 1, hint=f'{sc.get("narration", "")} {sc.get("show", "")}')
+        have = {p["cue"] for p in plan}
+        for c in (self.scene_prompts[i]["sfx"] if i < len(self.scene_prompts) else []):
+            if c["cue"] not in have and len(plan) < soundscape.MAX_CUES:
+                plan.append({"cue": c["cue"], "at": c["at"], "gain": 0.3})
+                have.add(c["cue"])
+        return plan
+
+    def prepare_sfx(self) -> None:
+        """Stage 5: TangoFlux renders every cue the video needs once, then is unloaded. Without GPU / licence ack the numpy synth is used (no error)."""
+        if config.sfx_backend() == "synth":
+            self.report["stages"]["sfx"] = "synth"
+            return
+        want: dict[str, str] = {}
+        for i in range(self.n):
+            desc = {c["cue"]: c["description"] for c in (self.scene_prompts[i]["sfx"] if i < len(self.scene_prompts) else [])}
+            for p in self.cue_plan(i):
+                want.setdefault(p["cue"], desc.get(p["cue"], ""))
+        with runtime.stage("stage5-sfx", self.report):
+            info = sfx.prepare(want)
+        self.report["stages"]["sfx"] = info["backend"] + (f" ({len(info['generated'])} cues)" if info["generated"] else f" ({info['reason']})")
+        if info["reason"] and config.sfx_backend() == "tangoflux":
+            self.report["limits"].append("SFX_BACKEND=tangoflux requested but: " + info["reason"])
+
+    def render_ai3d_batch(self) -> None:
+        """Stages 1b-3: scene prompts (Qwen) -> FLUX.1 keyframes -> Wan 2.2 clips. Scenes that fail go to Blender, then to cinematic."""
+        idx = [i for i, g in self.gen.items() if g == "ai3d"]
+        if not idx:
+            return
+        clip_s = (lambda g: g["frames"] / g["fps"])(comfy.video_geometry(self.mplan, config.dry_run()))
+        self.scene_prompts = self.prompter.prompts(self.o.topic, self.script, self.style, [self.duration(i) for i in range(self.n)], clip_s)
+        write_json(self.out / "scene_prompts.json", self.scene_prompts)
+        try:
+            failed = self.studio.prerender_ai3d(idx, self.scene_prompts, [self.duration(i) for i in range(self.n)], self.mplan, config.dry_run())
+        except PipelineError as e:
+            self.report["limits"].append("AI 3D batch failed entirely (" + str(e)[:120] + ")")
+            failed = idx
+        for i in failed:
+            self.gen[i] = "blender" if config.video_backend() != "cinematic" and self.ensure_exe() else "cinematic"
+        if failed:
+            self.report["limits"].append(f"scenes {[i + 1 for i in failed]}: AI 3D failed, {sorted({self.gen[i] for i in failed})} fallback used")
         self.polyhaven = library.PolyHaven(env("ENGINE_POLYHAVEN_RES", "1k"))
         self.audio_library = library.AudioFetcher() if truthy("ENGINE_ONLINE_AUDIO", True) else None
 
@@ -129,8 +221,9 @@ class UniversalEngine:
         kws = self.script["scenes"][i]["keywords"]
         cap = (env("ENGINE_CAPTIONS_STYLE") or str(styles.STYLES[self.style].get("captions") or "zack")).lower()
         words = [w for ln in self.voices[i]["lines"] for w in ln["words"]]
-        zack = [] if (i in self.suppress_subs or cap != "zack") else typography.zack_chunks(words, kws)
-        return {"lang": self.lang.code, "callouts": d["callouts"], "counters": d["counters"], "subs": [] if (i in self.suppress_subs or zack) else voice.subtitle_chunks(self.voices[i]["lines"]),
+        ass_mode = captions.burn_mode() in ("ass", "off")           # captions.ass is burned later by FFmpeg (or nothing): the per-scene overlay stays clean
+        zack = [] if (i in self.suppress_subs or cap != "zack" or ass_mode) else typography.zack_chunks(words, kws)
+        return {"lang": self.lang.code, "callouts": d["callouts"], "counters": d["counters"], "subs": [] if (i in self.suppress_subs or zack or ass_mode) else voice.subtitle_chunks(self.voices[i]["lines"]),
                 "caption_style": cap, "zack": zack,
                 "keywords": kws, "palette": self.pal, "brand": env("ENGINE_BRAND"), "screen_path": self.screen_path.get(i, {})}
 
@@ -207,6 +300,17 @@ class UniversalEngine:
             self.research = {"angle": seed.get("angle") or self.o.topic, "facts": seed["facts"], "avoid": seed.get("avoid", [])}
             self.report["stages"]["research"] = "trend_researcher:" + str(seed.get("method", "file"))
         else:
+            self.research = None
+            if config.ai_browser_enabled():                      # Stage 0: the headless browser agent researches the topic on the live web first
+                try:
+                    from .browser import tools as web
+                    with runtime.stage("stage0-browser-research", self.report):
+                        self.research = web.research_topic(self.router, self.o.topic, memory=self.memory)
+                    self.report["stages"]["research"] = self.research.get("method", "browser")
+                except Exception as e:  # noqa: BLE001 - no web / no browser: the LLM-only research below still works
+                    self.report["limits"].append("browser research skipped: " + str(e)[:140])
+                    runtime.release_memory("browser research failed")
+        if not getattr(self, "research", None):
             try:
                 self.research = self.writer.research(self.o.topic)
             except PipelineError as e:
@@ -218,8 +322,33 @@ class UniversalEngine:
         self.script = self.writer.write(self.o.topic, self.research, self.n, wmin, wmax, self.style, self.memory.lessons_block("script"))
         if not self.script["tags"]:
             self.script["tags"] = ["shorts", self.lang.name]
+        if config.ai_browser_enabled() and truthy("ENGINE_FACTCHECK", True):
+            self.fact_check_script()
+
+    def fact_check_script(self) -> None:
+        """Check the sentences that carry numbers against the web. Contradictions are reported (and stop the run with ENGINE_FACTCHECK_STRICT=1)."""
+        claims = [sn.strip() for sc in self.script["scenes"] for sn in re.split(r"(?<=[.!?])\s+", sc["narration"]) if re.search(r"\d", sn)]
+        if not claims:
+            return
+        try:
+            from .browser import tools as web
+            with runtime.stage("stage0-fact-check", self.report):
+                rows = web.fact_check(self.router, claims)
+        except Exception as e:  # noqa: BLE001
+            self.report["limits"].append("fact check skipped: " + str(e)[:120])
+            return
+        self.report["fact_check"] = rows
+        bad = [r for r in rows if r["verdict"] == "contradicted"]
+        if bad:
+            self.report["limits"].append(f"{len(bad)} claim(s) contradicted by web sources: " + "; ".join(r["claim"][:60] for r in bad))
+            if truthy("ENGINE_FACTCHECK_STRICT"):
+                raise PipelineError("fact check failed: " + bad[0]["claim"][:100] + " -> " + bad[0]["evidence"][:100])
 
     def record_voices(self) -> None:
+        with runtime.stage("stage4-voice", self.report):
+            self._record_voices()
+
+    def _record_voices(self) -> None:
         self.voices = [voice.narrate(s["narration"], self.work / f"voice_{i}.wav", self.lang, s.get("keywords") or (), i == 0) for i, s in enumerate(self.script["scenes"])]
         used = {v["source"] for v in self.voices}
         if len(used) > 1 and "fake" not in used:
@@ -238,6 +367,8 @@ class UniversalEngine:
     def plan_visuals(self) -> None:
         """Route every scene to the generator that suits it (FreeLLMAPI decides, keyword rules back it up)."""
         self.gen = dict(enumerate(self.studio.plan(self.script, self.style)))
+        if not self.exe and not truthy("ENGINE_BLENDER_AVAILABLE", True) or (not self.exe and config.video_backend() == "cinematic"):
+            self.gen = {i: ("cinematic" if g == "blender" else g) for i, g in self.gen.items()}
 
     def design_world(self) -> None:
         if "blender" not in self.gen.values():
@@ -390,8 +521,7 @@ class UniversalEngine:
         dur, look = self.duration(i), styles.STYLES[self.style]
         audio, segment = self.work / f"audio_{i}.wav", self.work / f"seg_{i}.mp4"
         sc = self.script["scenes"][i]
-        cues = soundscape.plan_cues(self.directives[i], dur, i == 0, look["sfx_default"], last=i == self.n - 1,
-                                    hint=f'{sc.get("narration", "")} {sc.get("show", "")}')
+        cues = self.cue_plan(i)
         soundscape.mix(self.work / f"voice_{i}.wav", dur, cues, look.get("ambient"), audio, self.audio_library, seed=i + 3, credits=self.credits)
         overlay.compose(frames, fps_in, FPS, W, H, dur, self.overlay_program(i), look["grade"], audio, segment,
                         interp=env("ENGINE_INTERP", "blend"), crf=env_int("ENGINE_CRF", 18), threads=env_int("MICROFLOW_FFMPEG_THREADS", 2))
@@ -425,6 +555,25 @@ class UniversalEngine:
                 self.report["limits"].append("hero render failed: a video frame was used for the thumbnail")
         thumbnail.compose(still, design, self.pal["accent"], self.lang, self.out / "thumb.jpg")
 
+    def make_captions(self, final: Path) -> None:
+        """Stage 6a: word-level captions.srt / captions.ass (Faster-Whisper on the mastered audio); ENGINE_CAPTIONS_BURN=ass burns them with FFmpeg."""
+        offs, t = [], 0.0
+        for i in range(self.n):
+            offs.append(t)
+            t += checks.probe_duration(self.work / f"seg_{i}.mp4")
+        fallback = captions.words_from_scenes([[w for ln in v["lines"] for w in ln["words"]] for v in self.voices], offs)
+        with runtime.stage("stage6-captions", self.report):
+            info = captions.make(final, self.out, self.lang.code, W, H, fallback, self.mplan)
+            if info["ass"] and captions.burn_mode() == "ass":
+                if captions.ass_supported():
+                    burned = self.work / "final_captioned.mp4"
+                    captions.burn_ass(final, Path(info["ass"]), burned)
+                    shutil.move(str(burned), str(final))
+                    info["burned"] = True
+                else:
+                    self.report["limits"].append("this FFmpeg has no libass: captions.ass written but not burned")
+        self.report["captions"] = info
+
     def assemble(self) -> None:
         joined, mix, final = self.work / "joined.mp4", self.work / "mix_final.m4a", self.out / "final.mp4"
         mastering.concat_segments([self.work / f"seg_{i}.mp4" for i in range(self.n)], joined)
@@ -439,6 +588,7 @@ class UniversalEngine:
             mastering.synth_bgm(total, bgm)
         mastering.mix_and_normalize(joined, bgm, total, mix)
         mastering.mux_final(joined, mix, final)
+        self.make_captions(final)
         problems = checks.audio_issues(final)
         if problems:
             raise PipelineError("final audio failed QC: " + problems[0]["detail"])
@@ -449,7 +599,7 @@ class UniversalEngine:
         write_json(self.out / "video_meta.json", {
             "title": s["title"], "description": s["description"].strip() + ("\n\nCredits:\n" + "\n".join(credits) if credits else ""),
             "tags": s["tags"], "thumbText": s["thumbText"], "hook": s["hook"], "topic": self.o.topic, "language": self.lang.code, "style": self.style,
-            "seconds": round(total, 1), "mode": "3d" if "blender" in self.gen.values() else "2d", "visual_plan": [self.gen.get(i) for i in range(self.n)], "scenes": [{"text": x["narration"]} for x in s["scenes"]]})
+            "seconds": round(total, 1), "mode": "3d" if ({"blender", "ai3d"} & set(self.gen.values()) or self.source and "ai3d" in self.source.values()) else "2d", "pipeline": "3d-open", "backends": config.summary(), "visual_plan": [self.gen.get(i) for i in range(self.n)], "scenes": [{"text": x["narration"]} for x in s["scenes"]]})
 
     # ---------------------------------------------------------------------------- run ----
     def run(self) -> None:
@@ -457,6 +607,7 @@ class UniversalEngine:
         self.write_script()
         self.record_voices()
         self.plan_visuals()
+        self.render_ai3d_batch()
         self.gather_assets()
         self.design_world()
         for i in range(self.n):
@@ -471,6 +622,8 @@ class UniversalEngine:
                 self.source[i] = self.gen[i]
             log("scene", f"{i + 1}/{self.n} {self.gen[i]} - written by {self.source[i]} (score {self.scores.get(i, '-')}/10)")
         write_json(self.out / "plan.json", {"style": self.style, "research": self.research, "script": self.script, "world": self.world, "directives": self.directives})
+        runtime.release_memory("scene design")
+        self.prepare_sfx()
         plan = self.plan_render()
         for i in range(self.n):
             self.finish_scene(i, plan)
