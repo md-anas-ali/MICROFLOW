@@ -10,9 +10,10 @@ import re
 import shutil
 from pathlib import Path
 
+from .. import config
 from ..core import PipelineError, env, log, truthy
 
-GENERATORS = ("blender", "manim", "remotion", "cinematic")
+GENERATORS = ("blender", "manim", "remotion", "cinematic", "ai3d")
 MOTION_KINDS = ("bar_chart", "line_chart", "counter", "steps", "compare", "formula", "title", "kinetic_text")
 MOVES = ("zoom_in", "zoom_out", "pan_left", "pan_right", "pan_up")
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -38,8 +39,26 @@ def available() -> dict[str, bool]:
     manim_ok = bool(shutil.which("manim")) or importlib.util.find_spec("manim") is not None
     rd = remotion_dir()
     remotion_ok = bool(shutil.which("npx")) and (rd / "node_modules" / ".bin" / "remotion").exists()
-    return {"blender": True, "manim": manim_ok and truthy("ENGINE_MANIM", True), "remotion": remotion_ok and truthy("ENGINE_REMOTION", True),
-            "cinematic": truthy("ENGINE_CINEMATIC", True)}
+    return {"blender": truthy("ENGINE_BLENDER_AVAILABLE", True), "manim": manim_ok and truthy("ENGINE_MANIM", True), "remotion": remotion_ok and truthy("ENGINE_REMOTION", True),
+            "cinematic": truthy("ENGINE_CINEMATIC", True), "ai3d": ai3d_ready()}
+
+
+# ------------------------------------------------------------------ AI 3D generator (FLUX.1 -> Wan 2.2 through ComfyUI)
+_AI3D: dict = {"plan": None, "why": ""}
+
+
+def set_ai3d(plan: dict | None, why: str = "") -> None:
+    """The pipeline hands over the hardware plan once (engine/render/hardware.plan_models); None = the generator is off."""
+    _AI3D.update(plan=plan, why=why)
+
+
+def ai3d_ready() -> bool:
+    plan = _AI3D["plan"]
+    return bool(plan) and plan.get("wan_capable", False) and config.video_backend() in ("auto", "wan")
+
+
+def ai3d_why() -> str:
+    return _AI3D["why"]
 
 
 def heuristic(scene: dict, style: str, avail: dict[str, bool]) -> tuple[str, str]:
@@ -61,8 +80,12 @@ def route(router, topic: str, script: dict, style: str, lang, report: dict) -> l
     forced = env("ENGINE_VISUALS").lower()
     if forced in GENERATORS:
         return [{"generator": forced if avail.get(forced) else "blender", "reason": "forced by ENGINE_VISUALS"} for _ in scenes]
-    if forced == "blender" or not truthy("ENGINE_VISUAL_ROUTER", True):
-        return [{"generator": "blender", "reason": "router off"} for _ in scenes]
+    if config.video_backend() == "wan" and avail.get("ai3d"):
+        return [{"generator": "ai3d", "reason": "VIDEO_BACKEND=wan"} for _ in scenes]
+    if forced == "blender" or config.video_backend() == "blender" or not truthy("ENGINE_VISUAL_ROUTER", True):
+        return [{"generator": "blender", "reason": "router off / VIDEO_BACKEND=blender"} for _ in scenes]
+    if config.video_backend() == "cinematic":
+        return [{"generator": "cinematic", "reason": "VIDEO_BACKEND=cinematic"} for _ in scenes]
     usable = [g for g in GENERATORS if avail.get(g)]
     plan: list[dict] = []
     try:
@@ -70,7 +93,7 @@ def route(router, topic: str, script: dict, style: str, lang, report: dict) -> l
         system = "You are the visual director of a vertical short-video factory. Answer with one JSON object only."
         user = f"""Topic: "{topic}". Base look: {style}. Pick the best visual generator for EACH of the {len(scenes)} scenes. Mix generators when the story needs it; use one for all only if it truly fits.
 Available generators: {", ".join(usable)}
-- blender   : real 3D, physics, space, machines, anatomy, cutaways, anything that needs depth and camera moves
+- blender   : real 3D, physics, space, machines, anatomy, cutaways, anything that needs depth and camera moves (may be drawn by the AI 3D video model)
 - manim     : maths, formulas, graphs, step-by-step logic drawn as clean animated diagrams
 - remotion  : motion graphics, bar/line charts, big animated numbers, comparisons, kinetic typography
 - cinematic : story pictures, places, people, history, atmosphere (AI image + slow camera move)
@@ -96,6 +119,8 @@ Return JSON: {{"scenes": [{{"n": 1, "generator": "one of {"|".join(usable)}", "r
         plan = []
     if not plan:
         plan = [dict(zip(("generator", "reason"), heuristic(s, style, avail))) for s in scenes]
+    if avail.get("ai3d"):                         # open-source 3D pipeline: every scene Blender would have drawn is made by FLUX -> Wan 2.2 instead
+        plan = [{**r, "generator": "ai3d", "reason": "3D via FLUX+Wan"} if r["generator"] == "blender" else r for r in plan]
     return plan
 
 
