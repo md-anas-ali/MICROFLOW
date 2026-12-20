@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from ..languages import Language
 from .direction import _name
@@ -38,10 +39,25 @@ def _fit_scene_count(sc: list, n: int) -> list:
 _STOP = {"this", "that", "with", "from", "have", "what", "your", "their", "there", "which", "about", "into", "than", "then", "when", "does", "been", "just", "only", "every"}
 
 
+def words_of(text: str) -> list[str]:
+    """Words of ANY script. `re` \\w+ stops at combining marks (Bangla/Hindi/Tamil vowel signs and the virama), which cut every Bangla word into 1-2 letter
+    fragments and made the seamless-loop check fail for every Bangla script. Letters, digits AND marks belong to a word."""
+    out, cur = [], []
+    for ch in text:
+        if ch.isalnum() or unicodedata.category(ch).startswith("M"):
+            cur.append(ch)
+        elif cur:
+            out.append("".join(cur))
+            cur = []
+    if cur:
+        out.append("".join(cur))
+    return out
+
+
 def loop_ok(hook: str, last: str) -> bool:
     """Seamless-loop check: the final sentence must reuse a content word (stem of 4+ letters) of the opening hook, so that
     'last line + hook' reads as one continuous thought when the Short restarts."""
-    toks = lambda t: [w for w in re.findall(r"\w+", t.lower()) if len(w) >= 4 and w not in _STOP]      # noqa: E731
+    toks = lambda t: [w for w in words_of(t.lower()) if len(w) >= 4 and w not in _STOP]      # noqa: E731
     stems = {w[:4] for w in toks(hook)}
     return bool(stems & {w[:4] for w in toks(last)})
 
