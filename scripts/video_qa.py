@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--scenes", default="7")
     ap.add_argument("--language", default="bn")
     ap.add_argument("--mode", default="auto")
+    ap.add_argument("--smoke", action="store_true", help="smoke-test limits (2 short scenes) instead of the 35-100 s production limits")
     a = ap.parse_args()
     need = int(a.scenes) if a.scenes.isdigit() else 7
     bad = []
@@ -77,23 +78,25 @@ def main():
         return 1
     try:
         m = json.load(open(META, encoding="utf-8"))
-        voices = [str(s.get("voice", "")).strip() for s in m["scenes"]]
+        engine = m.get("pipeline") == "3d-open"             # written by engine/pipeline.py (scene key "text"), not by the legacy agent flow ("voice")
+        voices = [str(s.get("voice") or s.get("text") or "").strip() for s in m["scenes"]]
         if not m.get("title"):
             bad.append("video_meta.json: title is empty")
         if len(voices) < need or not all(voices):
             bad.append("need at least %d scenes, each with voice text" % need)
         text = " ".join(voices)
-        bad += clarity_meta(m)
+        if not engine:                                      # shows/labels are authored by the legacy render.py flow; the engine draws its own callouts
+            bad += clarity_meta(m)
         mode = m.get("mode")
         if mode not in ("2d", "2.5d", "3d"):
             bad.append("video_meta.json: mode must be 2d, 2.5d or 3d")
         elif a.mode in ("2d", "2.5d", "3d") and mode != a.mode:
             bad.append("requested mode is %s but video is %s" % (a.mode, mode))
-        if mode == "3d":
+        if mode == "3d" and not engine:
             code = open("work/render.py", encoding="utf-8").read() if os.path.isfile("work/render.py") else ""
             if "bpy" not in code and "toon3d" not in code:
                 bad.append("3d mode must be rendered with Blender")
-        if len(text.split()) < 80:
+        if len(text.split()) < (8 if a.smoke else 80):
             bad.append("narration too short to explain (%d words, need 100-150)" % len(text.split()))
         if a.language == "bn" and len(re.findall(r"[\u0980-\u09FF]", text)) < len(text) * 0.5:
             bad.append("narration is not mainly Bangla")
@@ -109,8 +112,9 @@ def main():
             bad.append("needs h264 video and aac audio")
         elif (codecs["h264"]["width"], codecs["h264"]["height"]) != (1080, 1920):
             bad.append("resolution must be 1080x1920")
-        if not 35 <= dur <= 100:
-            bad.append("duration %.0fs, must be 35-100s" % dur)
+        lo, hi = (4, 100) if a.smoke else (35, 100)
+        if not lo <= dur <= hi:
+            bad.append("duration %.0fs, must be %d-%ds" % (dur, lo, hi))
     except (ValueError, KeyError):
         bad.append("ffprobe cannot read final.mp4")
 
@@ -130,6 +134,16 @@ def main():
         bad.append("picture stays still for %.0fs: add real motion" % max(frozen))
     if "black_start" in run("ffmpeg", "-nostats", "-i", V, "-an", "-vf", "blackdetect=d=0.5", "-f", "null", "-"):
         bad.append("video has a black/blank part")
+
+    try:                                                    # engine output: Stage 6 sidecars must exist unless captions are switched off
+        m2 = json.load(open(META, encoding="utf-8"))
+        if m2.get("pipeline") == "3d-open" and os.environ.get("CAPTION_BACKEND", "auto").lower() != "off":
+            for f in ("captions.srt", "captions.ass"):
+                fp = os.path.join(os.path.dirname(META) or ".", f)
+                if not os.path.isfile(fp) or os.path.getsize(fp) < 20:
+                    bad.append("%s is missing or empty (Stage 6 captions)" % f)
+    except (OSError, ValueError):
+        pass
 
     for p in bad:
         print("QA FAIL: " + p)
