@@ -14,7 +14,7 @@ html2text>=2024.2.26
 kokoro>=0.9.4
 soundfile>=0.12
 # ---- model downloads ---------------------------------------------------------------------------------------------------------------------------
-huggingface_hub>=0.26
+huggingface_hub>=2.8.0
 # No LLM SDKs: model calls are plain HTTP (FreeLLMAPI gateway, or Ollama's OpenAI-compatible /v1 when LLM_BACKEND=ollama|auto).
 # GPU-only stages (FLUX via diffusers, Qwen3-TTS, TangoFlux) live in engine/requirements-gpu.txt so a CPU smoke test never downloads them.
 # System tools (installed by the workflow / apt): ffmpeg (with libass), xvfb, espeak-ng, blender (fallback renderer), sox (optional), libraqm + cairo/pango.
