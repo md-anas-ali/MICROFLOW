@@ -12,7 +12,7 @@ beautifulsoup4>=4.12
 html2text>=2024.2.26
 # ---- Stage 4 voice: Kokoro-82M (needs the system package espeak-ng) ------------------------------------------------------------------------------
 kokoro>=0.9.4
-soundfile>=0.12
+soundfile>=0.14.0
 # ---- model downloads ---------------------------------------------------------------------------------------------------------------------------
 huggingface_hub>=0.26
 # No LLM SDKs: model calls are plain HTTP (FreeLLMAPI gateway, or Ollama's OpenAI-compatible /v1 when LLM_BACKEND=ollama|auto).
