@@ -54,7 +54,9 @@ def graphs():
     built = {"flux-gguf": comfy.flux_graph("a heart", 1, 704, 1280), "flux-fp8": comfy.flux_graph("a heart", 1, 704, 1280, gguf=False),
              "wan5b-gguf": comfy.wan5b_graph("k.png", "m", 1, 704, 1280, 121), "wan5b-fp16": comfy.wan5b_graph("k.png", "m", 1, 704, 1280, 121, gguf=False),
              "a14b-gguf-lightning": comfy.wana14b_graph("k.png", "m", 1, 480, 832, 81), "a14b-fp8-lightning": comfy.wana14b_graph("k.png", "m", 1, 480, 832, 81, gguf=False),
-             "a14b-fp8-plain": comfy.wana14b_graph("k.png", "m", 1, 480, 832, 81, gguf=False, lightning=False)}
+             "a14b-fp8-plain": comfy.wana14b_graph("k.png", "m", 1, 480, 832, 81, gguf=False, lightning=False),
+             "t2v-a14b-gguf": comfy.wana14b_t2v_graph("m", 1, 480, 832, 81), "t2v-a14b-fp8": comfy.wana14b_t2v_graph("m", 1, 480, 832, 81, gguf=False),
+             "t2v-5b-text-only": comfy.wan5b_graph(None, "m", 1, 704, 1280, 121)}
     for name, g in built.items():
         bad = comfy.validate_graph(g)
         assert not bad, f"{name}: {bad}"
