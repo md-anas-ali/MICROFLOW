@@ -1,0 +1,114 @@
+name: Render Video (gh-render)
+
+# Auto-installed by the MacroFlow workflow node "Ensure GH Render Workflow". Do not rename run-name:
+# gh-render finds its run by the exact title  "render <job_id>".
+
+run-name: render ${{  github.event.client_payload.job_id || inputs.job_id  }}
+
+on:
+  repository_dispatch:
+    types: [render_short]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job id (release tag render-<job_id> must already exist)"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: render-${{  github.event.client_payload.job_id || inputs.job_id  }}
+  cancel-in-progress: false
+
+env:
+  JOB_ID: ${{  github.event.client_payload.job_id || inputs.job_id  }}
+  GH_TOKEN: ${{  github.token  }}
+  GH_REPO: ${{  github.repository  }}
+  FONT_DIR: /usr/share/fonts/custom
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check job id
+        run: |
+          if ! printf '%s' "$JOB_ID" | grep -Eq '^[A-Za-z0-9._-]{1,80}$'; then
+            echo "::error::job_id is missing or has unsafe characters"; exit 1
+          fi
+          echo "TAG=render-$JOB_ID" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: System packages (ffmpeg, cairo, fribidi for Bengali shaping)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ffmpeg libcairo2 libfribidi0 libharfbuzz0b fonts-dejavu-core fontconfig curl
+
+      - name: Python packages
+        run: python -m pip install --quiet --disable-pip-version-check "pillow==11.3.0" cairosvg
+
+      - name: Restore fonts cache
+        id: fontcache
+        uses: actions/cache@v4
+        with:
+          path: /usr/share/fonts/custom
+          key: mf-fonts-v1
+
+      - name: Install fonts
+        if: steps.fontcache.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p "$FONT_DIR"
+          dl() { for u in "${@:2}"; do sudo curl -fsSL --retry 3 -o "$FONT_DIR/$1" "$u" && [ "$(stat -c %s "$FONT_DIR/$1")" -gt 50000 ] && return 0; done; return 1; }
+          dl NotoSansBengali-Bold.ttf \
+            "https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSansBengali/full/ttf/NotoSansBengali-Bold.ttf" \
+            "https://cdn.jsdelivr.net/gh/notofonts/notofonts.github.io@main/fonts/NotoSansBengali/full/ttf/NotoSansBengali-Bold.ttf"
+          dl HindSiliguri-Bold.ttf \
+            "https://github.com/google/fonts/raw/main/ofl/hindsiliguri/HindSiliguri-Bold.ttf" \
+            "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/hindsiliguri/HindSiliguri-Bold.ttf" || true
+          sudo cp -n /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf "$FONT_DIR/" || true
+
+      - name: Refresh font cache
+        run: |
+          sudo chmod -R a+rX "$FONT_DIR"
+          sudo fc-cache -f >/dev/null 2>&1 || true
+          mkdir -p /tmp/fonts && cp -n "$FONT_DIR"/*.ttf /tmp/fonts/ 2>/dev/null || true
+
+      - name: Self-check the runner
+        run: |
+          python - <<'PY'
+          import os, shutil, subprocess, sys
+          from PIL import features
+          import cairosvg  # noqa: F401
+          bad = []
+          if not features.check("raqm"): bad.append("Pillow without Raqm")
+          if not features.check("fribidi"): bad.append("fribidi not loadable")
+          for t in ("ffmpeg", "ffprobe", "gh"):
+              if not shutil.which(t): bad.append("missing " + t)
+          enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+          for e in ("libx264", "libmp3lame"):
+              if e not in enc: bad.append("ffmpeg without " + e)
+          if not os.path.isfile("/usr/share/fonts/custom/NotoSansBengali-Bold.ttf"): bad.append("NotoSansBengali-Bold.ttf missing")
+          if not os.path.isfile("scripts/gh_render/worker.py"): bad.append("scripts/gh_render/worker.py missing in the repo")
+          print("RUNNER_CHECK", "FAILED: " + ", ".join(bad) if bad else "OK")
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: Run the render worker
+        run: python3 -u scripts/gh_render/worker.py --tag "$TAG"
+
+      - name: Report failure to MacroFlow
+        if: failure() || cancelled()
+        run: |
+          if ! gh release view "$TAG" --repo "$GH_REPO" --json assets -q '.assets[].name' | grep -qx 'done.json'; then
+            printf '{"ok": false, "job_id": "%s", "steps": [], "outputs": [], "error": "runner failed before the worker finished - see the Actions log"}' "$JOB_ID" > /tmp/done.json
+            gh release upload "$TAG" /tmp/done.json --clobber --repo "$GH_REPO" || true
+          fi
