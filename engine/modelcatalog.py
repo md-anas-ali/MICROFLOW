@@ -13,6 +13,7 @@ from __future__ import annotations
 WAN_REPACK = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
 QS_A14B = "QuantStack/Wan2.2-I2V-A14B-GGUF"
 QS_5B = "QuantStack/Wan2.2-TI2V-5B-GGUF"
+QS_T2V = "QuantStack/Wan2.2-T2V-A14B-GGUF"      # file names below follow the I2V repo layout; NOT checked against the repo - verify on first download
 
 # file entries: (repo, path-in-repo, dest folder, local file name, size GB)
 FILES: dict[str, tuple[str, str, str, str, float]] = {
@@ -36,6 +37,13 @@ FILES: dict[str, tuple[str, str, str, str, float]] = {
     "wan_a14b_low_fp8": (WAN_REPACK, "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors", "diffusion_models", "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors", 14.3),
     "wan_lightning_high": (WAN_REPACK, "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors", "loras", "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors", 1.2),
     "wan_lightning_low": (WAN_REPACK, "split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors", "loras", "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors", 1.2),
+    # ---- Wan 2.2 T2V-A14B (text -> video; two experts) + T2V 4-step Lightning LoRAs v1.1
+    "wan_t2v_high_gguf_q4": (QS_T2V, "HighNoise/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf", "unet", "Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf", 9.7),
+    "wan_t2v_low_gguf_q4": (QS_T2V, "LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf", "unet", "Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf", 9.7),
+    "wan_t2v_high_fp8": (WAN_REPACK, "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors", "diffusion_models", "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors", 14.3),
+    "wan_t2v_low_fp8": (WAN_REPACK, "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors", "diffusion_models", "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors", 14.3),
+    "wan_t2v_lightning_high": (WAN_REPACK, "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", "loras", "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", 1.2),
+    "wan_t2v_lightning_low": (WAN_REPACK, "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", "loras", "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", 1.2),
 }
 
 # bundles = what one pipeline stage needs on disk
@@ -45,6 +53,8 @@ BUNDLES: dict[str, list[str]] = {
     "wan_5b": ["wan_5b_gguf_q4", "wan_vae_22", "wan_umt5_fp8"],
     "wan_5b_fp16": ["wan_5b_fp16", "wan_vae_22", "wan_umt5_fp8"],
     "wan_a14b_gguf": ["wan_a14b_high_gguf_q4", "wan_a14b_low_gguf_q4", "wan_lightning_high", "wan_lightning_low", "wan_vae_21", "wan_umt5_fp8"],
+    "wan_t2v_gguf": ["wan_t2v_high_gguf_q4", "wan_t2v_low_gguf_q4", "wan_t2v_lightning_high", "wan_t2v_lightning_low", "wan_vae_21", "wan_umt5_fp8"],
+    "wan_t2v_fp8": ["wan_t2v_high_fp8", "wan_t2v_low_fp8", "wan_t2v_lightning_high", "wan_t2v_lightning_low", "wan_vae_21", "wan_umt5_fp8"],
     "wan_a14b_fp8": ["wan_a14b_high_fp8", "wan_a14b_low_fp8", "wan_lightning_high", "wan_lightning_low", "wan_vae_21", "wan_umt5_fp8"],
 }
 
