@@ -3,6 +3,8 @@
   flux_graph()      FLUX.1 schnell text -> keyframe (4 steps). GGUF Q4 (UnetLoaderGGUF) or fp8 safetensors (UNETLoader)
   wan5b_graph()     Wan 2.2 TI2V-5B: keyframe -> 121 frames @24 fps (about 5 s, 704x1280). GGUF Q4_K_M or fp16 safetensors, 20 steps
   wana14b_graph()   Wan 2.2 I2V-A14B: high-noise expert -> low-noise expert (two KSamplerAdvanced), 4-step Lightning LoRAs (lightx2v), 81 frames @16 fps
+  wan5b_graph(image=None)   same TI2V-5B graph; with no image it runs TEXT-TO-VIDEO (start_image is simply left out)
+  wana14b_t2v_graph()       Wan 2.2 T2V-A14B text -> video: same two-expert layout as I2V, EmptyHunyuanLatentVideo as the empty latent, T2V Lightning LoRAs v1.1
 
 Node names follow ComfyUI core (UNETLoader, CLIPLoader type "wan", ModelSamplingSD3, WanImageToVideo, Wan22ImageToVideoLatent, KSamplerAdvanced,
 CreateVideo, SaveVideo) plus city96's ComfyUI-GGUF (UnetLoaderGGUF). `validate_graph()` checks every link locally; /object_info is checked against
@@ -64,24 +66,27 @@ def flux_graph(prompt: str, seed: int, w: int, h: int, *, gguf: bool = True, une
     }
 
 
-def wan5b_graph(image: str, prompt: str, seed: int, w: int, h: int, length: int, *, gguf: bool = True, unet: str | None = None, steps: int = 20,
+def wan5b_graph(image: str | None, prompt: str, seed: int, w: int, h: int, length: int, *, gguf: bool = True, unet: str | None = None, steps: int = 20,
                 fps: int = 24, prefix: str = "mf_clip", negative: str = NEG_VIDEO) -> dict:
     unet = unet or ("Wan2.2-TI2V-5B-Q4_K_M.gguf" if gguf else "wan2.2_ti2v_5B_fp16.safetensors")
-    return {
+    g = {
         "1": _unet(unet, gguf),
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": "wan2.2_vae.safetensors"}},
         "4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 8.0}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": ["2", 0]}},
-        "7": {"class_type": "LoadImage", "inputs": {"image": image}},
-        "8": {"class_type": "Wan22ImageToVideoLatent", "inputs": {"vae": ["3", 0], "width": w, "height": h, "length": length, "batch_size": 1, "start_image": ["7", 0]}},
+        "8": {"class_type": "Wan22ImageToVideoLatent", "inputs": {"vae": ["3", 0], "width": w, "height": h, "length": length, "batch_size": 1}},
         "9": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "seed": seed, "steps": steps, "cfg": 5.0, "sampler_name": "uni_pc", "scheduler": "simple",
                                                     "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["8", 0], "denoise": 1.0}},
         "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["3", 0]}},
         "11": {"class_type": "CreateVideo", "inputs": {"images": ["10", 0], "fps": float(fps)}},
         "12": {"class_type": "SaveVideo", "inputs": {"video": ["11", 0], "filename_prefix": prefix, "format": "mp4", "codec": "h264"}},
     }
+    if image:                                                    # image-to-video; without it the same graph is text-to-video
+        g["7"] = {"class_type": "LoadImage", "inputs": {"image": image}}
+        g["8"]["inputs"]["start_image"] = ["7", 0]
+    return g
 
 
 def wana14b_graph(image: str, prompt: str, seed: int, w: int, h: int, length: int, *, gguf: bool = True, steps: int = 4, split: int = 2, fps: int = 16,
@@ -116,6 +121,43 @@ def wana14b_graph(image: str, prompt: str, seed: int, w: int, h: int, length: in
                                                               "start_at_step": 0, "end_at_step": split, "return_with_leftover_noise": "enable"}}
     g["12"] = {"class_type": "KSamplerAdvanced", "inputs": {"model": ["10", 0], "add_noise": "disable", "noise_seed": 0, "steps": steps, "cfg": cfg, "sampler_name": "euler",
                                                               "scheduler": "simple", "positive": ["8", 0], "negative": ["8", 1], "latent_image": ["11", 0],
+                                                              "start_at_step": split, "end_at_step": 10000, "return_with_leftover_noise": "disable"}}
+    g["13"] = {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}}
+    g["14"] = {"class_type": "CreateVideo", "inputs": {"images": ["13", 0], "fps": float(fps)}}
+    g["15"] = {"class_type": "SaveVideo", "inputs": {"video": ["14", 0], "filename_prefix": prefix, "format": "mp4", "codec": "h264"}}
+    return g
+
+
+def wana14b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, gguf: bool = True, steps: int = 4, split: int = 2, fps: int = 16,
+                      lightning: bool = True, prefix: str = "mf_clip", negative: str = NEG_VIDEO, high: str | None = None, low: str | None = None) -> dict:
+    """Wan 2.2 T2V-A14B, pure text -> video. Same two-expert split as wana14b_graph (high-noise [0, split), low-noise [split, steps)).
+    The empty latent is EmptyHunyuanLatentVideo (no start image). lightning=True: T2V 4-step LoRAs v1.1 on both experts, cfg 1."""
+    high = high or ("Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf" if gguf else "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors")
+    low = low or ("Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf" if gguf else "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors")
+    if not lightning:
+        steps, split = max(steps, 20), 10
+    cfg, shift = (1.0, 5.0) if lightning else (3.5, 8.0)
+    g = {
+        "1": _unet(high, gguf, fp8=not gguf),
+        "2": _unet(low, gguf, fp8=not gguf),
+        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan", "device": "default"}},
+        "4": {"class_type": "VAELoader", "inputs": {"vae_name": "wan_2.1_vae.safetensors"}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["3", 0]}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": ["3", 0]}},
+        "8": {"class_type": "EmptyHunyuanLatentVideo", "inputs": {"width": w, "height": h, "length": length, "batch_size": 1}},
+    }
+    hi_src, lo_src = ["1", 0], ["2", 0]
+    if lightning:
+        g["20"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": hi_src, "lora_name": "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", "strength_model": 1.0}}
+        g["21"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": lo_src, "lora_name": "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", "strength_model": 1.0}}
+        hi_src, lo_src = ["20", 0], ["21", 0]
+    g["9"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": hi_src, "shift": shift}}
+    g["10"] = {"class_type": "ModelSamplingSD3", "inputs": {"model": lo_src, "shift": shift}}
+    g["11"] = {"class_type": "KSamplerAdvanced", "inputs": {"model": ["9", 0], "add_noise": "enable", "noise_seed": seed, "steps": steps, "cfg": cfg, "sampler_name": "euler",
+                                                              "scheduler": "simple", "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["8", 0],
+                                                              "start_at_step": 0, "end_at_step": split, "return_with_leftover_noise": "enable"}}
+    g["12"] = {"class_type": "KSamplerAdvanced", "inputs": {"model": ["10", 0], "add_noise": "disable", "noise_seed": 0, "steps": steps, "cfg": cfg, "sampler_name": "euler",
+                                                              "scheduler": "simple", "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["11", 0],
                                                               "start_at_step": split, "end_at_step": 10000, "return_with_leftover_noise": "disable"}}
     g["13"] = {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}}
     g["14"] = {"class_type": "CreateVideo", "inputs": {"images": ["13", 0], "fps": float(fps)}}
@@ -290,6 +332,19 @@ def wan_clip(image: Path, prompt: str, seed: int, out: Path, plan: dict, dry_run
     return {"path": out, "fps": geo["fps"], "frames": geo["frames"]}
 
 
+def wan_t2v_clip(prompt: str, seed: int, out: Path, plan: dict, dry_run: bool = False) -> dict:
+    """One clip straight from text (no keyframe). Uses T2V-A14B on the big tiers, TI2V-5B without an image on the small ones. -> {"path", "fps", "frames"}."""
+    geo = video_geometry(plan, dry_run)
+    if plan["wan"].startswith("5b"):
+        g = wan5b_graph(None, prompt, seed, geo["w"], geo["h"], geo["frames"], gguf=plan["wan"] != "5b-fp16", steps=8 if dry_run else 20, fps=geo["fps"])
+    else:
+        g = wana14b_t2v_graph(prompt, seed, geo["w"], geo["h"], geo["frames"], gguf="gguf" in plan["wan"], fps=geo["fps"])
+    if miss := missing_nodes(g):
+        raise PipelineError("ComfyUI is missing nodes: " + ", ".join(miss) + " (install ComfyUI-GGUF / update ComfyUI)")
+    fetch(run_graph(g, env_int("COMFYUI_WAN_TIMEOUT", 2400))[0], out)
+    return {"path": out, "fps": geo["fps"], "frames": geo["frames"]}
+
+
 def last_frame(video: Path, out: Path) -> Path:
     r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-sseof", "-0.1", "-i", str(video), "-frames:v", "1", "-update", "1", str(out)], capture_output=True, text=True, timeout=60)
     if r.returncode != 0 or not out.exists():
@@ -305,4 +360,4 @@ def have_models(plan: dict, root: Path | None = None) -> list[str]:
     return [mc.FILES[k][3] for b in hardware.bundles_for(plan) for k in mc.BUNDLES[b] if not (root / mc.FILES[k][2] / mc.FILES[k][3]).is_file()]
 
 
-__all__ = ["flux_graph", "wan5b_graph", "wana14b_graph", "validate_graph", "ensure_server", "stop_server", "flux_keyframe", "wan_clip", "last_frame", "free", "shutil"]
+__all__ = ["flux_graph", "wan5b_graph", "wana14b_graph", "wana14b_t2v_graph", "validate_graph", "ensure_server", "stop_server", "flux_keyframe", "wan_clip", "wan_t2v_clip", "last_frame", "free", "shutil"]
