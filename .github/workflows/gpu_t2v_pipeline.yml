@@ -1,11 +1,13 @@
 name: GPU Text-to-Video Pipeline
 
 # ---------------------------------------------------------------------------
-# Required repository secrets
-#   GPU_ACCOUNTS_JSON   JSON list of GPU accounts (format: gpu_infra/dispatcher.py docstring)
-#   RUNNER_ADMIN_TOKEN  Fine-grained PAT for THIS repo with "Administration: read & write"
-#                       (GITHUB_TOKEN is not allowed to create runner registration tokens
-#                        or list runners)
+# Required repository secret
+#   GPU_RUNNER_PAT      Fine-grained PAT for THIS repo, "Administration: read & write"
+#                       (used to mint runner registration tokens and list runners)
+# Optional provider secrets (any subset; several accounts = comma separated)
+#   MODAL_TOKENS, HF_TOKENS / HF_TOKEN, KAGGLE_KEYS, LIGHTNING_API_KEYS,
+#   SATURN_API_TOKENS, PAPERSPACE_API_KEYS, CUSTOM_GPU_WAKE_WEBHOOKS
+#   (formats: docs/FREE_GPU_SETUP.md). With none of them the job runs on CPU.
 # Optional repository variable
 #   T2V_COMMAND         your Text-to-Video command (or pass it as the run input)
 # ---------------------------------------------------------------------------
@@ -39,14 +41,14 @@ env:
 
 jobs:
   # ------------------------------------------------------------------------
-  # JOB 1 - wake the highest-priority available cloud GPU
+  # JOB 1 - wake the highest-priority free cloud GPU (CPU fallback)
   # ------------------------------------------------------------------------
   prepare_and_dispatch:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     outputs:
-      runner_label: ${{ steps.dispatch.outputs.runner_label }}
-      handle: ${{ steps.dispatch.outputs.handle }}
+      runs_on: ${{ steps.wake.outputs.runs_on }}
+      use_gpu: ${{ steps.wake.outputs.use_gpu }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,38 +56,19 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install provider SDKs / CLIs
-        run: |
-          pip install -q kaggle modal lightning-sdk huggingface_hub beam-client \
-            || echo "::warning::some provider SDKs failed to install; those connectors will rotate"
-
-      - name: Validate GPU_ACCOUNTS_JSON
+      - name: Wake a free GPU (falls back to CPU when none is available)
+        id: wake
         env:
-          GPU_ACCOUNTS_JSON: ${{ secrets.GPU_ACCOUNTS_JSON }}
-        run: python gpu_infra/dispatcher.py validate
-
-      - name: Create temporary runner registration token
-        id: regtoken
-        env:
-          GH_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
-        run: |
-          set -euo pipefail
-          TOKEN=$(curl -fsS -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners/registration-token" | jq -r .token)
-          echo "::add-mask::$TOKEN"
-          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
-
-      - name: Dispatch to the best available GPU (rotates providers / accounts)
-        id: dispatch
-        env:
-          GPU_ACCOUNTS_JSON: ${{ secrets.GPU_ACCOUNTS_JSON }}
-          RUNNER_TOKEN: ${{ steps.regtoken.outputs.token }}
-          RUNNER_ADMIN_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
-        run: |
-          python gpu_infra/dispatcher.py dispatch \
-            --run-id "${{ github.run_id }}" \
-            --min-vram-gb "${{ inputs.min_vram_gb || '16' }}"
+          GH_TOKEN: ${{ secrets.GPU_RUNNER_PAT }}
+          MODAL_TOKENS: ${{ secrets.MODAL_TOKENS }}
+          HF_TOKENS: ${{ secrets.HF_TOKENS }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          KAGGLE_KEYS: ${{ secrets.KAGGLE_KEYS }}
+          LIGHTNING_API_KEYS: ${{ secrets.LIGHTNING_API_KEYS }}
+          SATURN_API_TOKENS: ${{ secrets.SATURN_API_TOKENS }}
+          PAPERSPACE_API_KEYS: ${{ secrets.PAPERSPACE_API_KEYS }}
+          CUSTOM_GPU_WAKE_WEBHOOKS: ${{ secrets.CUSTOM_GPU_WAKE_WEBHOOKS }}
+        run: python scripts/wake_gpu_pool.py
 
   # ------------------------------------------------------------------------
   # JOB 2 - runs ON the cloud GPU (ephemeral self-hosted runner)
@@ -93,9 +76,7 @@ jobs:
   gpu_local_t2v:
     needs: prepare_and_dispatch
     if: needs.prepare_and_dispatch.result == 'success'
-    runs-on:
-      - self-hosted
-      - ${{ needs.prepare_and_dispatch.outputs.runner_label }}
+    runs-on: ${{ fromJSON(needs.prepare_and_dispatch.outputs.runs_on) }}
     timeout-minutes: 300
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -113,14 +94,18 @@ jobs:
 
       - name: Detect VRAM and choose a profile (no GPU names)
         run: |
-          MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -nr | head -1 | tr -d ' ')
-          [ -z "$MB" ] && MB=$(python3 -c "import torch;print(max(torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count()))//(1024*1024))" 2>/dev/null || echo 0)
-          [ "${MB:-0}" -gt 0 ] || { echo "::error::no CUDA GPU visible"; exit 1; }
+          MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -nr | head -1 | tr -d ' ' || true)
+          if [ -z "${MB:-}" ]; then
+            MB=$(python3 -c "import torch;print(max(torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count()))//(1024*1024))" 2>/dev/null || echo 0)
+          fi
+          MB=${MB:-0}
           # Profiles are purely memory-based. Tune thresholds to your pipeline.
-          if   [ "$MB" -lt 12288 ]; then PROFILE=low     # offload everything, low resolution
+          if   [ "$MB" -eq 0 ];     then PROFILE=cpu     # no GPU: CPU fallback
+          elif [ "$MB" -lt 12288 ]; then PROFILE=low     # offload everything, low resolution
           elif [ "$MB" -lt 24576 ]; then PROFILE=mid     # partial offload
           else                           PROFILE=high    # full-GPU, highest quality
           fi
+          [ "$PROFILE" = cpu ] && echo "::warning::No GPU visible - running on CPU"
           echo "T2V_VRAM_MB=$MB"      >> "$GITHUB_ENV"
           echo "T2V_PROFILE=$PROFILE" >> "$GITHUB_ENV"
           echo "VRAM: ${MB} MB -> profile '$PROFILE'"
@@ -165,7 +150,7 @@ jobs:
         run: touch "${GPU_SHUTDOWN_FLAG:-/tmp/gpu_shutdown_requested}"
 
   # ------------------------------------------------------------------------
-  # JOB 3 - verify uploads, guarantee nothing keeps burning credits
+  # JOB 3 - verify uploads (woken runners are --ephemeral and shut themselves down)
   # ------------------------------------------------------------------------
   finalize:
     needs: [prepare_and_dispatch, gpu_local_t2v]
@@ -186,12 +171,3 @@ jobs:
         run: |
           python3 gpu_infra/release_sync.py verify --tag "$OUTPUT_TAG" --run-id "${{ github.run_id }}" --min-assets 1
           python3 gpu_infra/release_sync.py verify --tag "$MODEL_TAG" --min-assets 0
-
-      - name: Terminate any dangling GPU instance
-        if: always()
-        env:
-          GPU_ACCOUNTS_JSON: ${{ secrets.GPU_ACCOUNTS_JSON }}
-          HANDLE: ${{ needs.prepare_and_dispatch.outputs.handle }}
-        run: |
-          pip install -q kaggle modal lightning-sdk huggingface_hub beam-client || true
-          python3 gpu_infra/dispatcher.py terminate --handle "$HANDLE" || true
