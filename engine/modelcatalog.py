@@ -23,6 +23,10 @@ FILES: dict[str, tuple[str, str, str, str, float]] = {
     "flux_vae": ("black-forest-labs/FLUX.1-schnell", "ae.safetensors", "vae", "ae.safetensors", 0.34),
     "flux_clip_l": ("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders", "clip_l.safetensors", 0.25),
     "flux_t5_fp8": ("comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn.safetensors", "text_encoders", "t5xxl_fp8_e4m3fn.safetensors", 4.9),
+    # ---- Z-Image-Turbo (Apache-2.0): default keyframe model (IMAGE_MODEL=flux switches back)
+    "zimage_unet": ("Comfy-Org/z_image_turbo", "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "diffusion_models", "z_image_turbo_bf16.safetensors", 11.5),
+    "zimage_text": ("Comfy-Org/z_image_turbo", "split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors", "text_encoders", "qwen_3_4b_fp8_mixed.safetensors", 7.5),
+    "zimage_vae": ("Comfy-Org/z_image_turbo", "split_files/vae/ae.safetensors", "vae", "ae.safetensors", 0.34),
     # ---- Wan 2.2 shared (Apache-2.0)
     "wan_umt5_fp8": (WAN_REPACK, "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors", 6.7),
     "wan_vae_21": (WAN_REPACK, "split_files/vae/wan_2.1_vae.safetensors", "vae", "wan_2.1_vae.safetensors", 0.25),
@@ -50,6 +54,7 @@ FILES: dict[str, tuple[str, str, str, str, float]] = {
 BUNDLES: dict[str, list[str]] = {
     "flux_gguf": ["flux_unet_gguf_q4", "flux_vae", "flux_clip_l", "flux_t5_fp8"],
     "flux_fp8": ["flux_unet_fp8", "flux_vae", "flux_clip_l", "flux_t5_fp8"],
+    "zimage": ["zimage_unet", "zimage_text", "zimage_vae"],
     "wan_5b": ["wan_5b_gguf_q4", "wan_vae_22", "wan_umt5_fp8"],
     "wan_5b_fp16": ["wan_5b_fp16", "wan_vae_22", "wan_umt5_fp8"],
     "wan_a14b_gguf": ["wan_a14b_high_gguf_q4", "wan_a14b_low_gguf_q4", "wan_lightning_high", "wan_lightning_low", "wan_vae_21", "wan_umt5_fp8"],
