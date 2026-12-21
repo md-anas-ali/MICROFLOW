@@ -33,7 +33,7 @@ class FakeComfy:
                     return self._send({"system": {}})
                 if self.path.startswith("/object_info"):
                     allnodes = outer.nodes or {"UnetLoaderGGUF", "UNETLoader", "DualCLIPLoader", "VAELoader", "CLIPTextEncode", "ConditioningZeroOut", "EmptySD3LatentImage", "KSampler",
-                                              "VAEDecode", "SaveImage", "CLIPLoader", "ModelSamplingSD3", "LoadImage", "Wan22ImageToVideoLatent", "CreateVideo", "SaveVideo",
+                                              "VAEDecode", "SaveImage", "CLIPLoader", "ModelSamplingSD3", "ModelSamplingAuraFlow", "LoadImage", "Wan22ImageToVideoLatent", "CreateVideo", "SaveVideo",
                                               "WanImageToVideo", "KSamplerAdvanced", "LoraLoaderModelOnly"}
                     return self._send({n: {} for n in allnodes})
                 if self.path.startswith("/history/"):
