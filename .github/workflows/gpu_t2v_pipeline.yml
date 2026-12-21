@@ -7,7 +7,7 @@ name: GPU Text-to-Video Pipeline
 # Optional provider secrets (any subset; several accounts = comma separated)
 #   MODAL_TOKENS, HF_TOKENS / HF_TOKEN, KAGGLE_KEYS, LIGHTNING_API_KEYS,
 #   SATURN_API_TOKENS, PAPERSPACE_API_KEYS, CUSTOM_GPU_WAKE_WEBHOOKS
-#   (formats: docs/FREE_GPU_SETUP.md). With none of them the job runs on CPU.
+#   (formats: docs/FREE_GPU_SETUP.md). GPU is mandatory: with no usable provider the run fails.
 # Optional repository variable
 #   T2V_COMMAND         your Text-to-Video command (or pass it as the run input)
 # ---------------------------------------------------------------------------
@@ -41,11 +41,11 @@ env:
 
 jobs:
   # ------------------------------------------------------------------------
-  # JOB 1 - wake the highest-priority free cloud GPU (CPU fallback)
+  # JOB 1 - wake the highest-priority free cloud GPU (no CPU fallback)
   # ------------------------------------------------------------------------
   prepare_and_dispatch:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       runs_on: ${{ steps.wake.outputs.runs_on }}
       use_gpu: ${{ steps.wake.outputs.use_gpu }}
@@ -56,7 +56,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Wake a free GPU (falls back to CPU when none is available)
+      - name: Wake a free GPU (fails if none can be had - no CPU fallback)
         id: wake
         env:
           GH_TOKEN: ${{ secrets.GPU_RUNNER_PAT }}
@@ -68,6 +68,9 @@ jobs:
           SATURN_API_TOKENS: ${{ secrets.SATURN_API_TOKENS }}
           PAPERSPACE_API_KEYS: ${{ secrets.PAPERSPACE_API_KEYS }}
           CUSTOM_GPU_WAKE_WEBHOOKS: ${{ secrets.CUSTOM_GPU_WAKE_WEBHOOKS }}
+          HF_SPACE_HARDWARE: ${{ vars.HF_SPACE_HARDWARE }}
+          MODAL_GPU: ${{ vars.MODAL_GPU }}
+          LIGHTNING_MACHINE: ${{ vars.LIGHTNING_MACHINE }}
         run: python scripts/wake_gpu_pool.py
 
   # ------------------------------------------------------------------------
