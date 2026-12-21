@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Check PAT, GPU provider and LLM keys
+      - name: Check PAT, GPU readiness and LLM keys
         env:
           SECRETS_JSON: ${{ toJSON(secrets) }}
           HF_SPACE_HARDWARE: ${{ vars.HF_SPACE_HARDWARE }}
@@ -61,13 +61,49 @@ jobs:
       - uses: ./.github/actions/gateway
         env:
           SECRETS_JSON: ${{ toJSON(secrets) }}
+      - name: Start Creative Brain sidecars & bridge (:8090/v1)
+        env:
+          FREELLMAPI_UPSTREAM_URL: http://host.docker.internal:8000/v1
+          ENGINE_BRAIN_WORK_DIR: ${{ runner.temp }}/microflow_brain
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if command -v docker >/dev/null 2>&1; then
+            docker compose -f docker-compose.brain.yml up -d || echo "::warning::Brain sidecars failed to start; creative_brain will fall back gracefully to FreeLLMAPI :8000"
+          else
+            echo "::warning::Docker not available; running creative_brain without sidecars"
+          fi
+          nohup python3 -m engine.ai.creative_brain --host 127.0.0.1 --port 8090 > "$RUNNER_TEMP/creative_brain.log" 2>&1 &
+          echo "CREATIVE_BRAIN_PID=$!" >> "$GITHUB_ENV"
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8090/health >/dev/null 2>&1; then READY=1; break; fi
+            sleep 1
+          done
+          if [ "$READY" != 1 ]; then
+            echo "::warning::Creative Brain bridge did not answer on :8090"
+            cat "$RUNNER_TEMP/creative_brain.log" || true
+          else
+            echo "ENABLE_CREATIVE_BRAIN=1" >> "$GITHUB_ENV"
+            echo "CREATIVE_BRAIN_URL=http://127.0.0.1:8090/v1" >> "$GITHUB_ENV"
+          fi
       - name: Write script, voice and T2V prompts
         env:
           TOPIC: ${{ inputs.prompt }}
           SCENES: ${{ inputs.scenes }}
           LANG_CODE: ${{ inputs.language }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENGINE_BRAIN_WORK_DIR: ${{ runner.temp }}/microflow_brain
         run: python3 -m engine.stages script --state state --topic "$TOPIC" --category "$TOPIC" --language "$LANG_CODE" --scenes "$SCENES"
+      - name: Stop Creative Brain sidecars & bridge
+        if: always()
+        run: |
+          if [ -n "${CREATIVE_BRAIN_PID:-}" ]; then kill "$CREATIVE_BRAIN_PID" 2>/dev/null || true; fi
+          if command -v docker >/dev/null 2>&1; then
+            docker compose -f docker-compose.brain.yml down --remove-orphans || true
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: state-script
