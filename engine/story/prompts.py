@@ -261,3 +261,15 @@ def thumbnail(topic: str, title: str, draft: str, briefs: list[dict], lang: Lang
 Scenes with their 3D render quality score: {json.dumps(briefs, ensure_ascii=False)}
 Pick the most curiosity-raising, visually strong scene and write an honest headline.
 Return JSON: {{"headline": "{lang.name}, 2-5 words, max 24 chars", "scene": 1, "moment": 0.5, "side": "left|right", "accent": "#hex high contrast"}}"""
+
+
+def creative_brain_context(style_dna: dict | None = None, character_lock: dict | None = None, winning_patterns: str = "") -> str:
+    """Optional prompt block carrying locked Style DNA, Character Lock, and winning patterns from Creative Brain."""
+    parts = []
+    if style_dna:
+        parts.append("LOCKED STYLE DNA: " + json.dumps(style_dna, ensure_ascii=False))
+    if character_lock:
+        parts.append("CHARACTER LOCK (keep consistent across every scene): " + json.dumps(character_lock, ensure_ascii=False))
+    if winning_patterns:
+        parts.append(winning_patterns.strip())
+    return "\n".join(parts)
