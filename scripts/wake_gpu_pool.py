@@ -267,13 +267,27 @@ def wake_kaggle(ctx: Ctx, acct: str) -> bool:
         f"src = base64.b64decode('{b64(CONNECT_SCRIPT.read_bytes())}').decode()\n"
         "sys.argv = ['connect_gpu_runner.py', '--ephemeral', '--platform', 'kaggle']\n"
         "exec(compile(src, 'connect_gpu_runner.py', 'exec'), {'__name__': '__main__'})\n")
+    if user.startswith("{"):
+        raise WakeError("KAGGLE_KEYS looks like the raw kaggle.json. Write it as username:key (no braces/quotes)")
+    if key.startswith("KGAT_"):
+        # New-style token: ask Kaggle who owns it. The kernel id must use THAT username.
+        try:
+            from kaggle.api.kaggle_api_extended import KaggleApi
+            owner = KaggleApi()._introspect_token(key)
+            if owner is None:
+                log("::warning::kaggle: the KGAT token is INACTIVE/expired/invalid - generate a new one at kaggle.com/settings")
+            elif owner != user:
+                log(f"::notice::kaggle: token belongs to '{owner}', not '{user}' - using '{owner}'")
+                user = owner
+            else:
+                log("kaggle: token is active and matches the username")
+        except Exception as e:
+            log(f"kaggle: could not introspect token ({type(e).__name__}: {str(e)[:150]})")
     slug = "microflow-gpu-runner"
     (work / "kernel-metadata.json").write_text(json.dumps({
         "id": f"{user}/{slug}", "title": slug, "code_file": "kernel.py", "language": "python",
         "kernel_type": "script", "is_private": "true", "enable_gpu": "true", "enable_internet": "true",
         "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": []}))
-    if user.startswith("{"):
-        raise WakeError("KAGGLE_KEYS looks like the raw kaggle.json. Write it as username:key (no braces/quotes)")
     shape = (f"user_len={len(user)} key_len={len(key)} key_kind={'KGAT-token' if key.startswith('KGAT_') else 'legacy-or-other'}"
              f" kaggle_cli={_pkg_version('kaggle')}")
     variants = []                                   # (label, extra env, write kaggle.json?)
@@ -527,7 +541,7 @@ def main() -> int:
                     continue
             except Exception as e:
                 failed.add((p.name, i))           # bad key / no quota / API error: do not retry it this run
-                log(f"::warning::{who} failed, rotating to the next: {_scrub(str(e)[:300], ctx)}")
+                log(f"::warning::{who} failed, rotating to the next: {_scrub(str(e)[:1600], ctx)}")
                 continue
             attempts += 1
             progressed = True
