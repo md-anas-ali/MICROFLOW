@@ -80,3 +80,21 @@ class ReleaseStore:
             else:
                 log("evolve", f"asset pack skipped: {size // 1_000_000} MB is over ENGINE_ASSET_PACK_MAX_MB")
         return [p.name for p in uploads if p.exists() and self._gh("upload", self.tag, str(p), "--clobber")]
+
+
+def sync_brain_memory(work: Path, memory_path: Path, asset_dir: Path | None = None, *, publish: bool = False) -> dict:
+    """Restore (and optionally publish) Creative Brain JSON memory via GitHub Releases with safe offline fallback."""
+    store = ReleaseStore(work)
+    ad = asset_dir or (work / "assets")
+    ad.mkdir(parents=True, exist_ok=True)
+    result = {"enabled": store.enabled, "restored": False, "published": []}
+    if not store.enabled:
+        return result
+    try:
+        store.restore(memory_path, ad)
+        result["restored"] = memory_path.exists()
+        if publish and memory_path.exists():
+            result["published"] = store.publish(memory_path, ad)
+    except Exception as e:  # noqa: BLE001 - offline safe fallback
+        log("evolve", f"sync_brain_memory skipped ({type(e).__name__})")
+    return result

@@ -21,7 +21,7 @@ def _tokens(text: str) -> set[str]:
 class Memory:
     def __init__(self, path: Path):
         self.path = path
-        self.data = {"version": 1, "runs": 0, "lessons": {}, "recipes": [], "render": {}, "research": {}}
+        self.data = {"version": 1, "runs": 0, "lessons": {}, "recipes": [], "render": {}, "research": {}, "style_dna": {}, "winning_patterns": []}
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and loaded.get("version") == 1:
@@ -75,6 +75,48 @@ class Memory:
         if not hit or self.data["runs"] - hit.get("run", 0) > max_age_runs or len(hit.get("facts", [])) < 3:
             return None
         return {"angle": hit["angle"], "facts": hit["facts"], "avoid": hit.get("avoid", []), "sources": hit.get("sources", []), "method": "memory-cache"}
+
+
+    # ---- Creative Brain persistent memory (Style DNA, Character Lock & winning patterns; synced via GitHub Releases, NO SQLite)
+    def record_style_dna(self, style: str, style_dna: dict, *, character_lock: dict | None = None, score: float = 0.0) -> None:
+        if score < MIN_RECIPE_SCORE:
+            return
+        store = self.data.setdefault("style_dna", {})
+        prev = store.get(style) if isinstance(store.get(style), dict) else {}
+        if float(score) >= float(prev.get("score", 0.0)):
+            clean_dna = {k: (redact(str(v))[:240] if isinstance(v, str) else v) for k, v in (style_dna or {}).items()}
+            entry = {"style_dna": clean_dna, "score": round(float(score), 2), "run": self.data["runs"]}
+            if isinstance(character_lock, dict):
+                entry["character_lock"] = {k: (redact(str(v))[:200] if isinstance(v, str) else v) for k, v in character_lock.items()}
+            store[style] = entry
+
+    def get_style_dna(self, style: str) -> dict:
+        entry = (self.data.get("style_dna") or {}).get(style)
+        if not isinstance(entry, dict):
+            return {}
+        return dict(entry.get("style_dna") or {})
+
+    def record_winning_pattern(self, *, style: str, topic: str, angle: str, hook: str, score: float, keep: int = 20) -> None:
+        if score < MIN_RECIPE_SCORE:
+            return
+        pats = list(self.data.get("winning_patterns") or [])
+        pats.append({
+            "style": str(style)[:32],
+            "topic": redact(str(topic))[:120],
+            "angle": redact(str(angle))[:60],
+            "hook": redact(str(hook))[:200],
+            "score": round(float(score), 2),
+            "run": self.data["runs"],
+        })
+        pats.sort(key=lambda p: (-float(p.get("score", 0.0)), -int(p.get("run", 0))))
+        self.data["winning_patterns"] = pats[:keep]
+
+    def winning_patterns_block(self, style: str, limit: int = 5) -> str:
+        pool = [p for p in (self.data.get("winning_patterns") or []) if p.get("style") == style][:limit]
+        if not pool:
+            return ""
+        lines = [f"- [{p.get('angle', '')}, {p.get('score', 0)}/10] Hook: {p.get('hook', '')}" for p in pool]
+        return "WINNING STORY PATTERNS FROM PRIOR RELEASES:\n" + "\n".join(lines)
 
     def save(self) -> None:
         self.data["runs"] += 1
