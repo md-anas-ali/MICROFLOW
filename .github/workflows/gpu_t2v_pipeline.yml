@@ -178,8 +178,14 @@ jobs:
           #   torch downloads are cached automatically.
           # =====================================================================
           if [ -z "${T2V_COMMAND:-}" ]; then
-            echo "::error::No T2V command configured. Set the t2v_command input or the T2V_COMMAND repo variable."
-            exit 1
+            # Default command: GPU dependency install failures now STOP the run (no silent fallback
+            # to requirements.txt only, which used to hide a missing torch/diffusers until later).
+            if [ -z "${T2V_PROMPT:-}" ]; then
+              echo "::error::No T2V command and no prompt configured. Set the prompt input, the t2v_command input or the T2V_COMMAND repo variable."
+              exit 1
+            fi
+            echo "::notice::T2V_COMMAND not set - using the built-in default command"
+            T2V_COMMAND='export DEBIAN_FRONTEND=noninteractive; S=""; [ "$(id -u)" = 0 ] || S=sudo; $S apt-get update -qq && $S apt-get install -y -qq --no-install-recommends ffmpeg xvfb espeak-ng sox blender libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev || echo "::warning::some apt packages failed"; python3 -m pip install -q -r engine/requirements.txt -r engine/requirements-gpu.txt; python3 -m engine --topic "$T2V_PROMPT" --category "$T2V_PROMPT" --language bn --scenes 7 --out "$T2V_OUTPUT_DIR"'
           fi
           bash -euo pipefail -c "$T2V_COMMAND"
 
