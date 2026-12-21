@@ -9,7 +9,19 @@ import sys
 import urllib.error
 import urllib.request
 
+KNOWN_SECRET_ENVS = (
+    "GPU_RUNNER_PAT", "MODAL_TOKENS", "KAGGLE_KEYS", "LIGHTNING_API_KEYS",
+    "SATURN_API_TOKENS", "PAPERSPACE_API_KEYS", "CUSTOM_GPU_WAKE_WEBHOOKS",
+    "HF_TOKENS", "HF_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "GROQ_API_KEY", "OPENROUTER_API_KEY", "CEREBRAS_API_KEY",
+    "MISTRAL_API_KEY", "COHERE_API_KEY", "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID", "NVIDIA_API_KEY", "ALL_FREE_LLM_KEY",
+)
 S = {k: str(v).strip() for k, v in json.loads(os.environ.get("SECRETS_JSON") or "{}").items() if str(v).strip()}
+for _k in KNOWN_SECRET_ENVS:
+    _v = (os.environ.get(_k) or "").strip()
+    if _v and _k not in S:
+        S[_k] = _v
 errors = []
 
 
