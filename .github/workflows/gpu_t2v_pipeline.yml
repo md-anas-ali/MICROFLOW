@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check PAT, GPU readiness and LLM keys
         env:
           GPU_RUNNER_PAT: ${{ secrets.GPU_RUNNER_PAT }}
@@ -63,8 +63,8 @@ jobs:
     outputs:
       runs_on: ${{ steps.wake.outputs.runs_on }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install
@@ -119,7 +119,7 @@ jobs:
           if command -v docker >/dev/null 2>&1; then
             docker compose -f docker-compose.brain.yml down --remove-orphans || true
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: state-script
           path: state
@@ -158,8 +158,8 @@ jobs:
       HF_HOME: ${{ github.workspace }}/.t2v_models/hf
       TORCH_HOME: ${{ github.workspace }}/.t2v_models/torch
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: state-script
           path: state
@@ -213,7 +213,7 @@ jobs:
       - name: Save new model weights
         if: always()
         run: python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: state-video
           path: state
@@ -232,11 +232,11 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: state-video
           path: state
@@ -255,7 +255,7 @@ jobs:
         run: |
           python3 gpu_infra/release_sync.py push-outputs --tag "$OUTPUT_TAG" --src state/output --run-id "${{ github.run_id }}"
           python3 gpu_infra/release_sync.py verify --tag "$OUTPUT_TAG" --run-id "${{ github.run_id }}" --min-assets 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: final-video
           path: state/output
