@@ -113,6 +113,18 @@ jobs:
           echo "T2V_PROFILE=$PROFILE" >> "$GITHUB_ENV"
           echo "VRAM: ${MB} MB -> profile '$PROFILE'"
 
+      - name: Use Python 3.12 (Kaggle ships 3.13+, but kokoro / numpy pins need <3.13)
+        run: |
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)'; then
+            echo "system python is $(python3 -V) - creating a Python 3.12 venv with uv"
+            python3 -m pip install -q uv || pip install -q uv
+            uv venv --seed --python 3.12 "$RUNNER_TEMP/py312"
+            echo "$RUNNER_TEMP/py312/bin" >> "$GITHUB_PATH"
+            echo "VIRTUAL_ENV=$RUNNER_TEMP/py312" >> "$GITHUB_ENV"
+          else
+            echo "system python is $(python3 -V) - OK"
+          fi
+
       - name: Run Text-to-Video generation
         env:
           T2V_PROMPT: ${{ inputs.prompt }}
