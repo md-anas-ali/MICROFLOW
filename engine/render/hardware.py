@@ -158,6 +158,6 @@ def bundles_for(plan: dict) -> list[str]:
     """modelcatalog bundles that the plan needs on disk."""
     out = []
     if plan["flux"] in ("fp8", "gguf"):
-        out.append("flux_fp8" if plan["flux"] == "fp8" else "flux_gguf")
+        out.append("zimage" if env("IMAGE_MODEL", "zimage").lower() != "flux" else "flux_fp8" if plan["flux"] == "fp8" else "flux_gguf")
     out += {"a14b-fp8": ["wan_a14b_fp8"], "a14b-gguf": ["wan_a14b_gguf"], "5b": ["wan_5b"], "5b-fp16": ["wan_5b_fp16"]}.get(plan["wan"], [])
     return out
