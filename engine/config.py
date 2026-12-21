@@ -114,3 +114,32 @@ def summary() -> dict:
     """What the toggles resolve to (written into qc_report.json so a run can be audited afterwards)."""
     return {"llm": llm_backend(), "browser": ai_browser_enabled(), "video": video_backend(), "image": image_backend(), "tts": tts_backend(),
             "sfx": sfx_backend(), "captions": caption_backend(), "dry_run": dry_run(), "gateway": gateway_enabled(), "gateway_strict": gateway_strict()}
+
+
+# ------------------------------------------------------------------ Creative Brain (:8090/v1) & sidecars
+DEFAULT_BRAIN = "http://localhost:8090/v1"
+DEFAULT_CRAWL4AI = "http://localhost:11235"
+DEFAULT_OPTILLM = "http://localhost:8001/v1"
+DEFAULT_BRAIN_REDIS = "redis://localhost:6379/0"
+
+
+def brain_enabled() -> bool:
+    return truthy("ENABLE_CREATIVE_BRAIN", False)
+
+
+def brain_base() -> str:
+    base = (env("CREATIVE_BRAIN_URL") or DEFAULT_BRAIN).rstrip("/")
+    return base if base.endswith("/v1") else base + "/v1"
+
+
+def crawl4ai_url() -> str:
+    return (env("CRAWL4AI_URL") or DEFAULT_CRAWL4AI).rstrip("/")
+
+
+def optillm_url() -> str:
+    base = (env("OPTILLM_URL") or DEFAULT_OPTILLM).rstrip("/")
+    return base if base.endswith("/v1") else base + "/v1"
+
+
+def brain_redis_url() -> str:
+    return env("BRAIN_REDIS_URL") or DEFAULT_BRAIN_REDIS
