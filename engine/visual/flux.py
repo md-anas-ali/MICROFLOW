@@ -70,7 +70,7 @@ def keyframe(prompt: str, seed: int, out: Path, w: int, h: int, plan: dict) -> s
     routes = []
     if backend in ("auto", "comfy") and comfy.up():
         routes.append(("comfy", lambda: comfy.flux_keyframe(prompt, seed, out, w, h, plan)))
-    if backend in ("auto", "flux") and diffusers_ok():
+    if backend in ("auto", "flux") and diffusers_ok() and env("IMAGE_MODEL", "zimage").lower() == "flux":
         routes.append(("diffusers", lambda: _diffusers_image(prompt, seed, out, w, h, plan)))
     for name, fn in routes:
         try:

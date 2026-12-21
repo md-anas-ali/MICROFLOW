@@ -66,6 +66,23 @@ def flux_graph(prompt: str, seed: int, w: int, h: int, *, gguf: bool = True, une
     }
 
 
+def zimage_graph(prompt: str, seed: int, w: int, h: int, *, prefix: str = "mf_key") -> dict:
+    """Z-Image-Turbo, same settings as the official ComfyUI template (8 steps, cfg 1, shift 3)."""
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "z_image_turbo_bf16.safetensors", "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b_fp8_mixed.safetensors", "type": "lumina2"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+        "6": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "10": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
+        "7": {"class_type": "KSampler", "inputs": {"model": ["10", 0], "seed": seed, "steps": 8, "cfg": 1.0, "sampler_name": "res_multistep", "scheduler": "simple",
+                                                    "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "denoise": 1.0}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
+    }
+
+
 def wan5b_graph(image: str | None, prompt: str, seed: int, w: int, h: int, length: int, *, gguf: bool = True, unet: str | None = None, steps: int = 20,
                 fps: int = 24, prefix: str = "mf_clip", negative: str = NEG_VIDEO) -> dict:
     unet = unet or ("Wan2.2-TI2V-5B-Q4_K_M.gguf" if gguf else "wan2.2_ti2v_5B_fp16.safetensors")
@@ -303,7 +320,10 @@ def fetch(file: dict, out: Path) -> Path:
 
 # ================================================================== high-level calls used by visual/motion.py
 def flux_keyframe(prompt: str, seed: int, out: Path, w: int, h: int, plan: dict) -> Path:
-    g = flux_graph(prompt, seed, w, h, gguf=plan["flux"] == "gguf")
+    if env("IMAGE_MODEL", "zimage").lower() != "flux":
+        g = zimage_graph(prompt, seed, w, h)
+    else:
+        g = flux_graph(prompt, seed, w, h, gguf=plan["flux"] == "gguf")
     if miss := missing_nodes(g):
         raise PipelineError("ComfyUI is missing nodes: " + ", ".join(miss) + " (install ComfyUI-GGUF)")
     return fetch(run_graph(g, env_int("COMFYUI_FLUX_TIMEOUT", 600))[0], out)
