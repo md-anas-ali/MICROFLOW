@@ -30,8 +30,8 @@ single-use registration token (+ remove token) and passes only those. Secrets ar
 
 Outputs (GITHUB_OUTPUT): use_gpu, gpu_online, runs_on (JSON), woke
 Env: GH_TOKEN (=GPU_RUNNER_PAT), GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,
-     GPU_WAKE_POLL_SECONDS (120), GPU_WAKE_MAX_ATTEMPTS (3), GPU_WAKE_TOTAL_SECONDS (600),
-     GPU_RUNNER_IDLE_TIMEOUT (600), GPU_WAKE_DRY_RUN=1 (print the plan, wake nothing)
+     GPU_WAKE_POLL_SECONDS (per-provider default), GPU_WAKE_MAX_ATTEMPTS (all accounts), GPU_WAKE_TOTAL_SECONDS (2400),
+     GPU_RUNNER_IDLE_TIMEOUT (900), GPU_ALLOW_CPU_FALLBACK=1 (re-enable CPU fallback), GPU_WAKE_DRY_RUN=1 (print the plan, wake nothing)
 """
 from __future__ import annotations
 
@@ -374,19 +374,26 @@ class Provider:
     accounts: list[str]
     wake: Callable[[Ctx, str], bool]
     labelled: bool = True        # runner carries our per-run label (False = pre-configured resource)
+    poll_s: int = 120            # how long this provider normally needs until its runner registers
 
 
 def build_providers() -> list[Provider]:
     hf = split_keys(envs("HF_TOKENS"), envs("HF_TOKEN"))
+    if hf and not envs("HF_SPACE_HARDWARE"):
+        # Free Hugging Face Spaces are CPU-only: waking one just registers a runner WITHOUT a GPU.
+        log("::notice::Hugging Face skipped - free Spaces have no GPU. Set repo variable HF_SPACE_HARDWARE "
+            "(e.g. a paid/granted GPU flavour) to use it.")
+        hf = []
     p = [
-        Provider("modal", 1, split_keys(envs("MODAL_TOKENS")), wake_modal),
-        Provider("huggingface", 1, hf, wake_huggingface),
-        Provider("kaggle", 2, split_keys(envs("KAGGLE_KEYS")), wake_kaggle),
-        Provider("lightning", 2, split_keys(envs("LIGHTNING_API_KEYS")), wake_lightning),
-        Provider("saturn", 3, split_keys(envs("SATURN_API_TOKENS")), wake_saturn, labelled=False),
+        Provider("modal", 1, split_keys(envs("MODAL_TOKENS")), wake_modal, poll_s=240),
+        Provider("huggingface", 1, hf, wake_huggingface, poll_s=420),
+        # Kaggle queues + boots a GPU VM: 3-6 minutes is normal, 120 s always gave up too early
+        Provider("kaggle", 2, split_keys(envs("KAGGLE_KEYS")), wake_kaggle, poll_s=480),
+        Provider("lightning", 2, split_keys(envs("LIGHTNING_API_KEYS")), wake_lightning, poll_s=300),
+        Provider("saturn", 3, split_keys(envs("SATURN_API_TOKENS")), wake_saturn, labelled=False, poll_s=300),
         Provider("colab", 3, ["-"], check_colab, labelled=False),
-        Provider("paperspace", 3, split_keys(envs("PAPERSPACE_API_KEYS")), wake_paperspace, labelled=False),
-        Provider("custom", 3, split_keys(envs("CUSTOM_GPU_WAKE_WEBHOOKS")), wake_custom),
+        Provider("paperspace", 3, split_keys(envs("PAPERSPACE_API_KEYS")), wake_paperspace, labelled=False, poll_s=300),
+        Provider("custom", 3, split_keys(envs("CUSTOM_GPU_WAKE_WEBHOOKS")), wake_custom, poll_s=300),
     ]
     return sorted((x for x in p if x.accounts), key=lambda x: x.tier)   # stable: keeps order inside a tier
 
@@ -421,57 +428,86 @@ def finish(use_gpu: bool, runs_on: object, woke: str, online: int) -> None:
     summary("### GPU auto-wake\n" + (f"Woke **{woke}** -> GPU pool" if use_gpu else "No GPU came online -> **ubuntu-latest (CPU fallback)**"))
 
 
+def no_gpu(reason: str) -> int:
+    """GPU is mandatory by default. GPU_ALLOW_CPU_FALLBACK=1 restores the old CPU fallback."""
+    if envs("GPU_ALLOW_CPU_FALLBACK") == "1":
+        log(f"::warning::{reason} - falling back to the CPU runner")
+        finish(False, "ubuntu-latest", "", 0)
+        return 0
+    log(f"::error::{reason}")
+    set_output("use_gpu", "false")
+    set_output("gpu_online", "0")
+    set_output("runs_on", json.dumps(["self-hosted", "gpu"]))
+    set_output("woke", "")
+    summary(f"### GPU auto-wake\n**FAILED - no GPU available.** {reason}")
+    return 1
+
+
 def main() -> int:
     repo, pat = envs("GITHUB_REPOSITORY"), envs("GH_TOKEN")
     run_id = envs("GITHUB_RUN_ID") or "0"
     label = f"mf-{run_id}-{envs('GITHUB_RUN_ATTEMPT') or '1'}"
     dry = envs("GPU_WAKE_DRY_RUN") == "1"
-    poll_s = int(envs("GPU_WAKE_POLL_SECONDS") or 120)
-    max_attempts = int(envs("GPU_WAKE_MAX_ATTEMPTS") or 3)
-    deadline = time.monotonic() + int(envs("GPU_WAKE_TOTAL_SECONDS") or 600)
-    ctx = Ctx(repo, pat, run_id, label, int(envs("GPU_RUNNER_IDLE_TIMEOUT") or 600))
+    forced_poll = int(envs("GPU_WAKE_POLL_SECONDS") or 0)
+    deadline = time.monotonic() + int(envs("GPU_WAKE_TOTAL_SECONDS") or 2400)
+    ctx = Ctx(repo, pat, run_id, label, int(envs("GPU_RUNNER_IDLE_TIMEOUT") or 900))
 
     if not pat and not dry:
-        log("::notice::GPU_RUNNER_PAT is not set - cannot wake or query runners, using the CPU runner")
-        finish(False, "ubuntu-latest", "", 0)
-        return 0
+        return no_gpu("GPU_RUNNER_PAT secret is not set (needs Administration: read & write on this repo)")
 
     providers = build_providers()
     if not providers:
-        log("no provider secrets configured - nothing to wake")
-        finish(False, "ubuntu-latest", "", 0)
-        return 0
+        return no_gpu("no usable GPU provider secret (add KAGGLE_KEYS / MODAL_TOKENS / LIGHTNING_API_KEYS ...)")
     offset = int(run_id) if run_id.isdigit() else 0
     plan = [(p, i, a) for p in providers for i, a in rotated(p.accounts, offset % len(p.accounts))]
     log("wake plan (priority order): " + " -> ".join(f"P{p.tier}:{p.name}#{i + 1}" for p, i, _ in plan))
     if dry:
         return 0
+    max_attempts = int(envs("GPU_WAKE_MAX_ATTEMPTS") or len(plan))
 
-    attempts = 0
-    for p, i, acct in plan:
-        if attempts >= max_attempts or time.monotonic() > deadline:
-            break
-        who = f"{p.name} account #{i + 1} ({tag(acct)})"
-        try:
-            log(f"waking {who} ...")
-            if not p.wake(ctx, acct):
+    # 1. an idle GPU runner (e.g. an open Colab notebook) is free - use it
+    try:
+        for r in online_gpu(ctx.runners()):
+            if not r.get("busy") and not any(l.startswith("mf-") for l in labels_of(r)):
+                log(f"idle GPU runner '{r.get('name')}' is already online - using it")
+                finish(True, ["self-hosted", "gpu"], "existing runner", 1)
+                return 0
+    except Exception as e:
+        log(f"::warning::could not list runners ({_scrub(str(e)[:200], ctx)}) - check GPU_RUNNER_PAT permissions")
+
+    # 2. wake in priority order; repeat the whole plan until the time budget is gone
+    attempts, failed, rnd = 0, set(), 0
+    while attempts < max_attempts and time.monotonic() < deadline:
+        rnd += 1
+        progressed = False
+        for p, i, acct in plan:
+            if (p.name, i) in failed:
                 continue
-        except Exception as e:
-            log(f"::warning::{who} failed, rotating to the next: {_scrub(str(e)[:300], ctx)}")
-            continue
-        attempts += 1
-        log(f"{who} accepted the wake request - polling up to {poll_s}s for its runner")
-        r = poll(ctx, p.labelled, poll_s)
-        if r:
-            log(f"runner '{r.get('name')}' is online")
-            runs_on = ["self-hosted", "gpu", label] if p.labelled else ["self-hosted", "gpu"]
-            finish(True, runs_on, p.name, len(online_gpu(ctx.runners())))
-            return 0
-        log(f"::warning::{who}: no runner registered within {poll_s}s - trying the next candidate")
-
-    log("::warning::no GPU runner could be woken - falling back to the CPU runner")
-    finish(False, "ubuntu-latest", "", 0)
-    return 0
+            if attempts >= max_attempts or time.monotonic() > deadline:
+                break
+            who = f"{p.name} account #{i + 1} ({tag(acct)})"
+            try:
+                log(f"waking {who} (round {rnd}) ...")
+                if not p.wake(ctx, acct):
+                    continue
+            except Exception as e:
+                failed.add((p.name, i))           # bad key / no quota / API error: do not retry it this run
+                log(f"::warning::{who} failed, rotating to the next: {_scrub(str(e)[:300], ctx)}")
+                continue
+            attempts += 1
+            progressed = True
+            wait_s = forced_poll or p.poll_s
+            log(f"{who} accepted the wake request - polling up to {wait_s}s for its runner")
+            r = poll(ctx, p.labelled, wait_s)
+            if r:
+                log(f"runner '{r.get('name')}' is online")
+                runs_on = ["self-hosted", "gpu", label] if p.labelled else ["self-hosted", "gpu"]
+                finish(True, runs_on, p.name, len(online_gpu(ctx.runners())))
+                return 0
+            log(f"::warning::{who}: no runner registered within {wait_s}s - trying the next candidate")
+        if not progressed:
+            break
+    return no_gpu(f"no GPU runner could be woken ({attempts} attempt(s), {len(failed)} account(s) failed)")
 
 
 if __name__ == "__main__":
