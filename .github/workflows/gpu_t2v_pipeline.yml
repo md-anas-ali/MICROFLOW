@@ -1,61 +1,79 @@
 name: GPU Text-to-Video Pipeline
 
-# ---------------------------------------------------------------------------
-# Required repository secret
-#   GPU_RUNNER_PAT      Fine-grained PAT for THIS repo, "Administration: read & write"
-#                       (used to mint runner registration tokens and list runners)
-# Optional provider secrets (any subset; several accounts = comma separated)
-#   MODAL_TOKENS, HF_TOKENS / HF_TOKEN, KAGGLE_KEYS, LIGHTNING_API_KEYS,
-#   SATURN_API_TOKENS, PAPERSPACE_API_KEYS, CUSTOM_GPU_WAKE_WEBHOOKS
-#   (formats: docs/FREE_GPU_SETUP.md). GPU is mandatory: with no usable provider the run fails.
-# Optional repository variable
-#   T2V_COMMAND         your Text-to-Video command (or pass it as the run input)
-# ---------------------------------------------------------------------------
+# 1 check -> 2 script (CPU) -> 3 video (GPU) -> 4 finish (CPU). Required secret: GPU_RUNNER_PAT,
+# one GPU provider secret and one LLM API key (see scripts/preflight.py).
 
 on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: "Text prompt for video generation"
-        required: false
-        default: ""
-      t2v_command:
-        description: "Shell command that runs your T2V generation (overrides vars.T2V_COMMAND)"
-        required: false
-        default: ""
-      min_vram_gb:
-        description: "Minimum GPU memory (GB) the node must expose"
-        required: false
-        default: "16"
+        description: "Video topic"
+        required: true
+      scenes:
+        description: "Number of scenes"
+        default: "7"
+      language:
+        description: "Language code"
+        default: "bn"
 
 concurrency:
   group: gpu-t2v-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
-  contents: write          # create/update GitHub Releases (model cache + outputs)
+  contents: write
 
 env:
   MODEL_TAG: model-cache-v1
   OUTPUT_TAG: t2v-outputs-latest
 
 jobs:
-  # ------------------------------------------------------------------------
-  # JOB 1 - wake the highest-priority free cloud GPU (no CPU fallback)
-  # ------------------------------------------------------------------------
-  prepare_and_dispatch:
+  check:
+    name: 1. Check keys
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    outputs:
-      runs_on: ${{ steps.wake.outputs.runs_on }}
-      use_gpu: ${{ steps.wake.outputs.use_gpu }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Check PAT, GPU provider and LLM keys
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+          HF_SPACE_HARDWARE: ${{ vars.HF_SPACE_HARDWARE }}
+        run: python3 scripts/preflight.py
 
+  script:
+    name: 2. Script, voice, prompts
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      runs_on: ${{ steps.wake.outputs.runs_on }}
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
+          pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install -q -r engine/requirements.txt
+      - uses: ./.github/actions/gateway
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+      - name: Write script, voice and T2V prompts
+        env:
+          TOPIC: ${{ inputs.prompt }}
+          SCENES: ${{ inputs.scenes }}
+          LANG_CODE: ${{ inputs.language }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -m engine.stages script --state state --topic "$TOPIC" --category "$TOPIC" --language "$LANG_CODE" --scenes "$SCENES"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: state-script
+          path: state
+          retention-days: 3
+      # the GPU is woken only now, so it never sits idle while the script is written
       - name: Wake a free GPU (fails if none can be had - no CPU fallback)
         id: wake
         env:
@@ -73,28 +91,29 @@ jobs:
           LIGHTNING_MACHINE: ${{ vars.LIGHTNING_MACHINE }}
         run: python scripts/wake_gpu_pool.py
 
-  # ------------------------------------------------------------------------
-  # JOB 2 - runs ON the cloud GPU (ephemeral self-hosted runner)
-  # ------------------------------------------------------------------------
-  gpu_local_t2v:
-    needs: prepare_and_dispatch
-    if: needs.prepare_and_dispatch.result == 'success'
-    runs-on: ${{ fromJSON(needs.prepare_and_dispatch.outputs.runs_on) }}
+  video:
+    name: 3. AI video (GPU)
+    needs: script
+    runs-on: ${{ fromJSON(needs.script.outputs.runs_on) }}
     timeout-minutes: 300
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      IMAGE_MODEL: zimage    # or "flux" for FLUX.1 schnell
       T2V_MODEL_DIR: ${{ github.workspace }}/.t2v_models
-      T2V_OUTPUT_DIR: ${{ github.workspace }}/.t2v_outputs
-      HF_HOME: ${{ github.workspace }}/.t2v_models/hf          # HF-format weights land in the cache dir
+      ENGINE_MODELS_DIR: ${{ github.workspace }}/.t2v_models
+      HF_HOME: ${{ github.workspace }}/.t2v_models/hf
       TORCH_HOME: ${{ github.workspace }}/.t2v_models/torch
     steps:
       - uses: actions/checkout@v4
-
-      - name: Restore cached models from GitHub Release (${{ env.MODEL_TAG }})
+      - uses: actions/download-artifact@v4
+        with:
+          name: state-script
+          path: state
+      - name: Restore cached models
         run: |
-          mkdir -p "$T2V_MODEL_DIR" "$T2V_OUTPUT_DIR"
+          mkdir -p "$T2V_MODEL_DIR"
           python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR"
-
       - name: Detect VRAM and choose a profile (no GPU names)
         run: |
           MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -nr | head -1 | tr -d ' ' || true)
@@ -126,100 +145,62 @@ jobs:
           else
             echo "system python is $(python3 -V) - OK"
           fi
-
-      - name: Start FreeLLMAPI gateway + inject all provider keys (the engine's only LLM route)
-        env:
-          SECRETS_JSON: ${{ toJSON(secrets) }}
-          FREELLMAPI_URL: http://127.0.0.1:8000
+      - name: Install engine, ComfyUI and model weights
         run: |
-          set -euo pipefail
           S=''; [ "$(id -u)" = 0 ] || S=sudo
-          if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
-            echo "installing Node.js 22"
-            curl -fsSL https://deb.nodesource.com/setup_22.x | $S -E bash -
-            $S apt-get install -y -qq nodejs
-          fi
-          node -v
-          rm -rf "$RUNNER_TEMP/freellmapi"
-          git clone --depth 1 https://github.com/tashfeenahmed/freellmapi "$RUNNER_TEMP/freellmapi"
-          cd "$RUNNER_TEMP/freellmapi"
-          npm ci --workspaces --include-workspace-root || npm install --workspaces --include-workspace-root
-          npm run build -w server
-          PORT=8000 HOST=127.0.0.1 nohup npm start -w server > "$RUNNER_TEMP/freellmapi.log" 2>&1 &
-          READY=0
-          for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:8000/api/ping >/dev/null 2>&1; then READY=1; break; fi
-            sleep 2
-          done
-          if [ "$READY" != 1 ]; then echo "::error::FreeLLMAPI did not start"; cat "$RUNNER_TEMP/freellmapi.log"; exit 1; fi
-          cd "$GITHUB_WORKSPACE"
-          python3 scripts/auto_inject_keys.py
-          echo "FREELLMAPI_BASE_URL=http://127.0.0.1:8000/v1" >> "$GITHUB_ENV"
-
-      - name: Run Text-to-Video generation
+          $S apt-get update -qq
+          $S apt-get install -y -qq --no-install-recommends ffmpeg espeak-ng libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev
+          python3 -m pip install -q -r engine/requirements.txt -r engine/requirements-gpu.txt
+          bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
+          python3 scripts/ci/models.py fetch
+      - name: Generate AI video clips
         env:
-          T2V_PROMPT: ${{ inputs.prompt }}
-          T2V_COMMAND: ${{ inputs.t2v_command || vars.T2V_COMMAND }}
-        run: |
-          # =====================================================================
-          # >>> PLUG IN YOUR EXISTING T2V EXECUTION COMMAND HERE <<<
-          #
-          # Set it via the `t2v_command` run input, the repo variable T2V_COMMAND,
-          # or replace the block below with a literal command, e.g.
-          #     python3 -m engine <your-existing-args> --prompt "$T2V_PROMPT"
-          #
-          # Variables available to your command:
-          #   T2V_PROMPT       prompt text from the workflow input
-          #   T2V_VRAM_MB      detected VRAM in MB
-          #   T2V_PROFILE      low | mid | high  (memory-based)
-          #   T2V_MODEL_DIR    put / download model weights here  -> cached to model-cache-v1
-          #   T2V_OUTPUT_DIR   write videos + checkpoints here    -> uploaded to t2v-outputs-latest
-          #   HF_HOME, TORCH_HOME already point inside T2V_MODEL_DIR, so Hugging Face /
-          #   torch downloads are cached automatically.
-          # =====================================================================
-          if [ -z "${T2V_COMMAND:-}" ]; then
-            # Default command: GPU dependency install failures now STOP the run (no silent fallback
-            # to requirements.txt only, which used to hide a missing torch/diffusers until later).
-            if [ -z "${T2V_PROMPT:-}" ]; then
-              echo "::error::No T2V command and no prompt configured. Set the prompt input, the t2v_command input or the T2V_COMMAND repo variable."
-              exit 1
-            fi
-            echo "::notice::T2V_COMMAND not set - using the built-in default command"
-            T2V_COMMAND='export DEBIAN_FRONTEND=noninteractive; S=""; [ "$(id -u)" = 0 ] || S=sudo; $S apt-get update -qq && $S apt-get install -y -qq --no-install-recommends ffmpeg xvfb espeak-ng sox blender libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev || echo "::warning::some apt packages failed"; python3 -m pip install -q -r engine/requirements.txt -r engine/requirements-gpu.txt; python3 -m engine --topic "$T2V_PROMPT" --category "$T2V_PROMPT" --language bn --scenes 7 --out "$T2V_OUTPUT_DIR"'
-          fi
-          bash -euo pipefail -c "$T2V_COMMAND"
-
-      - name: Upload NEW model weights to ${{ env.MODEL_TAG }}
+          AI3D_MAX_CLIPS: "6"    # enough 5s clips to cover a long scene, so no frame is frozen
+        run: python3 -m engine.stages video --state state
+      - name: Save new model weights
         if: always()
         run: python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
-
-      - name: Upload clips / checkpoints to ${{ env.OUTPUT_TAG }}
-        if: always()
-        run: python3 gpu_infra/release_sync.py push-outputs --tag "$OUTPUT_TAG" --src "$T2V_OUTPUT_DIR" --run-id "${{ github.run_id }}"
-
-      - name: Request node self-shutdown (success OR failure)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: state-video
+          path: state
+          retention-days: 3
+      - name: Request node self-shutdown
         if: always()
         run: touch "${GPU_SHUTDOWN_FLAG:-/tmp/gpu_shutdown_requested}"
 
-  # ------------------------------------------------------------------------
-  # JOB 3 - verify uploads (woken runners are --ephemeral and shut themselves down)
-  # ------------------------------------------------------------------------
-  finalize:
-    needs: [prepare_and_dispatch, gpu_local_t2v]
-    if: always()
+  finish:
+    name: 4. Finish and publish
+    needs: video
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - name: Verify release assets
-        if: needs.gpu_local_t2v.result == 'success'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: state-video
+          path: state
+      - name: Install
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
+          pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install -q -r engine/requirements.txt
+      - uses: ./.github/actions/gateway
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+      - name: Sound, captions, join, thumbnail
+        run: python3 -m engine.stages finish --state state
+      - name: Publish and verify
+        run: |
+          python3 gpu_infra/release_sync.py push-outputs --tag "$OUTPUT_TAG" --src state/output --run-id "${{ github.run_id }}"
           python3 gpu_infra/release_sync.py verify --tag "$OUTPUT_TAG" --run-id "${{ github.run_id }}" --min-assets 1
-          python3 gpu_infra/release_sync.py verify --tag "$MODEL_TAG" --min-assets 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: state/output
