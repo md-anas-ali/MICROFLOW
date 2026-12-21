@@ -1,0 +1,32 @@
+name: Start FreeLLMAPI gateway
+description: Start the local LLM gateway and add provider keys (needs env SECRETS_JSON)
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FREELLMAPI_URL: http://127.0.0.1:8000
+      run: |
+        set -euo pipefail
+        S=''; [ "$(id -u)" = 0 ] || S=sudo
+        if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
+          echo "installing Node.js 22"
+          curl -fsSL https://deb.nodesource.com/setup_22.x | $S -E bash -
+          $S apt-get install -y -qq nodejs
+        fi
+        node -v
+        rm -rf "$RUNNER_TEMP/freellmapi"
+        git clone --depth 1 https://github.com/tashfeenahmed/freellmapi "$RUNNER_TEMP/freellmapi"
+        cd "$RUNNER_TEMP/freellmapi"
+        npm ci --workspaces --include-workspace-root || npm install --workspaces --include-workspace-root
+        npm run build -w server
+        PORT=8000 HOST=127.0.0.1 nohup npm start -w server > "$RUNNER_TEMP/freellmapi.log" 2>&1 &
+        READY=0
+        for i in $(seq 1 60); do
+          if curl -sf http://127.0.0.1:8000/api/ping >/dev/null 2>&1; then READY=1; break; fi
+          sleep 2
+        done
+        if [ "$READY" != 1 ]; then echo "::error::FreeLLMAPI did not start"; cat "$RUNNER_TEMP/freellmapi.log"; exit 1; fi
+        cd "$GITHUB_WORKSPACE"
+        python3 scripts/auto_inject_keys.py
+        echo "FREELLMAPI_BASE_URL=http://127.0.0.1:8000/v1" >> "$GITHUB_ENV"
