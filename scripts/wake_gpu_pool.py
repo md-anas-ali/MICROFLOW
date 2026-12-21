@@ -243,13 +243,23 @@ def wake_huggingface(ctx: Ctx, token: str) -> bool:
     return True
 
 
+def _pkg_version(name: str) -> str:
+    try:
+        from importlib.metadata import version
+        return version(name)
+    except Exception:
+        return "?"
+
+
 def wake_kaggle(ctx: Ctx, acct: str) -> bool:
     """Push a private script kernel with GPU enabled; it runs the ephemeral runner and ends with it."""
     if ":" not in acct:
         raise WakeError("KAGGLE_KEYS entry must look like username:key")
     user, key = acct.split(":", 1)
+    user, key = user.strip().strip('"\''), key.strip().strip('"\'')
     pip_install("kaggle", "six", "python-slugify")
     work = Path(tempfile.mkdtemp(prefix="mf-kaggle-"))
+    creds_root = Path(tempfile.mkdtemp(prefix="mf-kaggle-home-"))   # outside the pushed folder
     b64 = lambda b: base64.b64encode(b).decode()
     (work / "kernel.py").write_text(
         "import base64, json, os, sys\n"
@@ -262,26 +272,39 @@ def wake_kaggle(ctx: Ctx, acct: str) -> bool:
         "id": f"{user}/{slug}", "title": slug, "code_file": "kernel.py", "language": "python",
         "kernel_type": "script", "is_private": "true", "enable_gpu": "true", "enable_internet": "true",
         "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": []}))
-    # Credentials in every form the Kaggle CLI has used: kaggle.json (legacy key), KAGGLE_USERNAME/KAGGLE_KEY,
-    # and KAGGLE_API_TOKEN (new "KGAT_..." tokens, which also work as the key part of username:KGAT_...)
-    home = work / "home"
-    (home / ".kaggle").mkdir(parents=True)
-    cfg = home / ".kaggle" / "kaggle.json"
-    cfg.write_text(json.dumps({"username": user, "key": key}))
-    cfg.chmod(0o600)
-    (home / ".kaggle" / "access_token").write_text(key)
-    (home / ".kaggle" / "access_token").chmod(0o600)
-    env = {**os.environ, "HOME": str(home), "KAGGLE_CONFIG_DIR": str(home / ".kaggle"),
-           "KAGGLE_USERNAME": user, "KAGGLE_KEY": key, "KAGGLE_API_TOKEN": key}
-    r = subprocess.run([sys.executable, "-c", "from kaggle.cli import main; main()", "kernels", "push",
-                        "-p", str(work), "-t", "12600"], env=env, capture_output=True, text=True, timeout=300)
+    if user.startswith("{"):
+        raise WakeError("KAGGLE_KEYS looks like the raw kaggle.json. Write it as username:key (no braces/quotes)")
+    shape = (f"user_len={len(user)} key_len={len(key)} key_kind={'KGAT-token' if key.startswith('KGAT_') else 'legacy-or-other'}"
+             f" kaggle_cli={_pkg_version('kaggle')}")
+    variants = []                                   # (label, extra env, write kaggle.json?)
+    variants.append(("legacy-key", {"KAGGLE_USERNAME": user, "KAGGLE_KEY": key}, True))
+    variants.append(("api-token", {"KAGGLE_USERNAME": user, "KAGGLE_API_TOKEN": key}, False))
+    errors = []
+    for label, extra, write_json in variants:
+        home = creds_root / label
+        (home / ".kaggle").mkdir(parents=True)
+        if write_json:
+            cfg = home / ".kaggle" / "kaggle.json"
+            cfg.write_text(json.dumps({"username": user, "key": key}))
+            cfg.chmod(0o600)
+        else:
+            tok = home / ".kaggle" / "access_token"
+            tok.write_text(key)
+            tok.chmod(0o600)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("KAGGLE_")}
+        env.update({"HOME": str(home), "KAGGLE_CONFIG_DIR": str(home / ".kaggle"), **extra})
+        r = subprocess.run([sys.executable, "-c", "from kaggle.cli import main; main()", "kernels", "push",
+                            "-p", str(work), "-t", "12600"], env=env, capture_output=True, text=True, timeout=300)
+        out = r.stdout + r.stderr
+        if r.returncode == 0 and "successfully" in out.lower():
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(creds_root, ignore_errors=True)
+            log(f"kaggle: kernel pushed for {user} (auth: {label})")
+            return True
+        errors.append(f"[{label}] " + " ".join(out.split())[:350])
     shutil.rmtree(work, ignore_errors=True)
-    out = (r.stdout + r.stderr)
-    low = out.lower()
-    if r.returncode != 0 or "error" in low or "401" in low or "unauthorized" in low or "successfully pushed" not in low:
-        raise WakeError("kaggle push failed: " + _scrub(" ".join(out.split())[:700], ctx))
-    log(f"kaggle: kernel pushed for {user}")
-    return True
+    shutil.rmtree(creds_root, ignore_errors=True)
+    raise WakeError(_scrub(f"kaggle push failed ({shape}) " + " || ".join(errors), ctx))
 
 
 def _lightning_machine(Machine):
