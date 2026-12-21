@@ -1,0 +1,72 @@
+# Isolated sidecar stack for MICROFLOW FreeLLMAPI All-in-One Brain.
+# Keeps Go server (:8080) and FreeLLMAPI gateway (:8000) 100% untouched.
+#
+# Usage:
+#   docker compose -f docker-compose.brain.yml up -d
+#   python3 -m engine.ai.creative_brain --host 127.0.0.1 --port 8090
+
+services:
+  crawl4ai:
+    image: unclecode/crawl4ai:latest
+    container_name: microflow-brain-crawl4ai
+    restart: unless-stopped
+    ports:
+      - "${CRAWL4AI_PORT:-11235}:11235"
+    environment:
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-}
+      - MAX_CONCURRENT_TASKS=4
+    shm_size: "1gb"
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - microflow-brain-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:11235/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  optillm:
+    image: ghcr.io/codelion/optillm:latest
+    container_name: microflow-brain-optillm
+    restart: unless-stopped
+    ports:
+      - "${OPTILLM_PORT:-8001}:8000"
+    environment:
+      - OPTILLM_API_KEY=${OPTILLM_API_KEY:-local}
+      - OPENAI_BASE_URL=${FREELLMAPI_UPSTREAM_URL:-http://host.docker.internal:8000/v1}
+      - OPENAI_API_KEY=${FREELLMAPI_API_KEY:-local}
+      - OPTILLM_APPROACH=${OPTILLM_APPROACH:-cot_reflection}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - microflow-brain-net
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/models', timeout=3)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  redis:
+    image: redis:7-alpine
+    container_name: microflow-brain-redis
+    restart: unless-stopped
+    ports:
+      - "${BRAIN_REDIS_PORT:-6379}:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - microflow-brain-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+networks:
+  microflow-brain-net:
+    name: microflow-brain-net
+    driver: bridge
