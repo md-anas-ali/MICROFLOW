@@ -553,6 +553,45 @@ class Finder:
         else:
             self.cooldown[c.key] = time.time() + 90
 
+
+    def ask_creative_brain(
+        self,
+        topic: str,
+        *,
+        model: str = "story-brain",
+        style: str = "zack_3d",
+        language: str = "bn",
+        n_scenes: int = 5,
+        wmin: int = 60,
+        wmax: int = 180,
+        loop: bool = False,
+        facts: list[dict] | None = None,
+        urls: list[str] | None = None,
+        timeout: int = 180,
+    ):
+        """Opt-in call to the isolated Creative Brain bridge (:8090/v1). Never alters Finder's default :8000 / Zero-Billing routes."""
+        url = config.brain_base().rstrip("/") + "/chat/completions"
+        payload = {
+            "topic": topic,
+            "style": style,
+            "language": language,
+            "n_scenes": n_scenes,
+            "wmin": wmin,
+            "wmax": wmax,
+            "loop": loop,
+            "facts": facts or [],
+            "urls": urls or [],
+        }
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            "metadata": payload,
+        }
+        d = http_json(url, method="POST", body=body, timeout=timeout, total_timeout=timeout,
+                      headers={"X-Title": "microflow-engine-finder"})
+        txt = _text_of(d["choices"][0]["message"].get("content"))
+        return parse_json_loose(txt), f"creative_brain/{model}"
+
     def report(self) -> dict:
         tiers = {}
         for h in self.history:
