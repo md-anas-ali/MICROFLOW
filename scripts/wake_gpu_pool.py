@@ -45,6 +45,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -407,6 +408,143 @@ def wake_custom(ctx: Ctx, url: str) -> bool:
     return True
 
 
+
+def _colab_oauth_token(client_id: str, client_secret: str, refresh_token: str) -> str:
+    """Exchange a Google OAuth 2.0 refresh token for a short-lived access token."""
+    body = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode()
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "microflow-gpu-wake"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.loads(r.read().decode() or "{}")
+    tok = data.get("access_token")
+    if not tok:
+        raise WakeError(f"colab oauth: missing access_token ({data.get('error', 'unknown')})")
+    return str(tok)
+
+
+def _colab_mcp_execute(access_token: str, runtime_name: str, code: str) -> dict:
+    """Run Python code on a Colab runtime via Google's official hosted MCP endpoint."""
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "execute_code",
+            "arguments": {"parent": runtime_name, "code": code},
+        },
+    }
+    req = urllib.request.Request(
+        "https://colaboratory.googleapis.com/mcp",
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": "microflow-gpu-wake",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        raw = r.read().decode("utf-8", "replace")
+    # Handle either plain JSON or SSE "data: {...}" response
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            chunk = line[5:].strip()
+            if chunk and chunk != "[DONE]":
+                return json.loads(chunk)
+    return json.loads(raw or "{}")
+
+
+def _colab_pick_spec(access_token: str, preferred_accel: str = "T4") -> dict:
+    """Pick an eligible GPU runtimeSpec key from colaboratory.googleapis.com/v1beta/runtimespecs."""
+    hdr = {"Authorization": f"Bearer {access_token}"}
+    res = _json_http("GET", "https://colaboratory.googleapis.com/v1beta/runtimespecs", hdr)
+    specs = res.get("runtimeSpecs") if isinstance(res, dict) else []
+    gpu_specs = [
+        s for s in (specs or [])
+        if isinstance(s, dict)
+        and s.get("eligible")
+        and isinstance(s.get("key"), dict)
+        and str(s["key"].get("accelerator") or "").upper() not in ("", "NONE")
+    ]
+    if not gpu_specs:
+        raise WakeError("colab: no eligible GPU runtime specs available right now")
+    want = (preferred_accel or "T4").strip().upper()
+    for s in gpu_specs:
+        if str(s["key"].get("accelerator") or "").upper() == want:
+            return s["key"]
+    return gpu_specs[0]["key"]
+
+
+def wake_colab_api(ctx: Ctx, _creds: str) -> bool:
+    """Provision a Colab GPU runtime via the official Google Colab API and launch connect_gpu_runner.py."""
+    client_id = envs("COLAB_CLIENT_ID")
+    client_secret = envs("COLAB_CLIENT_SECRET")
+    refresh_token = envs("COLAB_REFRESH_TOKEN")
+    if not (client_id and client_secret and refresh_token):
+        raise WakeError("colab api: set COLAB_CLIENT_ID, COLAB_CLIENT_SECRET, and COLAB_REFRESH_TOKEN")
+
+    access_token = _colab_oauth_token(client_id, client_secret, refresh_token)
+    hdr = {"Authorization": f"Bearer {access_token}"}
+    want_accel = envs("COLAB_ACCELERATOR") or "T4"
+    spec_key = _colab_pick_spec(access_token, want_accel)
+    runtime_id = f"microflow-gpu-{ctx.run_id}"[:63].rstrip("-")
+    log(f"colab api: creating runtime {runtime_id} (accelerator={spec_key.get('accelerator')})")
+
+    op = _json_http(
+        "POST",
+        f"https://colaboratory.googleapis.com/v1beta/runtimes?runtimeId={urllib.parse.quote(runtime_id)}",
+        hdr,
+        {"runtimeSpec": spec_key},
+    )
+    runtime_name = f"runtimes/{runtime_id}"
+    if isinstance(op, dict) and op.get("name") and not op.get("done"):
+        op_name = op["name"]
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            cur = _json_http("GET", f"https://colaboratory.googleapis.com/v1beta/{op_name}", hdr)
+            if isinstance(cur, dict) and cur.get("done"):
+                if cur.get("error"):
+                    raise WakeError(f"colab api: create failed ({cur['error']})")
+                resp = cur.get("response") or {}
+                if isinstance(resp, dict) and resp.get("name"):
+                    runtime_name = resp["name"]
+                break
+            time.sleep(5)
+        else:
+            raise WakeError("colab api: timed out waiting for runtime assignment")
+    elif isinstance(op, dict) and op.get("error"):
+        raise WakeError(f"colab api: create error ({op['error']})")
+
+    # Build self-contained bootstrap script (no PAT leaked unless already present in runner_env)
+    renv = ctx.runner_env("colab")
+    runner_code = Path(__file__).with_name('connect_gpu_runner.py').read_text('utf-8')
+    bootstrap = (
+        "import os, subprocess, sys\n"
+        f"env = os.environ.copy()\n"
+        f"env.update({json.dumps(renv)})\n"
+        f"open('/tmp/connect_gpu_runner.py', 'w').write({json.dumps(runner_code)})\n"
+        "logf = open('/tmp/microflow-runner.log', 'w')\n"
+        "p = subprocess.Popen([sys.executable, '/tmp/connect_gpu_runner.py'], "
+        "env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)\n"
+        "print('microflow colab runner pid:', p.pid)\n"
+    )
+    res = _colab_mcp_execute(access_token, runtime_name, bootstrap)
+    if isinstance(res, dict) and res.get("error"):
+        raise WakeError(f"colab mcp execute failed: {res['error']}")
+    log(f"colab api: runtime {runtime_name} launched runner bootstrap")
+    return True
+
+
 def check_colab(ctx: Ctx, _acct: str) -> bool:
     """Colab cannot be started through an API; an open notebook shows up as an online runner (already checked)."""
     n = sum(1 for r in ctx.runners() if r.get("status") == "online" and "gpu-colab" in labels_of(r))
@@ -439,6 +577,7 @@ def build_providers() -> list[Provider]:
         hf = []
     p = [
         Provider("modal", 1, split_keys(envs("MODAL_TOKENS")), wake_modal, poll_s=240),
+        Provider("colab", 1, (["oauth"] if (envs("COLAB_CLIENT_ID") and envs("COLAB_CLIENT_SECRET") and envs("COLAB_REFRESH_TOKEN")) else []), wake_colab_api, poll_s=360),
         Provider("huggingface", 1, hf, wake_huggingface, poll_s=420),
         # Kaggle queues + boots a GPU VM: 3-6 minutes is normal, 120 s always gave up too early
         Provider("kaggle", 2, split_keys(envs("KAGGLE_KEYS")), wake_kaggle, poll_s=480),
