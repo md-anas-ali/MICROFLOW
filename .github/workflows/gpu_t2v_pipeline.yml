@@ -79,10 +79,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rel_cpu" "$HOME/.cache/pip" "$RUNNER_TEMP/apt-cache"
           python3 gpu_infra/release_sync.py restore-cache --tag "$CPU_CACHE_TAG" --dest "$RUNNER_TEMP/rel_cpu" || true
           if [ -f "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" ]; then
-            tar -xf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$RUNNER_TEMP" || true
-            [ -d "$RUNNER_TEMP/cpu_stage/pip" ] && cp -a "$RUNNER_TEMP/cpu_stage/pip/." "$HOME/.cache/pip/" || true
-            [ -d "$RUNNER_TEMP/cpu_stage/apt" ] && cp -a "$RUNNER_TEMP/cpu_stage/apt/." "$RUNNER_TEMP/apt-cache/" || true
-            rm -rf "$RUNNER_TEMP/cpu_stage" "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
+            tar -xf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$HOME" .cache/pip 2>/dev/null || true
+            tar -xf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$RUNNER_TEMP" apt-cache 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
           fi
       - name: Install
         run: |
@@ -92,6 +91,7 @@ jobs:
           pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -q -r engine/requirements.txt
       - name: Save CPU packages to Release
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CPU_KEY: cpu-py312-${{ hashFiles('engine/requirements.txt') }}
@@ -101,12 +101,14 @@ jobs:
             echo "CPU Release cache already up to date ($CPU_KEY)"
             exit 0
           fi
-          rm -rf "$RUNNER_TEMP/cpu_stage" && mkdir -p "$RUNNER_TEMP/cpu_stage/pip" "$RUNNER_TEMP/cpu_stage/apt" "$RUNNER_TEMP/rel_cpu"
-          [ -d "$HOME/.cache/pip" ] && cp -a "$HOME/.cache/pip/." "$RUNNER_TEMP/cpu_stage/pip/" || true
-          [ -d "$RUNNER_TEMP/apt-cache" ] && cp -a "$RUNNER_TEMP/apt-cache/." "$RUNNER_TEMP/cpu_stage/apt/" || true
-          tar -cf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$RUNNER_TEMP" cpu_stage
+          mkdir -p "$RUNNER_TEMP/rel_cpu"
+          ARGS=()
+          [ -d "$HOME/.cache/pip" ] && ARGS+=(-C "$HOME" .cache/pip)
+          [ -d "$RUNNER_TEMP/apt-cache" ] && ARGS+=(-C "$RUNNER_TEMP" apt-cache)
+          [ "${#ARGS[@]}" -eq 0 ] && exit 0
+          tar -cf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" "${ARGS[@]}"
           python3 gpu_infra/release_sync.py push-cache --tag "$CPU_CACHE_TAG" --file "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" --cache-key "$CPU_KEY"
-          rm -rf "$RUNNER_TEMP/cpu_stage" "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
+          rm -f "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
       - uses: ./.github/actions/gateway
         env:
           SECRETS_JSON: ${{ toJSON(secrets) }}
@@ -229,13 +231,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rel_gpu" "$HOME/.cache/pip" "$HOME/.cache/uv" "$RUNNER_TEMP/apt-cache-gpu"
           python3 gpu_infra/release_sync.py restore-cache --tag "$GPU_CACHE_TAG" --dest "$RUNNER_TEMP/rel_gpu" || true
           if [ -f "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" ]; then
-            tar -xf "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" -C "$RUNNER_TEMP" || true
-            [ -d "$RUNNER_TEMP/gpu_stage/pip" ]     && cp -a "$RUNNER_TEMP/gpu_stage/pip/." "$HOME/.cache/pip/" || true
-            [ -d "$RUNNER_TEMP/gpu_stage/uv" ]      && cp -a "$RUNNER_TEMP/gpu_stage/uv/." "$HOME/.cache/uv/" || true
-            [ -d "$RUNNER_TEMP/gpu_stage/apt" ]     && cp -a "$RUNNER_TEMP/gpu_stage/apt/." "$RUNNER_TEMP/apt-cache-gpu/" || true
-            [ -d "$RUNNER_TEMP/gpu_stage/ComfyUI" ] && { rm -rf "$RUNNER_TEMP/ComfyUI"; mv "$RUNNER_TEMP/gpu_stage/ComfyUI" "$RUNNER_TEMP/ComfyUI"; } || true
-            [ -d "$RUNNER_TEMP/gpu_stage/py312" ]   && { rm -rf "$RUNNER_TEMP/py312"; mv "$RUNNER_TEMP/gpu_stage/py312" "$RUNNER_TEMP/py312"; } || true
-            rm -rf "$RUNNER_TEMP/gpu_stage" "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
+            tar -xf "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" -C "$HOME" .cache/pip .cache/uv 2>/dev/null || true
+            tar -xf "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" -C "$RUNNER_TEMP" apt-cache-gpu ComfyUI py312 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
           fi
       - name: Use Python 3.12 (Kaggle ships 3.13+, but kokoro / numpy pins need <3.13)
         run: |
@@ -264,6 +262,7 @@ jobs:
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
           python3 scripts/ci/models.py fetch
       - name: Save GPU packages, venv & ComfyUI to Release
+        continue-on-error: true
         env:
           GPU_KEY: gpu-py312-${{ hashFiles('engine/requirements.txt', 'engine/requirements-gpu.txt', 'scripts/ci/setup_comfyui.sh') }}
         run: |
@@ -272,15 +271,17 @@ jobs:
             echo "GPU Release cache already up to date ($GPU_KEY)"
             exit 0
           fi
-          rm -rf "$RUNNER_TEMP/gpu_stage" && mkdir -p "$RUNNER_TEMP/gpu_stage/pip" "$RUNNER_TEMP/gpu_stage/uv" "$RUNNER_TEMP/gpu_stage/apt" "$RUNNER_TEMP/rel_gpu"
-          [ -d "$HOME/.cache/pip" ]          && cp -a "$HOME/.cache/pip/." "$RUNNER_TEMP/gpu_stage/pip/" || true
-          [ -d "$HOME/.cache/uv" ]           && cp -a "$HOME/.cache/uv/." "$RUNNER_TEMP/gpu_stage/uv/" || true
-          [ -d "$RUNNER_TEMP/apt-cache-gpu" ] && cp -a "$RUNNER_TEMP/apt-cache-gpu/." "$RUNNER_TEMP/gpu_stage/apt/" || true
-          [ -d "$RUNNER_TEMP/ComfyUI" ]      && cp -a "$RUNNER_TEMP/ComfyUI" "$RUNNER_TEMP/gpu_stage/ComfyUI" || true
-          [ -d "$RUNNER_TEMP/py312" ]        && cp -a "$RUNNER_TEMP/py312" "$RUNNER_TEMP/gpu_stage/py312" || true
-          tar -cf "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" -C "$RUNNER_TEMP" gpu_stage
+          mkdir -p "$RUNNER_TEMP/rel_gpu"
+          ARGS=()
+          [ -d "$HOME/.cache/pip" ]           && ARGS+=(-C "$HOME" .cache/pip)
+          [ -d "$HOME/.cache/uv" ]            && ARGS+=(-C "$HOME" .cache/uv)
+          [ -d "$RUNNER_TEMP/apt-cache-gpu" ] && ARGS+=(-C "$RUNNER_TEMP" apt-cache-gpu)
+          [ -d "$RUNNER_TEMP/ComfyUI" ]       && ARGS+=(-C "$RUNNER_TEMP" ComfyUI)
+          [ -d "$RUNNER_TEMP/py312" ]         && ARGS+=(-C "$RUNNER_TEMP" py312)
+          [ "${#ARGS[@]}" -eq 0 ] && exit 0
+          tar -cf "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" "${ARGS[@]}"
           python3 gpu_infra/release_sync.py push-cache --tag "$GPU_CACHE_TAG" --file "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" --cache-key "$GPU_KEY"
-          rm -rf "$RUNNER_TEMP/gpu_stage" "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
+          rm -f "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
       - name: Generate AI video clips
         env:
           AI3D_MAX_CLIPS: "6"    # enough 5s clips to cover a long scene, so no frame is frozen
@@ -322,10 +323,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rel_cpu" "$HOME/.cache/pip" "$RUNNER_TEMP/apt-cache"
           python3 gpu_infra/release_sync.py restore-cache --tag "$CPU_CACHE_TAG" --dest "$RUNNER_TEMP/rel_cpu" || true
           if [ -f "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" ]; then
-            tar -xf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$RUNNER_TEMP" || true
-            [ -d "$RUNNER_TEMP/cpu_stage/pip" ] && cp -a "$RUNNER_TEMP/cpu_stage/pip/." "$HOME/.cache/pip/" || true
-            [ -d "$RUNNER_TEMP/cpu_stage/apt" ] && cp -a "$RUNNER_TEMP/cpu_stage/apt/." "$RUNNER_TEMP/apt-cache/" || true
-            rm -rf "$RUNNER_TEMP/cpu_stage" "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
+            tar -xf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$HOME" .cache/pip 2>/dev/null || true
+            tar -xf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$RUNNER_TEMP" apt-cache 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
           fi
       - name: Install
         run: |
@@ -335,6 +335,7 @@ jobs:
           pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -q -r engine/requirements.txt
       - name: Save CPU packages to Release
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CPU_KEY: cpu-py312-${{ hashFiles('engine/requirements.txt') }}
@@ -344,12 +345,14 @@ jobs:
             echo "CPU Release cache already up to date ($CPU_KEY)"
             exit 0
           fi
-          rm -rf "$RUNNER_TEMP/cpu_stage" && mkdir -p "$RUNNER_TEMP/cpu_stage/pip" "$RUNNER_TEMP/cpu_stage/apt" "$RUNNER_TEMP/rel_cpu"
-          [ -d "$HOME/.cache/pip" ] && cp -a "$HOME/.cache/pip/." "$RUNNER_TEMP/cpu_stage/pip/" || true
-          [ -d "$RUNNER_TEMP/apt-cache" ] && cp -a "$RUNNER_TEMP/apt-cache/." "$RUNNER_TEMP/cpu_stage/apt/" || true
-          tar -cf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" -C "$RUNNER_TEMP" cpu_stage
+          mkdir -p "$RUNNER_TEMP/rel_cpu"
+          ARGS=()
+          [ -d "$HOME/.cache/pip" ] && ARGS+=(-C "$HOME" .cache/pip)
+          [ -d "$RUNNER_TEMP/apt-cache" ] && ARGS+=(-C "$RUNNER_TEMP" apt-cache)
+          [ "${#ARGS[@]}" -eq 0 ] && exit 0
+          tar -cf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" "${ARGS[@]}"
           python3 gpu_infra/release_sync.py push-cache --tag "$CPU_CACHE_TAG" --file "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" --cache-key "$CPU_KEY"
-          rm -rf "$RUNNER_TEMP/cpu_stage" "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
+          rm -f "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
       - uses: ./.github/actions/gateway
         env:
           SECRETS_JSON: ${{ toJSON(secrets) }}
