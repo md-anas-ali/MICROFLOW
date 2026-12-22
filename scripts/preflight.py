@@ -80,9 +80,14 @@ def check_online_gpu_runners(repo, pat):
 def check_kaggle_key(raw):
     if ":" in raw and not raw.startswith("KGAT_"):
         user, key = raw.split(":", 1)
-        token = base64.b64encode(f"{user.strip()}:{key.strip()}".encode("utf-8")).decode("ascii")
-        headers = {"Authorization": f"Basic {token}"}
-        kind = "legacy"
+        user, key = user.strip(), key.strip()
+        if key.startswith("KGAT_"):
+            headers = {"Authorization": f"Bearer {key}"}
+            kind = "token"
+        else:
+            token = base64.b64encode(f"{user}:{key}".encode("utf-8")).decode("ascii")
+            headers = {"Authorization": f"Basic {token}"}
+            kind = "legacy"
     else:
         headers = {"Authorization": f"Bearer {raw.strip()}"}
         kind = "token"
