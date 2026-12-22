@@ -290,7 +290,7 @@ def wake_kaggle(ctx: Ctx, acct: str) -> bool:
     slug = "microflow-gpu-runner"
     (work / "kernel-metadata.json").write_text(json.dumps({
         "id": f"{user}/{slug}", "title": slug, "code_file": "kernel.py", "language": "python",
-        "kernel_type": "script", "is_private": "true", "enable_gpu": "true", "enable_internet": "true",
+        "kernel_type": "script", "is_private": True, "enable_gpu": True, "enable_internet": True,
         "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": []}))
     shape = (f"user_len={len(user)} key_len={len(key)} key_kind={'KGAT-token' if key.startswith('KGAT_') else 'legacy-or-other'}"
              f" kaggle_cli={_pkg_version('kaggle')}")
