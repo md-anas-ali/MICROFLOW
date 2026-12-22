@@ -340,9 +340,9 @@ class UniversalEngine:
                 )
                 self.script = _validator(raw_script)
                 self.report["stages"]["script_source"] = src
-                log(f"[brain] script ok via {src}")
+                log("brain", f"script ok via {src}")
             except Exception as e:  # noqa: BLE001 - fall back cleanly to default writer (:8000)
-                log(f"[brain] script fallback to default writer: {e}")
+                log("brain", f"script fallback to default writer: {e}")
                 self.report["limits"].append("creative brain skipped: " + str(e)[:140])
         if self.script is None:
             self.script = self.writer.write(self.o.topic, self.research, self.n, wmin, wmax, self.style, self.memory.lessons_block("script"))
