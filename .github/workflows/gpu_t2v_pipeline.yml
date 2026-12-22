@@ -175,6 +175,7 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       IMAGE_MODEL: zimage    # or "flux" for FLUX.1 schnell
+      WAN_VARIANT: ${{ vars.WAN_VARIANT }}
       T2V_MODEL_DIR: ${{ github.workspace }}/.t2v_models
       ENGINE_MODELS_DIR: ${{ github.workspace }}/.t2v_models
       HF_HOME: ${{ github.workspace }}/.t2v_models/hf
@@ -260,7 +261,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/apt-cache-gpu/partial"
           $S apt-get update -qq
           $S apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache-gpu" install -y -qq --no-install-recommends ffmpeg espeak-ng libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev
-          python3 -m pip install -q -r engine/requirements.txt -r engine/requirements-gpu.txt
+          python3 -m pip install --progress-bar off --prefer-binary --only-binary=sentencepiece -r engine/requirements.txt -r engine/requirements-gpu.txt
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
           python3 scripts/ci/models.py fetch
       - name: Generate AI video clips
