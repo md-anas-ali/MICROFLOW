@@ -274,6 +274,10 @@ def wake_kaggle(ctx: Ctx, acct: str) -> bool:
         try:
             from kaggle.api.kaggle_api_extended import KaggleApi
             owner = KaggleApi()._introspect_token(key)
+            if isinstance(owner, (tuple, list)):
+                owner = owner[0] if owner else None
+            if isinstance(owner, str):
+                owner = owner.strip() or None
             if owner is None:
                 log("::warning::kaggle: the KGAT token is INACTIVE/expired/invalid - generate a new one at kaggle.com/settings")
             elif owner != user:
