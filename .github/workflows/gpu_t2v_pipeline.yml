@@ -41,6 +41,9 @@ jobs:
           MODAL_TOKENS: ${{ secrets.MODAL_TOKENS }}
           LIGHTNING_API_KEYS: ${{ secrets.LIGHTNING_API_KEYS }}
           SATURN_API_TOKENS: ${{ secrets.SATURN_API_TOKENS }}
+          COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
+          COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
+          COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
           PAPERSPACE_API_KEYS: ${{ secrets.PAPERSPACE_API_KEYS }}
           CUSTOM_GPU_WAKE_WEBHOOKS: ${{ secrets.CUSTOM_GPU_WAKE_WEBHOOKS }}
           HF_TOKENS: ${{ secrets.HF_TOKENS }}
@@ -150,11 +153,15 @@ jobs:
           KAGGLE_KEYS: ${{ secrets.KAGGLE_KEYS }}
           LIGHTNING_API_KEYS: ${{ secrets.LIGHTNING_API_KEYS }}
           SATURN_API_TOKENS: ${{ secrets.SATURN_API_TOKENS }}
+          COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
+          COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
+          COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
           PAPERSPACE_API_KEYS: ${{ secrets.PAPERSPACE_API_KEYS }}
           CUSTOM_GPU_WAKE_WEBHOOKS: ${{ secrets.CUSTOM_GPU_WAKE_WEBHOOKS }}
           HF_SPACE_HARDWARE: ${{ vars.HF_SPACE_HARDWARE }}
           MODAL_GPU: ${{ vars.MODAL_GPU }}
           LIGHTNING_MACHINE: ${{ vars.LIGHTNING_MACHINE }}
+          COLAB_ACCELERATOR: ${{ vars.COLAB_ACCELERATOR }}
         run: python scripts/wake_gpu_pool.py
 
   video:
