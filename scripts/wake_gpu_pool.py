@@ -464,8 +464,15 @@ def _colab_mcp_execute(access_token: str, runtime_name: str, code: str) -> dict:
     return json.loads(raw or "{}")
 
 
-def _colab_pick_spec(access_token: str, preferred_accel: str = "T4") -> dict:
-    """Pick an eligible GPU runtimeSpec key from colaboratory.googleapis.com/v1beta/runtimespecs."""
+def _colab_pick_spec(access_token: str, preferred_accel: str = "") -> dict:
+    """Pick an eligible GPU runtimeSpec key without hardcoding GPU model names.
+
+    Google's /v1beta/runtimespecs API returns {variant, accelerator, shape, eligible}
+    with no VRAM/TFLOPS fields. So by default we keep every eligible accelerator
+    (including any future GPU names), rank purely by memory shape capability
+    (HIGHMEM before STANDARD), and let engine/render/hardware.py measure real VRAM
+    after boot. COLAB_ACCELERATOR remains an optional explicit user pin.
+    """
     hdr = {"Authorization": f"Bearer {access_token}"}
     res = _json_http("GET", "https://colaboratory.googleapis.com/v1beta/runtimespecs", hdr)
     specs = res.get("runtimeSpecs") if isinstance(res, dict) else []
@@ -478,11 +485,20 @@ def _colab_pick_spec(access_token: str, preferred_accel: str = "T4") -> dict:
     ]
     if not gpu_specs:
         raise WakeError("colab: no eligible GPU runtime specs available right now")
-    want = (preferred_accel or "T4").strip().upper()
-    for s in gpu_specs:
-        if str(s["key"].get("accelerator") or "").upper() == want:
-            return s["key"]
-    return gpu_specs[0]["key"]
+    want = (preferred_accel or "").strip().upper()
+    if want:
+        for s in gpu_specs:
+            if str(s["key"].get("accelerator") or "").upper() == want:
+                return s["key"]
+    def _shape_score(spec: dict) -> int:
+        shape = str(spec["key"].get("shape") or "").upper()
+        if "HIGHMEM" in shape or "HIGH_MEM" in shape:
+            return 2
+        if "STANDARD" in shape:
+            return 1
+        return 0
+    best = max(enumerate(gpu_specs), key=lambda pair: (_shape_score(pair[1]), -pair[0]))[1]
+    return best["key"]
 
 
 def wake_colab_api(ctx: Ctx, _creds: str) -> bool:
@@ -495,7 +511,7 @@ def wake_colab_api(ctx: Ctx, _creds: str) -> bool:
 
     access_token = _colab_oauth_token(client_id, client_secret, refresh_token)
     hdr = {"Authorization": f"Bearer {access_token}"}
-    want_accel = envs("COLAB_ACCELERATOR") or "T4"
+    want_accel = envs("COLAB_ACCELERATOR")
     spec_key = _colab_pick_spec(access_token, want_accel)
     runtime_id = f"microflow-gpu-{ctx.run_id}"[:63].rstrip("-")
     log(f"colab api: creating runtime {runtime_id} (accelerator={spec_key.get('accelerator')})")
