@@ -1,0 +1,15 @@
+# GPU extras for the 3D pipeline. Install torch FIRST from the CUDA index the runner needs, e.g.
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+torch>=2.4
+torchaudio>=2.4
+# Pinned to the verified mutually-compatible set so pip skips multi-minute backtracking on CI/Colab.
+diffusers==0.39.0          # Stage 2 alternative route: FluxPipeline + GGUFQuantizationConfig (ComfyUI is the primary route)
+transformers==4.57.3
+accelerate==1.12.0
+huggingface_hub>=0.26,<1.0
+gguf>=0.10
+sentencepiece
+protobuf
+qwen-tts==0.1.1            # Stage 4: Qwen3-TTS (multilingual + voice cloning)
+# Stage 5: TangoFlux (weights are NON-COMMERCIAL, see engine/audio/sfx.py) - installed from GitHub by the workflow:
+#   pip install git+https://github.com/declare-lab/TangoFlux
