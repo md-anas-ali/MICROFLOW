@@ -303,6 +303,75 @@ def cmd_verify(a):
     return 0 if len(names) >= a.min_assets else 1
 
 
+def cmd_push_cache(a):
+    """Upload a single archive file (split <1.9 GB) keyed by --cache-key, cleaning up stale chunks."""
+    src = Path(a.file)
+    if not src.is_file():
+        log(f"cache archive missing ({src}); skipping upload")
+        return 0
+    gh = Gh()
+    rel = gh.release(a.tag, create=True)
+    assets = {x["name"]: x for x in gh.assets(rel)}
+    manifest = load_manifest(gh, rel, assets)
+    cur = manifest.get("files", {}).get(src.name)
+    if cur and cur.get("cache_key") == a.cache_key and not a.force and all(n in assets for n in cur.get("parts", [])):
+        log(f"{a.tag}: cache_key '{a.cache_key}' already saved - skipping upload")
+        return 0
+    size = src.stat().st_size
+    total = max(1, math.ceil(size / CHUNK))
+    names = [asset_name(src.name, "", i, total) for i in range(total)]
+    log(f"{a.tag}: uploading {src.name} ({size / 1e6:.1f} MB, {total} chunk(s), key={a.cache_key})")
+    digest = sha256_file(src)
+    for i, n in enumerate(names):
+        off = i * CHUNK
+        gh.upload(rel, n, src, off, min(CHUNK, size - off), assets)
+    # Remove any obsolete chunk assets not referenced by the new manifest
+    keep = set(names) | {MANIFEST}
+    for old_name, old_asset in list(assets.items()):
+        if old_name not in keep:
+            try:
+                gh.delete_asset(old_asset["id"])
+                assets.pop(old_name, None)
+            except Exception as e:
+                log(f"warn: could not delete stale asset {old_name}: {e}")
+    manifest["files"] = {src.name: {"size": size, "sha256": digest, "parts": names, "cache_key": a.cache_key}}
+    save_manifest(gh, rel, assets, manifest)
+    log(f"{a.tag}: cache updated ({total} chunk(s))")
+    return 0
+
+
+def cmd_restore_cache(a):
+    """Restore the latest archive from --tag into --dest if present and SHA-256 matches."""
+    gh = Gh()
+    rel = gh.release(a.tag)
+    if not rel:
+        log(f"cache release '{a.tag}' does not exist yet (first run)")
+        return 0
+    assets = {x["name"]: x for x in gh.assets(rel)}
+    if MANIFEST not in assets:
+        log(f"{a.tag}: no manifest - nothing to restore")
+        return 0
+    manifest = load_manifest(gh, rel, assets)
+    dest = Path(a.dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for key, m in manifest.get("files", {}).items():
+        if not all(n in assets for n in m["parts"]):
+            log(f"{a.tag}: skip {key} (chunks missing)")
+            continue
+        out = dest / key
+        log(f"{a.tag}: restoring {key} ({m['size'] / 1e6:.1f} MB, key={m.get('cache_key', '?')})")
+        with open(out, "wb") as fh:
+            for n in m["parts"]:
+                gh.download(assets[n], fh)
+        if sha256_file(out) != m["sha256"]:
+            out.unlink(missing_ok=True)
+            log(f"{a.tag}: ERROR checksum mismatch for {key}; deleted")
+            continue
+        (dest / ".cache_key").write_text(str(m.get("cache_key", "")))
+        log(f"{a.tag}: restored {key} OK")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)
@@ -315,6 +384,11 @@ def main():
     o.set_defaults(fn=cmd_push_outputs)
     v = s.add_parser("verify"); v.add_argument("--tag", default="t2v-outputs-latest")
     v.add_argument("--run-id"); v.add_argument("--min-assets", type=int, default=1); v.set_defaults(fn=cmd_verify)
+    pc = s.add_parser("push-cache"); pc.add_argument("--tag", required=True)
+    pc.add_argument("--file", required=True); pc.add_argument("--cache-key", required=True)
+    pc.add_argument("--force", action="store_true"); pc.set_defaults(fn=cmd_push_cache)
+    rc = s.add_parser("restore-cache"); rc.add_argument("--tag", required=True)
+    rc.add_argument("--dest", required=True); rc.set_defaults(fn=cmd_restore_cache)
     a = p.parse_args()
     try:
         sys.exit(a.fn(a))
