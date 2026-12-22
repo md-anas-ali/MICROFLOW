@@ -12,6 +12,7 @@ import urllib.request
 KNOWN_SECRET_ENVS = (
     "GPU_RUNNER_PAT", "MODAL_TOKENS", "KAGGLE_KEYS", "LIGHTNING_API_KEYS",
     "SATURN_API_TOKENS", "PAPERSPACE_API_KEYS", "CUSTOM_GPU_WAKE_WEBHOOKS",
+    "COLAB_CLIENT_ID", "COLAB_CLIENT_SECRET", "COLAB_REFRESH_TOKEN",
     "HF_TOKENS", "HF_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY",
     "GROQ_API_KEY", "OPENROUTER_API_KEY", "CEREBRAS_API_KEY",
     "MISTRAL_API_KEY", "COHERE_API_KEY", "CLOUDFLARE_API_TOKEN",
@@ -153,6 +154,37 @@ if "HF_TOKENS" in providers:
     if hf_ok > 0:
         gpu_verified.append(f"HF_TOKENS ({hf_ok} valid)")
         gpu_ready = True
+
+# Live OAuth refresh check for Google Colab API (never boots a GPU)
+if all(k in S for k in ("COLAB_CLIENT_ID", "COLAB_CLIENT_SECRET", "COLAB_REFRESH_TOKEN")):
+    providers.append("COLAB_API")
+    try:
+        import urllib.parse as _up
+        _body = _up.urlencode({
+            "client_id": S["COLAB_CLIENT_ID"],
+            "client_secret": S["COLAB_CLIENT_SECRET"],
+            "refresh_token": S["COLAB_REFRESH_TOKEN"],
+            "grant_type": "refresh_token",
+        }).encode()
+        _req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=_body,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "microflow-preflight"},
+        )
+        with urllib.request.urlopen(_req, timeout=20) as _r:
+            _code = _r.status
+    except urllib.error.HTTPError as _e:
+        _code = _e.code
+    except Exception as _e:
+        print(f"COLAB_API: network/error ({_e})")
+        _code = 0
+    print(f"COLAB_API: HTTP {_code}")
+    if _code == 200:
+        gpu_verified.append("COLAB_API (refresh token valid)")
+        gpu_ready = True
+    elif _code in (400, 401, 403):
+        gpu_failed.append(f"COLAB_API OAuth refresh failed (HTTP {_code})")
 
 for n in ("MODAL_TOKENS", "LIGHTNING_API_KEYS", "SATURN_API_TOKENS", "PAPERSPACE_API_KEYS", "CUSTOM_GPU_WAKE_WEBHOOKS"):
     if n in S:
