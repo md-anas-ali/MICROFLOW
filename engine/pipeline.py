@@ -319,7 +319,33 @@ class UniversalEngine:
         pace = styles.STYLES[self.style].get("pacing") or {}
         dw = tuple(pace.get("wps") or ()) or (14, 28)               # words per scene: zack_3d is fast (12-17), everything else as before
         wmin, wmax = env_int("ENGINE_WORDS_MIN", self.n * dw[0]), env_int("ENGINE_WORDS_MAX", self.n * dw[1])
-        self.script = self.writer.write(self.o.topic, self.research, self.n, wmin, wmax, self.style, self.memory.lessons_block("script"))
+        self.script = None
+        if config.brain_enabled():
+            try:
+                raw_script, src = self.router.ask_creative_brain(
+                    self.o.topic,
+                    style=self.style,
+                    language=self.lang.code,
+                    n_scenes=self.n,
+                    wmin=wmin,
+                    wmax=wmax,
+                    loop=bool(styles.STYLES[self.style].get("loop")),
+                    facts=(self.research or {}).get("facts") or [],
+                )
+                hook_max = int(pace.get("hook_max") or 14)
+                _validator = validators.script_validator(
+                    self.n, wmin, wmax, self.lang,
+                    hook_max=hook_max,
+                    loop=bool(styles.STYLES[self.style].get("loop")),
+                )
+                self.script = _validator(raw_script)
+                self.report["stages"]["script_source"] = src
+                log(f"[brain] script ok via {src}")
+            except Exception as e:  # noqa: BLE001 - fall back cleanly to default writer (:8000)
+                log(f"[brain] script fallback to default writer: {e}")
+                self.report["limits"].append("creative brain skipped: " + str(e)[:140])
+        if self.script is None:
+            self.script = self.writer.write(self.o.topic, self.research, self.n, wmin, wmax, self.style, self.memory.lessons_block("script"))
         if not self.script["tags"]:
             self.script["tags"] = ["shorts", self.lang.name]
         if config.ai_browser_enabled() and truthy("ENGINE_FACTCHECK", True):
