@@ -431,37 +431,58 @@ def _colab_oauth_token(client_id: str, client_secret: str, refresh_token: str) -
     return str(tok)
 
 
-def _colab_mcp_execute(access_token: str, runtime_name: str, code: str) -> dict:
-    """Run Python code on a Colab runtime via Google's official hosted MCP endpoint."""
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "execute_code",
-            "arguments": {"parent": runtime_name, "code": code},
-        },
-    }
-    req = urllib.request.Request(
-        "https://colaboratory.googleapis.com/mcp",
-        data=json.dumps(payload).encode(),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "User-Agent": "microflow-gpu-wake",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=120) as r:
-        raw = r.read().decode("utf-8", "replace")
-    # Handle either plain JSON or SSE "data: {...}" response
+def _colab_http_json(method: str, url: str, headers: dict, body: dict | None = None, timeout: int = 60) -> tuple[object, dict]:
+    """JSON HTTP helper that includes the response error body in WakeError for debugging."""
+    data = json.dumps(body).encode() if body is not None else None
+    h = {"User-Agent": "microflow-gpu-wake", **headers, **({"Content-Type": "application/json"} if data else {})}
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            resp_hdrs = {k.lower(): v for k, v in r.headers.items()}
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", "replace")[:500]
+        except Exception:
+            pass
+        raise WakeError(f"{method} {url} -> HTTP {e.code}: {' '.join(err_body.split())}") from e
     for line in raw.splitlines():
         if line.startswith("data:"):
             chunk = line[5:].strip()
             if chunk and chunk != "[DONE]":
-                return json.loads(chunk)
-    return json.loads(raw or "{}")
+                return json.loads(chunk), resp_hdrs
+    return (json.loads(raw) if raw.strip() else {}), resp_hdrs
+
+
+def _colab_mcp_execute(access_token: str, runtime_name: str, code: str) -> dict:
+    """Run Python code on a Colab runtime via Google's official hosted MCP endpoint."""
+    url = "https://colaboratory.googleapis.com/mcp"
+    base_hdr = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json, text/event-stream",
+    }
+    # Step 1: MCP initialize (grab Mcp-Session-Id if server issues one)
+    _, init_hdrs = _colab_http_json("POST", url, base_hdr, {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "microflow-gpu-wake", "version": "1.0.0"},
+        },
+    })
+    sess_id = init_hdrs.get("mcp-session-id")
+    call_hdr = {**base_hdr, **({"Mcp-Session-Id": sess_id} if sess_id else {})}
+    # Step 2: execute_code using the exact official schema (target = "runtime", NOT "parent")
+    res, _ = _colab_http_json("POST", url, call_hdr, {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "execute_code", "arguments": {"runtime": runtime_name, "code": code}},
+    }, timeout=120)
+    return res if isinstance(res, dict) else {}
 
 
 def _colab_pick_spec(access_token: str, preferred_accel: str = "") -> dict:
@@ -474,7 +495,7 @@ def _colab_pick_spec(access_token: str, preferred_accel: str = "") -> dict:
     after boot. COLAB_ACCELERATOR remains an optional explicit user pin.
     """
     hdr = {"Authorization": f"Bearer {access_token}"}
-    res = _json_http("GET", "https://colaboratory.googleapis.com/v1beta/runtimespecs", hdr)
+    res, _ = _colab_http_json("GET", "https://colaboratory.googleapis.com/v1beta/runtimespecs", hdr)
     specs = res.get("runtimeSpecs") if isinstance(res, dict) else []
     gpu_specs = [
         s for s in (specs or [])
@@ -516,18 +537,19 @@ def wake_colab_api(ctx: Ctx, _creds: str) -> bool:
     runtime_id = f"microflow-gpu-{ctx.run_id}"[:63].rstrip("-")
     log(f"colab api: creating runtime {runtime_id} (accelerator={spec_key.get('accelerator')})")
 
-    op = _json_http(
+    op, _ = _colab_http_json(
         "POST",
         f"https://colaboratory.googleapis.com/v1beta/runtimes?runtimeId={urllib.parse.quote(runtime_id)}",
         hdr,
         {"runtimeSpec": spec_key},
     )
+    log(f"colab api: create operation received (done={bool(isinstance(op, dict) and op.get('done'))})")
     runtime_name = f"runtimes/{runtime_id}"
     if isinstance(op, dict) and op.get("name") and not op.get("done"):
         op_name = op["name"]
         deadline = time.time() + 180
         while time.time() < deadline:
-            cur = _json_http("GET", f"https://colaboratory.googleapis.com/v1beta/{op_name}", hdr)
+            cur, _ = _colab_http_json("GET", f"https://colaboratory.googleapis.com/v1beta/{op_name}", hdr)
             if isinstance(cur, dict) and cur.get("done"):
                 if cur.get("error"):
                     raise WakeError(f"colab api: create failed ({cur['error']})")
@@ -554,6 +576,7 @@ def wake_colab_api(ctx: Ctx, _creds: str) -> bool:
         "env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)\n"
         "print('microflow colab runner pid:', p.pid)\n"
     )
+    log(f"colab api: runtime ready ({runtime_name}), executing runner bootstrap via MCP ...")
     res = _colab_mcp_execute(access_token, runtime_name, bootstrap)
     if isinstance(res, dict) and res.get("error"):
         raise WakeError(f"colab mcp execute failed: {res['error']}")
