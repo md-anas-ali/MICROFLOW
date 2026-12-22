@@ -9,7 +9,7 @@ manim>=0.19
 # ---- AI browser (ENABLE_AI_BROWSER=1): `python -m playwright install --with-deps chromium` is run by the workflow --------------------------------
 playwright>=1.48
 beautifulsoup4>=4.12
-html2text>=2024.2.26
+html2text>=2025.4.15
 # ---- Stage 4 voice: Kokoro-82M (needs the system package espeak-ng) ------------------------------------------------------------------------------
 kokoro>=0.9.4
 soundfile>=0.12
