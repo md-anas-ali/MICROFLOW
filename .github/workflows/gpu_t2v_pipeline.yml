@@ -67,10 +67,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Cache pip wheels (CPU)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-cpu-pip-${{ hashFiles('engine/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-cpu-pip-
+      - name: Cache apt packages (CPU)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apt-cache
+          key: ${{ runner.os }}-cpu-apt-v1
+          restore-keys: |
+            ${{ runner.os }}-cpu-apt-
       - name: Install
         run: |
+          mkdir -p "$RUNNER_TEMP/apt-cache/partial"
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
+          sudo apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache" install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
           pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -q -r engine/requirements.txt
       - uses: ./.github/actions/gateway
@@ -185,24 +200,59 @@ jobs:
           echo "T2V_PROFILE=$PROFILE" >> "$GITHUB_ENV"
           echo "VRAM: ${MB} MB -> profile '$PROFILE'"
 
+      - name: Cache Python 3.12 venv & uv (GPU)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/py312
+            ~/.cache/uv
+          key: ${{ runner.os }}-py312-venv-${{ hashFiles('engine/requirements.txt', 'engine/requirements-gpu.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-venv-
       - name: Use Python 3.12 (Kaggle ships 3.13+, but kokoro / numpy pins need <3.13)
         run: |
           if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)'; then
-            echo "system python is $(python3 -V) - creating a Python 3.12 venv with uv"
-            python3 -m pip install -q uv || pip install -q uv
-            uv venv --seed --python 3.12 "$RUNNER_TEMP/py312"
+            if [ -x "$RUNNER_TEMP/py312/bin/python" ]; then
+              echo "Reusing cached Python 3.12 venv at $RUNNER_TEMP/py312"
+            else
+              echo "system python is $(python3 -V) - creating a Python 3.12 venv with uv"
+              python3 -m pip install -q uv || pip install -q uv
+              uv venv --seed --python 3.12 "$RUNNER_TEMP/py312"
+            fi
             echo "$RUNNER_TEMP/py312/bin" >> "$GITHUB_PATH"
             echo "VIRTUAL_ENV=$RUNNER_TEMP/py312" >> "$GITHUB_ENV"
             # sentencepiece has no usable sdist build on this image: take the prebuilt wheel so requirements-gpu.txt finds it installed
-            "$RUNNER_TEMP/py312/bin/python" -m pip install -q --only-binary=:all: sentencepiece || echo "::warning::no sentencepiece wheel"
+            "$RUNNER_TEMP/py312/bin/python" -c "import sentencepiece" 2>/dev/null || "$RUNNER_TEMP/py312/bin/python" -m pip install -q --only-binary=:all: sentencepiece || echo "::warning::no sentencepiece wheel"
           else
             echo "system python is $(python3 -V) - OK"
           fi
+      - name: Cache pip wheels (GPU)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-gpu-pip-${{ hashFiles('engine/requirements.txt', 'engine/requirements-gpu.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-gpu-pip-
+      - name: Cache ComfyUI
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ComfyUI
+          key: ${{ runner.os }}-comfyui-${{ hashFiles('scripts/ci/setup_comfyui.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-comfyui-
+      - name: Cache apt packages (GPU)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apt-cache-gpu
+          key: ${{ runner.os }}-gpu-apt-v1
+          restore-keys: |
+            ${{ runner.os }}-gpu-apt-
       - name: Install engine, ComfyUI and model weights
         run: |
           S=''; [ "$(id -u)" = 0 ] || S=sudo
+          mkdir -p "$RUNNER_TEMP/apt-cache-gpu/partial"
           $S apt-get update -qq
-          $S apt-get install -y -qq --no-install-recommends ffmpeg espeak-ng libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev
+          $S apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache-gpu" install -y -qq --no-install-recommends ffmpeg espeak-ng libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev
           python3 -m pip install -q -r engine/requirements.txt -r engine/requirements-gpu.txt
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
           python3 scripts/ci/models.py fetch
@@ -240,10 +290,25 @@ jobs:
         with:
           name: state-video
           path: state
+      - name: Cache pip wheels (CPU)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-cpu-pip-${{ hashFiles('engine/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-cpu-pip-
+      - name: Cache apt packages (CPU)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apt-cache
+          key: ${{ runner.os }}-cpu-apt-v1
+          restore-keys: |
+            ${{ runner.os }}-cpu-apt-
       - name: Install
         run: |
+          mkdir -p "$RUNNER_TEMP/apt-cache/partial"
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
+          sudo apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache" install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
           pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -q -r engine/requirements.txt
       - uses: ./.github/actions/gateway
