@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check PAT, GPU readiness and LLM keys
         env:
           GPU_RUNNER_PAT: ${{ secrets.GPU_RUNNER_PAT }}
@@ -63,19 +63,19 @@ jobs:
     outputs:
       runs_on: ${{ steps.wake.outputs.runs_on }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Cache pip wheels (CPU)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-py312-cpu-pip-${{ hashFiles('engine/requirements.txt') }}
           restore-keys: |
             ${{ runner.os }}-py312-cpu-pip-
       - name: Cache apt packages (CPU)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/apt-cache
           key: ${{ runner.os }}-cpu-apt-v1
@@ -134,7 +134,7 @@ jobs:
           if command -v docker >/dev/null 2>&1; then
             docker compose -f docker-compose.brain.yml down --remove-orphans || true
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: state-script
           path: state
@@ -173,8 +173,8 @@ jobs:
       HF_HOME: ${{ github.workspace }}/.t2v_models/hf
       TORCH_HOME: ${{ github.workspace }}/.t2v_models/torch
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: state-script
           path: state
@@ -201,7 +201,7 @@ jobs:
           echo "VRAM: ${MB} MB -> profile '$PROFILE'"
 
       - name: Cache Python 3.12 venv & uv (GPU)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ runner.temp }}/py312
@@ -227,21 +227,21 @@ jobs:
             echo "system python is $(python3 -V) - OK"
           fi
       - name: Cache pip wheels (GPU)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-gpu-pip-${{ hashFiles('engine/requirements.txt', 'engine/requirements-gpu.txt') }}
           restore-keys: |
             ${{ runner.os }}-gpu-pip-
       - name: Cache ComfyUI
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/ComfyUI
           key: ${{ runner.os }}-comfyui-${{ hashFiles('scripts/ci/setup_comfyui.sh') }}
           restore-keys: |
             ${{ runner.os }}-comfyui-
       - name: Cache apt packages (GPU)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/apt-cache-gpu
           key: ${{ runner.os }}-gpu-apt-v1
@@ -263,7 +263,7 @@ jobs:
       - name: Save new model weights
         if: always()
         run: python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: state-video
           path: state
@@ -282,23 +282,23 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: state-video
           path: state
       - name: Cache pip wheels (CPU)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-py312-cpu-pip-${{ hashFiles('engine/requirements.txt') }}
           restore-keys: |
             ${{ runner.os }}-py312-cpu-pip-
       - name: Cache apt packages (CPU)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/apt-cache
           key: ${{ runner.os }}-cpu-apt-v1
@@ -320,7 +320,7 @@ jobs:
         run: |
           python3 gpu_infra/release_sync.py push-outputs --tag "$OUTPUT_TAG" --src state/output --run-id "${{ github.run_id }}"
           python3 gpu_infra/release_sync.py verify --tag "$OUTPUT_TAG" --run-id "${{ github.run_id }}" --min-assets 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: final-video
           path: state/output
