@@ -1,0 +1,58 @@
+name: One-Time Release Model Seed (No GPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "WAN_VARIANT (5b or 5b-fp16)"
+        default: "5b"
+        required: true
+      image_model:
+        description: "IMAGE_MODEL (zimage or flux)"
+        default: "zimage"
+        required: true
+
+concurrency:
+  group: release-model-seed
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  MODEL_TAG: model-cache-v1
+
+jobs:
+  seed_releases:
+    name: Download model weights to GitHub Release (CPU only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WAN_VARIANT: ${{ inputs.variant }}
+      IMAGE_MODEL: ${{ inputs.image_model }}
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      T2V_MODEL_DIR: ${{ runner.temp }}/models
+      ENGINE_MODELS_DIR: ${{ runner.temp }}/models
+      HF_HOME: ${{ runner.temp }}/models/hf
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install huggingface_hub
+        run: python3 -m pip install -q --upgrade huggingface_hub
+      - name: Restore existing model-cache-v1 (resume safe)
+        run: |
+          mkdir -p "$T2V_MODEL_DIR"
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" || true
+      - name: Fetch selected model files & snapshots (no GPU)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/models.py fetch --snapshots kokoro,whisper_tiny
+          rm -rf "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" || true
+      - name: Push chunked models to Release (<1.9 GB parts)
+        run: |
+          set -euo pipefail
+          python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
