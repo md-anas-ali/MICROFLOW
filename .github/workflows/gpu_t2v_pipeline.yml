@@ -90,6 +90,7 @@ jobs:
           sudo apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache" install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
           pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -q -r engine/requirements.txt
+          python3 -c "import numpy, PIL, edge_tts, soundfile, huggingface_hub; print('Job 2 deps OK')"
       - name: Save CPU packages to Release
         continue-on-error: true
         env:
@@ -248,8 +249,7 @@ jobs:
             echo "$RUNNER_TEMP/py312/bin" >> "$GITHUB_PATH"
             echo "VIRTUAL_ENV=$RUNNER_TEMP/py312" >> "$GITHUB_ENV"
             # sentencepiece has no usable sdist build on this image: take the prebuilt wheel so requirements-gpu.txt finds it installed
-            "$RUNNER_TEMP/py312/bin/python" -c "import sentencepiece" 2>/dev/null || "$RUNNER_TEMP/py312/bin/python" -m pip install -q --only-binary=:all: sentencepiece || echo "::warning::no sentencepiece wheel"
-          else
+                    else
             echo "system python is $(python3 -V) - OK"
           fi
       - name: Install engine, ComfyUI and model weights
@@ -261,6 +261,8 @@ jobs:
           python3 -m pip install --progress-bar off --prefer-binary --only-binary=sentencepiece -r engine/requirements.txt -r engine/requirements-gpu.txt
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
           python3 scripts/ci/models.py fetch
+          python3 -c "import torch, transformers, diffusers, accelerate, gguf, sentencepiece; assert torch.cuda.is_available(), 'CUDA unavailable'; print('Job 3 GPU deps OK', torch.cuda.get_device_name(0))"
+          test -f "$RUNNER_TEMP/ComfyUI/main.py"
       - name: Save GPU packages, venv & ComfyUI to Release
         continue-on-error: true
         env:
@@ -334,6 +336,7 @@ jobs:
           sudo apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache" install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
           pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -q -r engine/requirements.txt
+          python3 -c "import numpy, PIL, edge_tts, soundfile, huggingface_hub; print('Job 2 deps OK')"
       - name: Save CPU packages to Release
         continue-on-error: true
         env:
