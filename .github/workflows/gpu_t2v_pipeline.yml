@@ -228,6 +228,8 @@ jobs:
           echo "VRAM: ${MB} MB -> profile '$PROFILE'"
 
       - name: Restore GPU packages, venv & ComfyUI from Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$RUNNER_TEMP/rel_gpu" "$HOME/.cache/pip" "$HOME/.cache/uv" "$RUNNER_TEMP/apt-cache-gpu"
           python3 gpu_infra/release_sync.py restore-cache --tag "$GPU_CACHE_TAG" --dest "$RUNNER_TEMP/rel_gpu" || true
@@ -264,24 +266,38 @@ jobs:
           python3 -c "import torch, transformers, diffusers, accelerate, gguf, sentencepiece; assert torch.cuda.is_available(), 'CUDA unavailable'; print('Job 3 GPU deps OK', torch.cuda.get_device_name(0))"
           test -f "$RUNNER_TEMP/ComfyUI/main.py"
       - name: Save GPU packages, venv & ComfyUI to Release
-        continue-on-error: true
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GPU_KEY: gpu-py312-${{ hashFiles('engine/requirements.txt', 'engine/requirements-gpu.txt', 'scripts/ci/setup_comfyui.sh') }}
         run: |
+          set -euo pipefail
           CUR="$(cat "$RUNNER_TEMP/rel_gpu/.cache_key" 2>/dev/null || true)"
           if [ "$CUR" = "$GPU_KEY" ]; then
             echo "GPU Release cache already up to date ($GPU_KEY)"
             exit 0
           fi
+          df -h "$RUNNER_TEMP" "$HOME"
           mkdir -p "$RUNNER_TEMP/rel_gpu"
-          ARGS=()
+          ARGS=(--warning=no-file-changed --exclude='*.sock' --exclude='*.lock' --exclude='*.tmp' --exclude='ComfyUI/.git')
           [ -d "$HOME/.cache/pip" ]           && ARGS+=(-C "$HOME" .cache/pip)
           [ -d "$HOME/.cache/uv" ]            && ARGS+=(-C "$HOME" .cache/uv)
           [ -d "$RUNNER_TEMP/apt-cache-gpu" ] && ARGS+=(--exclude='apt-cache-gpu/partial' --exclude='apt-cache-gpu/lock' -C "$RUNNER_TEMP" apt-cache-gpu)
           [ -d "$RUNNER_TEMP/ComfyUI" ]       && ARGS+=(-C "$RUNNER_TEMP" ComfyUI)
           [ -d "$RUNNER_TEMP/py312" ]         && ARGS+=(-C "$RUNNER_TEMP" py312)
-          [ "${#ARGS[@]}" -eq 0 ] && exit 0
+          if [ "${#ARGS[@]}" -le 5 ]; then
+            echo "No GPU cache directories found to archive"
+            exit 1
+          fi
+          set +e
           tar -cf "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" "${ARGS[@]}"
+          RC=$?
+          set -e
+          # tar exit code 1 means files changed/vanished during archiving (non-fatal if archive is non-empty)
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then
+            echo "tar failed with exit code $RC"
+            exit "$RC"
+          fi
+          test -s "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
           python3 gpu_infra/release_sync.py push-cache --tag "$GPU_CACHE_TAG" --file "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" --cache-key "$GPU_KEY"
           rm -f "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
       - name: Generate AI video clips
