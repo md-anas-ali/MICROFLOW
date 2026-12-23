@@ -1,0 +1,107 @@
+name: GPU Cache Warmup (Release Seed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "WAN_VARIANT for model-cache-v1 (e.g. 5b)"
+        default: "5b"
+        required: true
+
+concurrency:
+  group: gpu-cache-warmup
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  MODEL_TAG: model-cache-v1
+  GPU_CACHE_TAG: deps-cache-gpu-v1
+
+jobs:
+  warmup_gpu:
+    name: Warmup Colab GPU deps & models to Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Wake Colab GPU via wake_gpu_pool.py
+        id: wake
+        env:
+          GPU_RUNNER_PAT: ${{ secrets.GPU_RUNNER_PAT }}
+          COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
+          COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
+          COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
+          COLAB_ACCELERATOR: ${{ vars.COLAB_ACCELERATOR }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/wake_gpu_pool.py
+
+  seed_on_gpu:
+    name: Seed GPU deps & models (self-hosted)
+    needs: warmup_gpu
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 300
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WAN_VARIANT: ${{ inputs.variant }}
+      IMAGE_MODEL: zimage
+      T2V_MODEL_DIR: ${{ github.workspace }}/.t2v_models
+      ENGINE_MODELS_DIR: ${{ github.workspace }}/.t2v_models
+      HF_HOME: ${{ github.workspace }}/.t2v_models/hf
+      TORCH_HOME: ${{ github.workspace }}/.t2v_models/torch
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore existing models
+        run: |
+          mkdir -p "$T2V_MODEL_DIR"
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR"
+      - name: Install Python 3.12, GPU deps, ComfyUI & models
+        run: |
+          set -euo pipefail
+          if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)'; then
+            python3 -m pip install -q uv || pip install -q uv
+            uv venv --seed --python 3.12 "$RUNNER_TEMP/py312"
+            echo "$RUNNER_TEMP/py312/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/py312/bin:$PATH"
+            export VIRTUAL_ENV="$RUNNER_TEMP/py312"
+          fi
+          S=''; [ "$(id -u)" = 0 ] || S=sudo
+          mkdir -p "$RUNNER_TEMP/apt-cache-gpu/partial"
+          $S apt-get update -qq
+          $S apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache-gpu" install -y -qq --no-install-recommends ffmpeg espeak-ng libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev
+          python3 -m pip install --progress-bar off --prefer-binary --only-binary=sentencepiece -r engine/requirements.txt -r engine/requirements-gpu.txt
+          bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
+          python3 scripts/ci/models.py fetch
+      - name: Upload GPU deps archive to Release
+        env:
+          GPU_KEY: gpu-py312-${{ hashFiles('engine/requirements.txt', 'engine/requirements-gpu.txt', 'scripts/ci/setup_comfyui.sh') }}
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP" "$HOME"
+          mkdir -p "$RUNNER_TEMP/rel_gpu"
+          ARGS=(--warning=no-file-changed --exclude='*.sock' --exclude='*.lock' --exclude='*.tmp' --exclude='ComfyUI/.git')
+          [ -d "$HOME/.cache/pip" ]           && ARGS+=(-C "$HOME" .cache/pip)
+          [ -d "$HOME/.cache/uv" ]            && ARGS+=(-C "$HOME" .cache/uv)
+          [ -d "$RUNNER_TEMP/apt-cache-gpu" ] && ARGS+=(--exclude='apt-cache-gpu/partial' --exclude='apt-cache-gpu/lock' -C "$RUNNER_TEMP" apt-cache-gpu)
+          [ -d "$RUNNER_TEMP/ComfyUI" ]       && ARGS+=(-C "$RUNNER_TEMP" ComfyUI)
+          [ -d "$RUNNER_TEMP/py312" ]         && ARGS+=(-C "$RUNNER_TEMP" py312)
+          set +e
+          tar -cf "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" "${ARGS[@]}"
+          RC=$?
+          set -e
+          [ "$RC" -eq 0 ] || [ "$RC" -eq 1 ]
+          test -s "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
+          python3 gpu_infra/release_sync.py push-cache --tag "$GPU_CACHE_TAG" --file "$RUNNER_TEMP/rel_gpu/gpu-deps.tar" --cache-key "$GPU_KEY"
+          rm -f "$RUNNER_TEMP/rel_gpu/gpu-deps.tar"
+      - name: Upload models to Release
+        run: python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
+      - name: Request node self-shutdown
+        if: always()
+        run: touch "${GPU_SHUTDOWN_FLAG:-/tmp/gpu_shutdown_requested}"
