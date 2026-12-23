@@ -32,7 +32,8 @@ jobs:
       - name: Wake Colab GPU via wake_gpu_pool.py
         id: wake
         env:
-          GPU_RUNNER_PAT: ${{ secrets.GPU_RUNNER_PAT }}
+          GPU_RUNNER_PAT: ${{ secrets.GPU_RUNNER_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GPU_RUNNER_PAT || secrets.GITHUB_TOKEN }}
           COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
           COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
           COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
