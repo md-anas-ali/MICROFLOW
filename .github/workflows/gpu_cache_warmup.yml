@@ -38,6 +38,7 @@ jobs:
           COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
           COLAB_ACCELERATOR: ${{ vars.COLAB_ACCELERATOR }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           python3 scripts/wake_gpu_pool.py
