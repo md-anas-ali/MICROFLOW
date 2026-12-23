@@ -33,9 +33,6 @@ jobs:
       WAN_VARIANT: ${{ inputs.variant }}
       IMAGE_MODEL: ${{ inputs.image_model }}
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
-      T2V_MODEL_DIR: ${{ runner.temp }}/models
-      ENGINE_MODELS_DIR: ${{ runner.temp }}/models
-      HF_HOME: ${{ runner.temp }}/models/hf
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,15 +41,23 @@ jobs:
       - name: Install huggingface_hub
         run: python3 -m pip install -q --upgrade huggingface_hub
       - name: Restore existing model-cache-v1 (resume safe)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models
         run: |
           mkdir -p "$T2V_MODEL_DIR"
           python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" || true
       - name: Fetch selected model files & snapshots (no GPU)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models
+          ENGINE_MODELS_DIR: ${{ runner.temp }}/models
+          HF_HOME: ${{ runner.temp }}/models/hf
         run: |
           set -euo pipefail
           python3 scripts/ci/models.py fetch --snapshots kokoro,whisper_tiny
           rm -rf "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" || true
       - name: Push chunked models to Release (<1.9 GB parts)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models
         run: |
           set -euo pipefail
           python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
