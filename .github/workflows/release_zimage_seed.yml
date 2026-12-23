@@ -1,0 +1,62 @@
+name: One-Time Release ZImage & Whisper Seed (No GPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_whisper_small:
+        description: "Also fetch whisper_small (0.5 GB)"
+        default: "true"
+        required: true
+
+concurrency:
+  group: release-zimage-seed
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  MODEL_TAG: model-cache-v1
+
+jobs:
+  seed_zimage:
+    name: Download zimage weights & whisper_small to Release (CPU only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install huggingface_hub
+        run: python3 -m pip install -q --upgrade huggingface_hub
+      - name: Restore existing model-cache-v1 (resume safe)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models
+        run: |
+          mkdir -p "$T2V_MODEL_DIR"
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" || true
+      - name: Fetch zimage bundle & whisper_small (no GPU)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models
+          ENGINE_MODELS_DIR: ${{ runner.temp }}/models
+          HF_HOME: ${{ runner.temp }}/models/hf
+          INCLUDE_WHISPER_SMALL: ${{ inputs.include_whisper_small }}
+        run: |
+          set -euo pipefail
+          SNAPS="kokoro,whisper_tiny"
+          if [ "$INCLUDE_WHISPER_SMALL" = "true" ]; then
+            SNAPS="kokoro,whisper_tiny,whisper_small"
+          fi
+          python3 scripts/ci/models.py fetch --bundles zimage --snapshots "$SNAPS"
+          rm -rf "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" || true
+      - name: Push chunked zimage models to Release (<1.9 GB parts)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models
+        run: |
+          set -euo pipefail
+          python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
