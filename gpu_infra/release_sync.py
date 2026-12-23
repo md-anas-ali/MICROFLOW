@@ -109,7 +109,8 @@ class Gh:
     def upload(self, rel, name, path, offset, length, existing):
         if name in existing:
             self.delete_asset(existing[name]["id"])
-        url = f"{UPLOAD}/repos/{self.repo}/releases/{rel['id']}/assets?name={urllib.request.quote(name)}"
+        base_upload = (rel.get("upload_url") or f"{UPLOAD}/repos/{self.repo}/releases/{rel['id']}/assets").split("{", 1)[0]
+        url = f"{base_upload}?name={urllib.request.quote(name)}"
         for attempt in range(4):
             body = _Slice(path, offset, length)
             req = urllib.request.Request(url, data=body, method="POST", headers=self._h({
@@ -117,6 +118,7 @@ class Gh:
             try:
                 with urllib.request.urlopen(req, timeout=3600) as r:
                     a = json.loads(r.read().decode())
+                    body.close()
                     existing[name] = a
                     return a
             except Exception as e:
