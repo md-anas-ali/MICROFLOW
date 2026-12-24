@@ -253,57 +253,7 @@ jobs:
           python3 -m pip install -q uv
           uv pip install --system --no-cache -r engine/requirements.txt -r engine/requirements-gpu.txt
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
-          # Ensure ONLY Wan 2.1 T2V 1.3B Q4_K_M + UMT5-XXL Q4_K_M + Wan 2.1 VAE exist
-          mkdir -p "$T2V_MODEL_DIR/unet" "$T2V_MODEL_DIR/clip" "$T2V_MODEL_DIR/vae"
-          python3 - <<'PY'
-          import glob, os
-          from huggingface_hub import HfApi, hf_hub_download
-
-          api = HfApi()
-          base = os.environ["T2V_MODEL_DIR"]
-          unet_dir = os.path.join(base, "unet")
-          clip_dir = os.path.join(base, "clip")
-          vae_dir = os.path.join(base, "vae")
-
-          # Check if any Wan 1.3B GGUF already exists in unet/
-          existing_gguf = [p for p in glob.glob(os.path.join(unet_dir, "*.gguf")) if os.path.getsize(p) > 10_000_000]
-          if not existing_gguf:
-              wan_repos = [
-                  "calcuis/wan-1.3b-gguf",
-                  "samuelchristlie/Wan2.1-T2V-1.3B-GGUF",
-                  "off-grid-ai/Wan2.1-T2V-1.3B-GGUF",
-              ]
-              downloaded = False
-              for repo in wan_repos:
-                  try:
-                      files = api.list_repo_files(repo)
-                      match = next((f for f in files if f.lower().endswith(".gguf") and "q4_k_m" in f.lower()), None)
-                      if match:
-                          print(f"Found and downloading {repo}/{match}")
-                          hf_hub_download(repo_id=repo, filename=match, local_dir=unet_dir)
-                          downloaded = True
-                          break
-                  except Exception as e:
-                      print(f"Skipping {repo}: {e}")
-              if not downloaded:
-                  raise RuntimeError("Could not find Wan 2.1 T2V 1.3B Q4_K_M GGUF in any listed repo.")
-          else:
-              print("Already exists:", existing_gguf[0])
-
-          other_files = [
-              ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf", clip_dir),
-              ("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", vae_dir),
-          ]
-          for repo, filename, out_dir in other_files:
-              os.makedirs(out_dir, exist_ok=True)
-              target = os.path.join(out_dir, os.path.basename(filename))
-              if os.path.exists(target) and os.path.getsize(target) > 10_000_000:
-                  print("Already exists:", target)
-                  continue
-              print("Downloading:", repo, filename)
-              hf_hub_download(repo_id=repo, filename=filename, local_dir=out_dir)
-          print("All Wan 2.1 T2V 1.3B Q4_K_M files ready!")
-          PY
+          python3 scripts/ci/models.py fetch --bundles wan_13b_gguf --snapshots whisper_tiny --root "$T2V_MODEL_DIR"
           test -f "$RUNNER_TEMP/ComfyUI/main.py"
       - name: Generate AI video clips (Wan 2.1 T2V 1.3B Q4_K_M)
         run: |
