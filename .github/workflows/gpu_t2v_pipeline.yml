@@ -210,12 +210,17 @@ jobs:
         with:
           name: state-script
           path: state
-      - name: Restore cached models
+      - name: Restore & clean cached models
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$T2V_MODEL_DIR"
-          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" || echo "::warning::Release model restore incomplete; models.py will fetch missing weights"
+          SKIP="hf/xet/logs,hf/hub/.locks"
+          if [ "${IMAGE_MODEL:-flux}" != "zimage" ]; then
+            SKIP="$SKIP,diffusion_models/z_image_turbo_bf16.safetensors,text_encoders/qwen_3_4b_fp8_mixed.safetensors"
+          fi
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" --skip-prefix "$SKIP" || echo "::warning::Release model restore incomplete; models.py will fetch missing weights"
+          rm -rf "$T2V_MODEL_DIR/hf/xet/logs" "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" 2>/dev/null || true
       - name: Detect VRAM and choose a profile (no GPU names)
         run: |
           MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -nr | head -1 | tr -d ' ' || true)
