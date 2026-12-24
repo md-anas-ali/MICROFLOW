@@ -135,29 +135,26 @@ def plan_models(hw: dict, *, dry_run: bool = False) -> dict:
     tier, gpu = hw["tier"], hw["tier"] != "cpu"
     # Stage 1 LLM (OLLAMA_MODEL)
     llm = env("OLLAMA_MODEL") or (mc.OLLAMA_MODELS["gpu"] if gpu and not dry_run else mc.OLLAMA_MODELS["cpu"])
-    # Stage 2 keyframes (FLUX_VARIANT = fp8 | gguf | none)
-    flux = env("FLUX_VARIANT").lower() or ("fp8" if tier in ("gpu_hi", "gpu_xl") else "gguf" if gpu else "none")
-    # Stage 3 video (WAN_VARIANT = a14b-fp8 | a14b-gguf | 5b | 5b-fp16 | none)
-    wan = env("WAN_VARIANT").lower() or {"gpu_xl": "a14b-fp8", "gpu_hi": "a14b-fp8", "gpu_mid": "a14b-gguf", "gpu_lo": "5b"}.get(tier, "none")
-    if dry_run and wan != "none":
-        wan = "5b"                                       # smallest Wan checkpoint for the smoke test
+    # Stage 2 keyframes disabled (direct T2V mode)
+    flux = "none"
+    # Stage 3 video: Wan 2.1 T2V 1.3B GGUF Q4_K_M on Colab T4 (12-24 GB VRAM)
+    wan = env("WAN_VARIANT").lower() or ("1.3b_gguf" if gpu else "none")
     # Stage 4 voice
-    qwen3 = "1.7B" if tier in ("gpu_mid", "gpu_hi", "gpu_xl") else "0.6B"
+    qwen3 = "0.6B"
     # Stage 6 captions
-    whisper = env("ENGINE_WHISPER_MODEL") or ("small" if gpu else "base")
+    whisper = env("ENGINE_WHISPER_MODEL") or "tiny"
     dev = "cuda" if gpu else "cpu"
+    vae_tiling = env("T2V_LOW_VRAM", "1") in ("1", "true", "yes", "on")
     plan = {"tier": tier, "llm": llm, "flux": flux, "wan": wan, "qwen3_size": qwen3, "device": dev,
+            "geometry": {"w": 480, "h": 832, "frames": 25 if dry_run else 33, "fps": 16, "steps": 20},
+            "vae_tiling": vae_tiling, "low_vram_offload": vae_tiling,
             "whisper": {"model": whisper, "device": dev if gpu else "cpu", "compute_type": "float16" if gpu else "int8"},
-            "wan_capable": wan != "none" and flux != "none", "note": ""}
+            "wan_capable": wan != "none", "note": ""}
     if not plan["wan_capable"]:
-        plan["note"] = f"tier '{tier}': FLUX + Wan 2.2 are skipped (need a GPU with >= 6 GB VRAM); scenes use the Blender / cinematic fallback"
+        plan["note"] = f"tier '{tier}': Wan 2.1 1.3B GGUF skipped (no GPU); scenes use cinematic fallback"
     return plan
 
 
 def bundles_for(plan: dict) -> list[str]:
     """modelcatalog bundles that the plan needs on disk."""
-    out = []
-    if plan["flux"] in ("fp8", "gguf"):
-        out.append("zimage" if env("IMAGE_MODEL", "zimage").lower() != "flux" else "flux_fp8" if plan["flux"] == "fp8" else "flux_gguf")
-    out += {"a14b-fp8": ["wan_a14b_fp8"], "a14b-gguf": ["wan_a14b_gguf"], "5b": ["wan_5b"], "5b-fp16": ["wan_5b_fp16"]}.get(plan["wan"], [])
-    return out
+    return ["wan_13b_gguf"] if plan.get("wan") == "1.3b_gguf" else []
