@@ -183,14 +183,37 @@ def wana14b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, gg
 
 
 
+def _resolve_model_file(subdir: str, preferred: str, exts: tuple[str, ...]) -> str:
+    """Resolve exact filename in $T2V_MODEL_DIR/<subdir> (or models root) so ComfyUI validation matches disk."""
+    roots = [Path(p) for p in (os.environ.get("T2V_MODEL_DIR"), os.environ.get("ENGINE_MODELS_DIR")) if p]
+    roots.append(runtime.models_root())
+    for root in roots:
+        d = root / subdir
+        if not d.is_dir():
+            continue
+        exact = d / preferred
+        if exact.is_file():
+            return exact.name
+        candidates = sorted(
+            (f for f in d.iterdir() if f.is_file() and f.suffix.lower() in exts and f.stat().st_size > 1_000_000),
+            key=lambda f: (0 if "q4_k_m" in f.name.lower() else 1, f.name),
+        )
+        if candidates:
+            return candidates[0].name
+    return preferred
+
+
 def wan13b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, unet: str = "wan2.1-t2v-1.3b-q4_k_m.gguf",
                      clip: str = "umt5-xxl-encoder-Q4_K_M.gguf", vae: str = "wan_2.1_vae.safetensors",
                      steps: int = 20, fps: int = 16, prefix: str = "mf_clip", negative: str = NEG_VIDEO) -> dict:
     """Wan 2.1 T2V 1.3B GGUF Q4_K_M text -> video for free Colab T4 (16 GB VRAM)."""
+    unet_name = _resolve_model_file("unet", unet, (".gguf",))
+    clip_name = _resolve_model_file("clip", clip, (".gguf", ".safetensors"))
+    vae_name = _resolve_model_file("vae", vae, (".safetensors", ".pt"))
     return {
-        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}},
-        "2": {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": clip, "type": "wan"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet_name}},
+        "2": {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": clip_name, "type": "wan"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
         "4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 5.0}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": ["2", 0]}},
@@ -309,8 +332,17 @@ def run_graph(graph: dict, timeout: int | None = None) -> list[dict]:
     try:
         sub = http_json(base() + "/prompt", method="POST", body={"prompt": graph, "client_id": client}, timeout=30)
     except urllib.error.HTTPError as e:
-        detail = e.read(1500).decode("utf-8", "replace")
-        raise PipelineError(f"ComfyUI rejected the workflow ({e.code}): {detail[:600]}") from e
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            parsed = json.loads(raw)
+            node_errors = parsed.get("node_errors")
+            if node_errors:
+                log("comfy", f"node_errors: {json.dumps(node_errors, ensure_ascii=False)}")
+            detail = json.dumps(parsed, ensure_ascii=False)
+        except Exception:  # noqa: BLE001
+            detail = raw
+        log("comfy", f"HTTP {e.code} response body: {detail}")
+        raise PipelineError(f"ComfyUI rejected the workflow ({e.code}): {detail}") from e
     pid, deadline = sub["prompt_id"], time.time() + (timeout or env_int("COMFYUI_TIMEOUT", 1500))
     while time.time() < deadline:
         hist = http_json(f"{base()}/history/{pid}", timeout=20).get(pid)
