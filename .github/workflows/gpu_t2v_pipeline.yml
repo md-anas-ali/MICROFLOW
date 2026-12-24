@@ -254,6 +254,9 @@ jobs:
           uv pip install --system --no-cache -r engine/requirements.txt -r engine/requirements-gpu.txt
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
           python3 scripts/ci/models.py fetch --bundles wan_13b_gguf --snapshots whisper_tiny --root "$T2V_MODEL_DIR"
+          mkdir -p "$T2V_MODEL_DIR/clip" "$T2V_MODEL_DIR/text_encoders"
+          for f in "$T2V_MODEL_DIR/text_encoders/"*.gguf; do [ -e "$f" ] && ln -sf "$f" "$T2V_MODEL_DIR/clip/$(basename "$f")"; done
+          for f in "$T2V_MODEL_DIR/clip/"*.gguf; do [ -e "$f" ] && ln -sf "$f" "$T2V_MODEL_DIR/text_encoders/$(basename "$f")"; done
           test -f "$RUNNER_TEMP/ComfyUI/main.py"
       - name: Generate AI video clips (Wan 2.1 T2V 1.3B Q4_K_M)
         run: |
