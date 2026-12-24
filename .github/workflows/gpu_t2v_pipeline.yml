@@ -277,7 +277,10 @@ jobs:
           python3 -m pip cache purge || true
       - name: Generate AI video clips
         env:
-          AI3D_MAX_CLIPS: "2"    # lightest safe load on Colab T4
+          AI3D_MAX_CLIPS: "1"    # single-clip smoke test to avoid Colab T4 RAM/VRAM OOM kill
+          T2V_LOW_VRAM: "1"
+          COMFYUI_LOW_VRAM: "1"
+          MALLOC_MMAP_THRESHOLD_: "131072"
         run: |
           set -euo pipefail
           python3 -m engine.stages video --state state
