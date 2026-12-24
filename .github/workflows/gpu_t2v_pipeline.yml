@@ -227,7 +227,7 @@ jobs:
         run: |
           mkdir -p "$T2V_MODEL_DIR"
           SKIP="hf/xet/logs,hf/hub/.locks,diffusion_models/z_image_turbo_bf16.safetensors,text_encoders/qwen_3_4b_fp8_mixed.safetensors,vae/ae.safetensors,hf/hub/models--hexgrad--Kokoro-82M"
-          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" --skip-prefix "$SKIP" || echo "::warning::Release restore incomplete; downloading missing Wan 2.1 1.3B Q4_K_M files"
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" || echo "::warning::Release restore incomplete; downloading missing Wan 2.1 1.3B Q4_K_M files"
           rm -rf "$T2V_MODEL_DIR/hf/xet/logs" "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" 2>/dev/null || true
       - name: Detect VRAM and choose profile
         run: |
