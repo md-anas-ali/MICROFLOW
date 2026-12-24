@@ -16,8 +16,8 @@ on:
         description: "Language code"
         default: "bn"
       image_model:
-        description: "Image model (flux or zimage)"
-        default: "flux"
+        description: "Image model (none, flux_gguf, flux, zimage)"
+        default: "none"
 
 concurrency:
   group: gpu-t2v-${{ github.ref }}
@@ -196,10 +196,12 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      IMAGE_MODEL: ${{ inputs.image_model || vars.IMAGE_MODEL || 'flux' }}
+      IMAGE_MODEL: ${{ inputs.image_model || vars.IMAGE_MODEL || 'none' }}
       WAN_VARIANT: ${{ vars.WAN_VARIANT || '5b' }}
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      ENABLE_BLENDER: "0"
+      AI3D_MAX_CLIPS: "2"
       T2V_MODEL_DIR: ${{ github.workspace }}/.t2v_models
       ENGINE_MODELS_DIR: ${{ github.workspace }}/.t2v_models
       HF_HOME: ${{ github.workspace }}/.t2v_models/hf
@@ -217,7 +219,7 @@ jobs:
           mkdir -p "$T2V_MODEL_DIR"
           SKIP="hf/xet/logs,hf/hub/.locks"
           if [ "${IMAGE_MODEL:-flux}" != "zimage" ]; then
-            SKIP="$SKIP,diffusion_models/z_image_turbo_bf16.safetensors,text_encoders/qwen_3_4b_fp8_mixed.safetensors"
+            SKIP="$SKIP,diffusion_models/z_image_turbo_bf16.safetensors,text_encoders/qwen_3_4b_fp8_mixed.safetensors,hf/hub/models--hexgrad--Kokoro-82M/snapshots/f3ff3571791e39611d31c381e3a41a3af07b4987/samples"
           fi
           python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" --skip-prefix "$SKIP" || echo "::warning::Release model restore incomplete; models.py will fetch missing weights"
           rm -rf "$T2V_MODEL_DIR/hf/xet/logs" "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" 2>/dev/null || true
@@ -269,7 +271,13 @@ jobs:
           $S apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache-gpu" install -y -qq --no-install-recommends ffmpeg espeak-ng libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev
           python3 -m pip install --progress-bar off --prefer-binary --only-binary=sentencepiece -r engine/requirements.txt -r engine/requirements-gpu.txt
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
-          python3 scripts/ci/models.py fetch
+          BUNDLES="wan_5b"
+          if [ "${IMAGE_MODEL:-none}" = "zimage" ]; then
+            BUNDLES="wan_5b,zimage"
+          elif [ "${IMAGE_MODEL:-none}" = "flux_gguf" ]; then
+            BUNDLES="wan_5b,flux_gguf"
+          fi
+          python3 scripts/ci/models.py fetch --bundles "$BUNDLES" --snapshots kokoro,whisper_tiny
           python3 -c "import torch, transformers, diffusers, accelerate, gguf, sentencepiece; assert torch.cuda.is_available(), 'CUDA unavailable'; print('Job 3 GPU deps OK', torch.cuda.get_device_name(0))"
           test -f "$RUNNER_TEMP/ComfyUI/main.py"
       - name: Purge pip cache & keep GPU disk light
@@ -278,7 +286,7 @@ jobs:
           python3 -m pip cache purge || true
       - name: Generate AI video clips
         env:
-          AI3D_MAX_CLIPS: "3"    # low GPU load on Colab T4; avoids OOM/timeout
+          AI3D_MAX_CLIPS: "2"    # lightest safe load on Colab T4
         run: |
           set -euo pipefail
           python3 -m engine.stages video --state state
