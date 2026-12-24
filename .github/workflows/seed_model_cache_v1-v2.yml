@@ -1,0 +1,91 @@
+name: One-Time model-cache-v1 Seed (Wan 2.1 T2V 1.3B Q4_K_M Only)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: seed-model-cache-v1
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  MODEL_TAG: model-cache-v1
+
+jobs:
+  seed_wan_13b_gguf:
+    name: Seed model-cache-v1 with Wan 2.1 T2V 1.3B Q4_K_M (~5.09 GB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install huggingface_hub
+        run: python3 -m pip install -q --upgrade huggingface_hub
+      - name: Download ONLY Wan 2.1 T2V 1.3B Q4_K_M + UMT5-XXL Q4_K_M + VAE + Whisper Tiny
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models_wan13b
+        run: |
+          set -euo pipefail
+          mkdir -p "$T2V_MODEL_DIR/unet" "$T2V_MODEL_DIR/clip" "$T2V_MODEL_DIR/vae"
+          python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+          api = HfApi()
+          base = os.environ["T2V_MODEL_DIR"]
+
+          # Auto-find Wan 2.1 T2V 1.3B Q4_K_M GGUF from known repos
+          wan_repos = [
+              "calcuis/wan-1.3b-gguf",
+              "samuelchristlie/Wan2.1-T2V-1.3B-GGUF",
+              "off-grid-ai/Wan2.1-T2V-1.3B-GGUF",
+          ]
+          downloaded = False
+          for repo in wan_repos:
+              try:
+                  files = api.list_repo_files(repo)
+                  match = next((f for f in files if f.lower().endswith(".gguf") and "q4_k_m" in f.lower()), None)
+                  if match:
+                      print(f"Found and downloading {repo}/{match}")
+                      hf_hub_download(repo_id=repo, filename=match, local_dir=os.path.join(base, "unet"))
+                      downloaded = True
+                      break
+              except Exception as e:
+                  print(f"Skipping {repo}: {e}")
+          if not downloaded:
+              raise RuntimeError("Could not find Wan 2.1 T2V 1.3B Q4_K_M GGUF in any listed repo.")
+
+          # Download UMT5-XXL Q4_K_M & Wan 2.1 VAE
+          hf_hub_download(
+              repo_id="city96/umt5-xxl-encoder-gguf",
+              filename="umt5-xxl-encoder-Q4_K_M.gguf",
+              local_dir=os.path.join(base, "clip"),
+          )
+          hf_hub_download(
+              repo_id="Comfy-Org/Wan-2.1",
+              filename="split_files/vae/wan_2.1_vae.safetensors",
+              local_dir=os.path.join(base, "vae"),
+          )
+
+          # Download Whisper Tiny
+          snapshot_download(
+              repo_id="Systran/faster-whisper-tiny",
+              local_dir=os.path.join(base, "hf/hub/models--Systran--faster-whisper-tiny"),
+          )
+          PY
+          rm -rf "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" "$T2V_MODEL_DIR/hf/xet/logs" || true
+          du -sh "$T2V_MODEL_DIR" || true
+      - name: Push chunked files to model-cache-v1
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models_wan13b
+        run: |
+          set -euo pipefail
+          python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
