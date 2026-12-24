@@ -1,0 +1,49 @@
+name: One-Time Light Release Seed (No GPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to store lightweight files"
+        default: "model-cache-lite-v1"
+        required: true
+
+concurrency:
+  group: release-light-seed
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  seed_light:
+    name: Download lightweight voice & 5B GGUF weights to Release (CPU only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install huggingface_hub
+        run: python3 -m pip install -q --upgrade huggingface_hub
+      - name: Fetch lightweight files (5B GGUF + Kokoro + Whisper Tiny)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models_lite
+          ENGINE_MODELS_DIR: ${{ runner.temp }}/models_lite
+          HF_HOME: ${{ runner.temp }}/models_lite/hf
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/models.py fetch --bundles wan_5b --snapshots kokoro,whisper_tiny
+          rm -rf "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" "$T2V_MODEL_DIR/hf/xet/logs" || true
+      - name: Push chunked files to Release (<1.9 GB parts)
+        env:
+          T2V_MODEL_DIR: ${{ runner.temp }}/models_lite
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 gpu_infra/release_sync.py push-models --tag "$RELEASE_TAG" --src "$T2V_MODEL_DIR"
