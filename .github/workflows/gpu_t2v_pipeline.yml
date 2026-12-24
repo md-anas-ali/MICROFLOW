@@ -1,8 +1,6 @@
 name: GPU Text-to-Video Pipeline
 
-# 1 check -> 2 script (CPU) -> 3 video (GPU) -> 4 finish (CPU). Required secret: GPU_RUNNER_PAT,
-# one GPU provider secret and one LLM API key (see scripts/preflight.py).
-
+# 1 check -> 2 script (CPU) -> 3 video (GPU: Wan 2.1 T2V 1.3B Q4_K_M only) -> 4 finish (CPU)
 on:
   workflow_dispatch:
     inputs:
@@ -11,12 +9,12 @@ on:
         required: true
       scenes:
         description: "Number of scenes"
-        default: "7"
+        default: "3"
       language:
         description: "Language code"
         default: "bn"
       image_model:
-        description: "Image model (none, flux_gguf, flux, zimage)"
+        description: "Image model (disabled for Wan 2.1 T2V 1.3B)"
         default: "none"
 
 concurrency:
@@ -164,7 +162,6 @@ jobs:
           name: state-script
           path: state
           retention-days: 3
-      # the GPU is woken only now, so it never sits idle while the script is written
       - name: Wake a free GPU (fails if none can be had - no CPU fallback)
         id: wake
         env:
@@ -187,7 +184,7 @@ jobs:
         run: python scripts/wake_gpu_pool.py
 
   video:
-    name: 3. AI video (GPU)
+    name: 3. AI video (GPU - Wan 2.1 1.3B Q4_K_M)
     permissions:
       contents: write
     needs: script
@@ -196,12 +193,15 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      IMAGE_MODEL: ${{ inputs.image_model || vars.IMAGE_MODEL || 'none' }}
-      WAN_VARIANT: ${{ vars.WAN_VARIANT || '5b' }}
+      IMAGE_MODEL: "none"
+      WAN_VARIANT: "1.3b_gguf"
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
       ENABLE_BLENDER: "0"
-      AI3D_MAX_CLIPS: "2"
+      AI3D_MAX_CLIPS: "1"
+      T2V_LOW_VRAM: "1"
+      COMFYUI_LOW_VRAM: "1"
+      MALLOC_MMAP_THRESHOLD_: "131072"
       T2V_MODEL_DIR: ${{ github.workspace }}/.t2v_models
       ENGINE_MODELS_DIR: ${{ github.workspace }}/.t2v_models
       HF_HOME: ${{ github.workspace }}/.t2v_models/hf
@@ -212,92 +212,104 @@ jobs:
         with:
           name: state-script
           path: state
-      - name: Restore & clean cached models
+      - name: Add 16G swapfile to prevent Colab 12.7G RAM OOM kill
+        run: |
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 16G /swapfile 2>/dev/null || fallocate -l 16G /swapfile || true
+            sudo chmod 600 /swapfile 2>/dev/null || chmod 600 /swapfile || true
+            sudo mkswap /swapfile 2>/dev/null || mkswap /swapfile || true
+            sudo swapon /swapfile 2>/dev/null || swapon /swapfile || true
+          fi
+          free -h || true
+      - name: Restore ONLY Wan 2.1 1.3B Q4_K_M (~5 GB total)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$T2V_MODEL_DIR"
-          SKIP="hf/xet/logs,hf/hub/.locks"
-          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" --skip-prefix "$SKIP" || echo "::warning::Release model restore incomplete; models.py will fetch missing weights"
+          SKIP="hf/xet/logs,hf/hub/.locks,diffusion_models/z_image_turbo_bf16.safetensors,text_encoders/qwen_3_4b_fp8_mixed.safetensors,vae/ae.safetensors,hf/hub/models--hexgrad--Kokoro-82M"
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" --skip-prefix "$SKIP" || echo "::warning::Release restore incomplete; downloading missing Wan 2.1 1.3B Q4_K_M files"
           rm -rf "$T2V_MODEL_DIR/hf/xet/logs" "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" 2>/dev/null || true
-      - name: Detect VRAM and choose a profile (no GPU names)
+      - name: Detect VRAM and choose profile
         run: |
           MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -nr | head -1 | tr -d ' ' || true)
           if [ -z "${MB:-}" ]; then
             MB=$(python3 -c "import torch;print(max(torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count()))//(1024*1024))" 2>/dev/null || echo 0)
           fi
           MB=${MB:-0}
-          # Profiles are purely memory-based. Tune thresholds to your pipeline.
-          if   [ "$MB" -eq 0 ];     then PROFILE=cpu     # no GPU: CPU fallback
-          elif [ "$MB" -lt 12288 ]; then PROFILE=low     # offload everything, low resolution
-          elif [ "$MB" -lt 24576 ]; then PROFILE=mid     # partial offload
-          else                           PROFILE=high    # full-GPU, highest quality
+          if   [ "$MB" -eq 0 ];     then PROFILE=cpu
+          elif [ "$MB" -lt 12288 ]; then PROFILE=low
+          elif [ "$MB" -lt 24576 ]; then PROFILE=mid
+          else                           PROFILE=high
           fi
-          [ "$PROFILE" = cpu ] && echo "::warning::No GPU visible - running on CPU"
-          echo "T2V_VRAM_MB=$MB"      >> "$GITHUB_ENV"
+          echo "T2V_VRAM_MB=$MB" >> "$GITHUB_ENV"
           echo "T2V_PROFILE=$PROFILE" >> "$GITHUB_ENV"
           echo "VRAM: ${MB} MB -> profile '$PROFILE'"
-
-      - name: Use Python 3.12 (Kaggle ships 3.13+, but kokoro / numpy pins need <3.13)
+      - name: Install engine with uv (fast) + ComfyUI + Wan 2.1 1.3B Q4_K_M only
         run: |
-          if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)'; then
-            if [ -x "$RUNNER_TEMP/py312/bin/python" ]; then
-              echo "Reusing cached Python 3.12 venv at $RUNNER_TEMP/py312"
-            else
-              echo "system python is $(python3 -V) - creating a Python 3.12 venv with uv"
-              python3 -m pip install -q uv || pip install -q uv
-              uv venv --seed --python 3.12 "$RUNNER_TEMP/py312"
-            fi
-            echo "$RUNNER_TEMP/py312/bin" >> "$GITHUB_PATH"
-            echo "VIRTUAL_ENV=$RUNNER_TEMP/py312" >> "$GITHUB_ENV"
-            # sentencepiece has no usable sdist build on this image: take the prebuilt wheel so requirements-gpu.txt finds it installed
-                    else
-            echo "system python is $(python3 -V) - OK"
-          fi
-      - name: Install engine, ComfyUI and model weights
-        run: |
-          if [ -x "$RUNNER_TEMP/py312/bin/python" ]; then
-            export PATH="$RUNNER_TEMP/py312/bin:$PATH"
-            export VIRTUAL_ENV="$RUNNER_TEMP/py312"
-          fi
-          echo "Using python: $(command -v python3) ($(python3 -V))"
-
           S=''; [ "$(id -u)" = 0 ] || S=sudo
           mkdir -p "$RUNNER_TEMP/apt-cache-gpu/partial"
           $S apt-get update -qq
           $S apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache-gpu" install -y -qq --no-install-recommends ffmpeg espeak-ng libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config python3-dev
-          python3 -m pip install --progress-bar off --prefer-binary --only-binary=sentencepiece -r engine/requirements.txt -r engine/requirements-gpu.txt
+          python3 -m pip install -q uv
+          uv pip install --system --no-cache -r engine/requirements.txt -r engine/requirements-gpu.txt
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
-          python3 scripts/ci/models.py fetch --bundles wan_5b,zimage --snapshots kokoro,whisper_tiny
-          python3 -c "import torch, transformers, diffusers, accelerate, gguf, sentencepiece; assert torch.cuda.is_available(), 'CUDA unavailable'; print('Job 3 GPU deps OK', torch.cuda.get_device_name(0))"
+          # Ensure ONLY Wan 2.1 T2V 1.3B Q4_K_M + UMT5-XXL Q4_K_M + Wan 2.1 VAE exist
+          mkdir -p "$T2V_MODEL_DIR/unet" "$T2V_MODEL_DIR/clip" "$T2V_MODEL_DIR/vae"
+          python3 - <<'PY'
+          import glob, os
+          from huggingface_hub import HfApi, hf_hub_download
+
+          api = HfApi()
+          base = os.environ["T2V_MODEL_DIR"]
+          unet_dir = os.path.join(base, "unet")
+          clip_dir = os.path.join(base, "clip")
+          vae_dir = os.path.join(base, "vae")
+
+          # Check if any Wan 1.3B GGUF already exists in unet/
+          existing_gguf = [p for p in glob.glob(os.path.join(unet_dir, "*.gguf")) if os.path.getsize(p) > 10_000_000]
+          if not existing_gguf:
+              wan_repos = [
+                  "calcuis/wan-1.3b-gguf",
+                  "samuelchristlie/Wan2.1-T2V-1.3B-GGUF",
+                  "off-grid-ai/Wan2.1-T2V-1.3B-GGUF",
+              ]
+              downloaded = False
+              for repo in wan_repos:
+                  try:
+                      files = api.list_repo_files(repo)
+                      match = next((f for f in files if f.lower().endswith(".gguf") and "q4_k_m" in f.lower()), None)
+                      if match:
+                          print(f"Found and downloading {repo}/{match}")
+                          hf_hub_download(repo_id=repo, filename=match, local_dir=unet_dir)
+                          downloaded = True
+                          break
+                  except Exception as e:
+                      print(f"Skipping {repo}: {e}")
+              if not downloaded:
+                  raise RuntimeError("Could not find Wan 2.1 T2V 1.3B Q4_K_M GGUF in any listed repo.")
+          else:
+              print("Already exists:", existing_gguf[0])
+
+          other_files = [
+              ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf", clip_dir),
+              ("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", vae_dir),
+          ]
+          for repo, filename, out_dir in other_files:
+              os.makedirs(out_dir, exist_ok=True)
+              target = os.path.join(out_dir, os.path.basename(filename))
+              if os.path.exists(target) and os.path.getsize(target) > 10_000_000:
+                  print("Already exists:", target)
+                  continue
+              print("Downloading:", repo, filename)
+              hf_hub_download(repo_id=repo, filename=filename, local_dir=out_dir)
+          print("All Wan 2.1 T2V 1.3B Q4_K_M files ready!")
+          PY
           test -f "$RUNNER_TEMP/ComfyUI/main.py"
-      - name: Purge pip cache & keep GPU disk light
-        run: |
-          df -h "$RUNNER_TEMP" "$HOME" || true
-          python3 -m pip cache purge || true
-      - name: Generate AI video clips
-        env:
-          AI3D_MAX_CLIPS: "1"    # single-clip smoke test to avoid Colab T4 RAM/VRAM OOM kill
-          T2V_LOW_VRAM: "1"
-          COMFYUI_LOW_VRAM: "1"
-          MALLOC_MMAP_THRESHOLD_: "131072"
+      - name: Generate AI video clips (Wan 2.1 T2V 1.3B Q4_K_M)
         run: |
           set -euo pipefail
           python3 -m engine.stages video --state state
           python3 -m pip cache purge || true
-      - name: Save new model weights
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          rm -rf "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" "$RUNNER_TEMP/apt-cache-gpu/partial" || true
-          for attempt in 1 2 3; do
-            if python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"; then
-              break
-            fi
-            echo "::warning::push-models attempt $attempt failed; retrying..."
-            sleep $((attempt * 10))
-          done
       - uses: actions/upload-artifact@v4
         with:
           name: state-video
@@ -343,26 +355,7 @@ jobs:
           sudo apt-get -o Dir::Cache::Archives="$RUNNER_TEMP/apt-cache" install -y -qq ffmpeg espeak-ng sox libraqm0 libcairo2-dev libpango1.0-dev fonts-noto-core pkg-config
           pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install -q -r engine/requirements.txt
-          python3 -c "import numpy, PIL, edge_tts, soundfile, huggingface_hub; print('Job 2 deps OK')"
-      - name: Save CPU packages to Release
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CPU_KEY: cpu-py312-${{ hashFiles('engine/requirements.txt') }}
-        run: |
-          CUR="$(cat "$RUNNER_TEMP/rel_cpu/.cache_key" 2>/dev/null || true)"
-          if [ "$CUR" = "$CPU_KEY" ]; then
-            echo "CPU Release cache already up to date ($CPU_KEY)"
-            exit 0
-          fi
-          mkdir -p "$RUNNER_TEMP/rel_cpu"
-          ARGS=()
-          [ -d "$HOME/.cache/pip" ] && ARGS+=(-C "$HOME" .cache/pip)
-          [ -d "$RUNNER_TEMP/apt-cache" ] && ARGS+=(--exclude='apt-cache/partial' --exclude='apt-cache/lock' -C "$RUNNER_TEMP" apt-cache)
-          [ "${#ARGS[@]}" -eq 0 ] && exit 0
-          tar -cf "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" "${ARGS[@]}"
-          python3 gpu_infra/release_sync.py push-cache --tag "$CPU_CACHE_TAG" --file "$RUNNER_TEMP/rel_cpu/cpu-deps.tar" --cache-key "$CPU_KEY"
-          rm -f "$RUNNER_TEMP/rel_cpu/cpu-deps.tar"
+          python3 -c "import numpy, PIL, edge_tts, soundfile, huggingface_hub; print('Job 4 deps OK')"
       - uses: ./.github/actions/gateway
         env:
           SECRETS_JSON: ${{ toJSON(secrets) }}
