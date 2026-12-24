@@ -19,6 +19,8 @@ if [ ! -d "$DIR/custom_nodes/ComfyUI-GGUF" ]; then
   git clone --depth 1 https://github.com/city96/ComfyUI-GGUF "$DIR/custom_nodes/ComfyUI-GGUF"
 fi
 python3 -m pip install --progress-bar off --prefer-binary --only-binary=sentencepiece -r "$DIR/requirements.txt" -r "$DIR/custom_nodes/ComfyUI-GGUF/requirements.txt"
+test -d "$DIR/custom_nodes/ComfyUI-GGUF" || { echo "ERROR: ComfyUI-GGUF missing in custom_nodes/"; exit 1; }
+python3 -c "import gguf; print('gguf package OK:', gguf.__file__)" || python3 -m pip install --progress-bar off gguf
 mkdir -p "$MODELS"/{unet,diffusion_models,text_encoders,vae,loras,checkpoints}
 cat > "$DIR/extra_model_paths.yaml" <<YAML
 microflow:
