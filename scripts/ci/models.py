@@ -40,7 +40,7 @@ def files_for(bundles: list[str]) -> list[str]:
 def snapshots_for(plan: dict, args_snaps: str | None = None) -> list[str]:
     if args_snaps is not None:
         return [x for x in args_snaps.split(",") if x]
-    snaps = ["kokoro", f"whisper_{plan['whisper']['model']}"]
+    snaps = ["whisper_tiny"]
     return snaps
 
 
@@ -67,6 +67,28 @@ def fetch_file(key: str, root: Path) -> None:
     (root / dest).mkdir(parents=True, exist_ok=True)
     shutil.move(got, root / dest / name)
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+def fetch_wan_13b_gguf(root: Path) -> None:
+    from huggingface_hub import HfApi, hf_hub_download
+    unet_dir = root / "unet"
+    unet_dir.mkdir(parents=True, exist_ok=True)
+    if any(f.stat().st_size > 10_000_000 for f in unet_dir.glob("*.gguf")):
+        print("  have  wan2.1-t2v-1.3b-q4_k_m.gguf")
+        return
+    api = HfApi(token=os.environ.get("HF_TOKEN") or None)
+    for repo_id in mc.WAN_13B_GGUF_REPOS:
+        try:
+            files = api.list_repo_files(repo_id)
+            match = next((f for f in files if f.lower().endswith(".gguf") and "q4_k_m" in f.lower()), None)
+            if match:
+                print(f"  fetch {repo_id}/{match}")
+                hf_hub_download(repo_id=repo_id, filename=match, local_dir=str(unet_dir), token=os.environ.get("HF_TOKEN") or None)
+                return
+        except Exception as e:  # noqa: BLE001
+            print(f"  skip  {repo_id}: {e}")
+    fetch_file("wan_13b_unet_gguf", root)
 
 
 def fetch_snapshot(name: str, root: Path) -> None:
@@ -144,7 +166,10 @@ def main() -> int:
     if a.cmd == "fetch":
         print(f"fetching {len(keys)} file(s) + {len(snaps)} snapshot(s), about {gb} GB, into {root}")
         for k in keys:
-            fetch_file(k, root)
+            if k == "wan_13b_unet_gguf":
+                fetch_wan_13b_gguf(root)
+            else:
+                fetch_file(k, root)
         os.environ["HF_HOME"] = str(root / "hf")
         for s in snaps:
             fetch_snapshot(s, root)
