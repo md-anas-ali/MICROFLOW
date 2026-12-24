@@ -187,8 +187,10 @@ def _resolve_model_file(subdir: str, preferred: str, exts: tuple[str, ...]) -> s
     """Resolve exact filename in $T2V_MODEL_DIR/<subdir> (or models root) so ComfyUI validation matches disk."""
     roots = [Path(p) for p in (os.environ.get("T2V_MODEL_DIR"), os.environ.get("ENGINE_MODELS_DIR")) if p]
     roots.append(runtime.models_root())
+    subdirs = [subdir, "text_encoders"] if subdir == "clip" else [subdir]
     for root in roots:
-        d = root / subdir
+      for sub in subdirs:
+        d = root / sub
         if not d.is_dir():
             continue
         exact = d / preferred
