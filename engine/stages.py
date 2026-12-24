@@ -67,9 +67,12 @@ def video_stage(state: Path) -> None:
     d = load(state)
     e = make_engine(SimpleNamespace(**d["options"]), state)
     restore(e, d)
+    direct_t2v = os.environ.get("IMAGE_MODEL", "").lower() == "none" or os.environ.get("WAN_VARIANT", "").lower() == "1.3b_gguf"
     ready, why = e.ai3d_ready()
-    if not ready:
+    if not ready and not direct_t2v:
         raise SystemExit("the AI video model cannot run here: " + why)
+    if not ready and direct_t2v:
+        log("video", f"bypassing legacy keyframe blocker in direct T2V mode ({why})")
     durs = [e.duration(i) for i in range(e.n)]
     failed = e.studio.prerender_ai3d(list(range(e.n)), e.scene_prompts, durs, e.mplan, bool(d["options"].get("dry_run")))
     for attempt in (1, 2):                      # every scene must be an AI clip: retry the failed ones
