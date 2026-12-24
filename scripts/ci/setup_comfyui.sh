@@ -28,7 +28,7 @@ microflow:
   unet: unet
   diffusion_models: diffusion_models
   text_encoders: text_encoders
-  clip: text_encoders
+  clip: clip
   vae: vae
   loras: loras
   checkpoints: checkpoints
