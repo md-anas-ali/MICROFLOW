@@ -182,6 +182,27 @@ def wana14b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, gg
     return g
 
 
+
+def wan13b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, unet: str = "wan2.1-t2v-1.3b-q4_k_m.gguf",
+                     clip: str = "umt5-xxl-encoder-Q4_K_M.gguf", vae: str = "wan_2.1_vae.safetensors",
+                     steps: int = 20, fps: int = 16, prefix: str = "mf_clip", negative: str = NEG_VIDEO) -> dict:
+    """Wan 2.1 T2V 1.3B GGUF Q4_K_M text -> video for free Colab T4 (16 GB VRAM)."""
+    return {
+        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}},
+        "2": {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": clip, "type": "wan"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+        "4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 5.0}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": ["2", 0]}},
+        "8": {"class_type": "EmptyHunyuanLatentVideo", "inputs": {"width": w, "height": h, "length": length, "batch_size": 1}},
+        "9": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "seed": seed, "steps": steps, "cfg": 5.0, "sampler_name": "uni_pc",
+                                                    "scheduler": "simple", "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["8", 0], "denoise": 1.0}},
+        "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["3", 0]}},
+        "11": {"class_type": "CreateVideo", "inputs": {"images": ["10", 0], "fps": float(fps)}},
+        "12": {"class_type": "SaveVideo", "inputs": {"video": ["11", 0], "filename_prefix": prefix, "format": "mp4", "codec": "h264"}},
+    }
+
+
 def validate_graph(g: dict) -> list[str]:
     """Local lint: every [node, slot] link must point at an existing node. Returns problems ([] = fine)."""
     bad = []
@@ -320,10 +341,9 @@ def fetch(file: dict, out: Path) -> Path:
 
 # ================================================================== high-level calls used by visual/motion.py
 def flux_keyframe(prompt: str, seed: int, out: Path, w: int, h: int, plan: dict) -> Path:
-    if env("IMAGE_MODEL", "zimage").lower() != "flux":
-        g = zimage_graph(prompt, seed, w, h)
-    else:
-        g = flux_graph(prompt, seed, w, h, gguf=plan["flux"] == "gguf")
+    if env("IMAGE_MODEL", "none").lower() == "none":
+        raise PipelineError("IMAGE_MODEL=none: direct T2V mode (no keyframe graph)")
+    g = flux_graph(prompt, seed, w, h, gguf=plan.get("flux") == "gguf")
     if miss := missing_nodes(g):
         raise PipelineError("ComfyUI is missing nodes: " + ", ".join(miss) + " (install ComfyUI-GGUF)")
     return fetch(run_graph(g, env_int("COMFYUI_FLUX_TIMEOUT", 600))[0], out)
@@ -331,8 +351,8 @@ def flux_keyframe(prompt: str, seed: int, out: Path, w: int, h: int, plan: dict)
 
 def video_geometry(plan: dict, dry_run: bool = False) -> dict:
     """Resolution / frame count / fps per Wan variant (all portrait 9:16)."""
-    if plan["wan"].startswith("5b"):
-        return {"w": 704, "h": 1280, "fps": 24, "frames": 25 if dry_run else 121}
+    if plan.get("wan") == "1.3b_gguf":
+        return {"w": 480, "h": 832, "fps": 16, "frames": 25 if dry_run else 33}
     big = plan["tier"] in ("gpu_hi", "gpu_xl")
     return {"w": 576 if big else 480, "h": 1024 if big else 832, "fps": 16, "frames": 17 if dry_run else 81}
 
@@ -355,8 +375,8 @@ def wan_clip(image: Path, prompt: str, seed: int, out: Path, plan: dict, dry_run
 def wan_t2v_clip(prompt: str, seed: int, out: Path, plan: dict, dry_run: bool = False) -> dict:
     """One clip straight from text (no keyframe). Uses T2V-A14B on the big tiers, TI2V-5B without an image on the small ones. -> {"path", "fps", "frames"}."""
     geo = video_geometry(plan, dry_run)
-    if plan["wan"].startswith("5b"):
-        g = wan5b_graph(None, prompt, seed, geo["w"], geo["h"], geo["frames"], gguf=plan["wan"] != "5b-fp16", steps=8 if dry_run else 20, fps=geo["fps"])
+    if plan.get("wan") == "1.3b_gguf":
+        g = wan13b_t2v_graph(prompt, seed, geo["w"], geo["h"], geo["frames"], steps=12 if dry_run else 20, fps=geo["fps"])
     else:
         g = wana14b_t2v_graph(prompt, seed, geo["w"], geo["h"], geo["frames"], gguf="gguf" in plan["wan"], fps=geo["fps"])
     if miss := missing_nodes(g):
@@ -377,7 +397,15 @@ def have_models(plan: dict, root: Path | None = None) -> list[str]:
     from .. import modelcatalog as mc
     from ..render import hardware
     root = root or runtime.models_root()
-    return [mc.FILES[k][3] for b in hardware.bundles_for(plan) for k in mc.BUNDLES[b] if not (root / mc.FILES[k][2] / mc.FILES[k][3]).is_file()]
+    missing = []
+    for b in hardware.bundles_for(plan):
+        for k in mc.BUNDLES.get(b, []):
+            dest, name = mc.FILES[k][2], mc.FILES[k][3]
+            if k == "wan_13b_unet_gguf" and list((root / dest).glob("*.gguf")):
+                continue
+            if not (root / dest / name).is_file():
+                missing.append(name)
+    return missing
 
 
 __all__ = ["flux_graph", "wan5b_graph", "wana14b_graph", "wana14b_t2v_graph", "validate_graph", "ensure_server", "stop_server", "flux_keyframe", "wan_clip", "wan_t2v_clip", "last_frame", "free", "shutil"]

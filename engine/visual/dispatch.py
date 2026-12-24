@@ -79,39 +79,45 @@ class VisualStudio:
         failed: list[int] = []
         geo = comfy.video_geometry(plan, dry_run)
         clip_s = geo["frames"] / geo["fps"]
+        direct_t2v = plan.get("wan") == "1.3b_gguf" or plan.get("flux") == "none"
         missing = comfy.have_models(plan)
-        if missing:
+        if missing and not direct_t2v:
             raise PipelineError("model files missing: " + ", ".join(missing[:4]) + " (python3 scripts/ci/models.py fetch)")
         runtime.ensure_disk(runtime.models_root(), 2, "AI 3D render")
         keys: dict[int, Path] = {}
         sources: dict[int, list[str]] = {}
         comfy_up = comfy.ensure_server(self.work / "comfy", plan["tier"])
         try:
-            with runtime.stage("stage2-flux-keyframes", self.report):
-                for i in idx:
-                    key = self.work / f"key_{i}.png"
-                    try:
-                        src = flux.keyframe(prompts[i]["keyframe_prompt"], 7000 + i, key, geo["w"], geo["h"], plan)
-                        keys[i], sources[i] = key, [src]
-                        log("flux", f"scene {i + 1}: keyframe via {src}")
-                    except PipelineError as e:
-                        log("flux", f"scene {i + 1}: {str(e)[:140]}")
-                        failed.append(i)
-            comfy.free()
-            if keys and not comfy_up:
-                raise PipelineError("Wan 2.2 needs a ComfyUI server (none reachable / startable)")
+            if not direct_t2v:
+                with runtime.stage("stage2-flux-keyframes", self.report):
+                    for i in idx:
+                        key = self.work / f"key_{i}.png"
+                        try:
+                            src = flux.keyframe(prompts[i]["keyframe_prompt"], 7000 + i, key, geo["w"], geo["h"], plan)
+                            keys[i], sources[i] = key, [src]
+                            log("flux", f"scene {i + 1}: keyframe via {src}")
+                        except PipelineError as e:
+                            log("flux", f"scene {i + 1}: {str(e)[:140]}")
+                            failed.append(i)
+                comfy.free()
+            if not comfy_up:
+                raise PipelineError("Wan 2.1 T2V needs a ComfyUI server (none reachable / startable)")
             with runtime.stage("stage3-wan-clips", self.report):
-                for i in list(keys):
-                    n = max(1, min(env_int("AI3D_MAX_CLIPS", 3), math.ceil((durs[i] - 0.25) / clip_s)))
-                    clips, prev = [], keys[i]
+                targets = list(idx) if direct_t2v else list(keys)
+                for i in targets:
+                    n = max(1, min(env_int("AI3D_MAX_CLIPS", 1), math.ceil((durs[i] - 0.25) / clip_s)))
+                    clips = []
                     try:
                         for k in range(n):
                             motion_prompt = prompts[i]["motion_prompt"] + ("" if k == 0 else ", continuing the same shot")
-                            clip = comfy.wan_clip(prev, motion_prompt, 9000 + 10 * i + k, self.work / f"clip_{i}_{k}.mp4", plan, dry_run)
+                            if direct_t2v:
+                                clip = comfy.wan_t2v_clip(motion_prompt, 9000 + 10 * i + k, self.work / f"clip_{i}_{k}.mp4", plan, dry_run)
+                            else:
+                                prev = keys[i] if k == 0 else comfy.last_frame(clips[-1], self.work / f"last_{i}_{k - 1}.png")
+                                clip = comfy.wan_clip(prev, motion_prompt, 9000 + 10 * i + k, self.work / f"clip_{i}_{k}.mp4", plan, dry_run)
                             clips.append(clip["path"])
-                            if k < n - 1:
-                                prev = comfy.last_frame(clip["path"], self.work / f"last_{i}_{k}.png")
-                        self.ai3d[i] = {"clips": clips, "sources": sources[i] + [f"wan-{plan['wan']}x{n}"]}
+                        base_src = ["t2v-1.3b-gguf"] if direct_t2v else sources[i]
+                        self.ai3d[i] = {"clips": clips, "sources": base_src + [f"wan-{plan['wan']}x{n}"]}
                         log("wan", f"scene {i + 1}: {n} clip(s) of {clip_s:.1f}s rendered")
                     except PipelineError as e:
                         log("wan", f"scene {i + 1}: {str(e)[:160]}")
