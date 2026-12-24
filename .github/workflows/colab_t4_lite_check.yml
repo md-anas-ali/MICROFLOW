@@ -1,0 +1,94 @@
+name: Colab T4 Lite Video Check (One-Shot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Test video topic"
+        default: "A cute paper-cut cat walking across a glowing moonlit rooftop"
+        required: true
+      model_id:
+        description: "HuggingFace diffusers T2V model (light check)"
+        default: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+        required: true
+
+concurrency:
+  group: colab-t4-lite-check
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  wake_colab:
+    name: 1. Wake Colab T4 GPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      runs_on: ${{ steps.wake.outputs.runs_on }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Wake Colab GPU via wake_gpu_pool.py
+        id: wake
+        env:
+          GH_TOKEN: ${{ secrets.GPU_RUNNER_PAT }}
+          COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
+          COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
+          COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
+          COLAB_ACCELERATOR: ${{ vars.COLAB_ACCELERATOR }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 scripts/wake_gpu_pool.py
+
+  run_lite_video:
+    name: 2. Generate short T2V check on Colab T4
+    needs: wake_colab
+    runs-on: ${{ fromJSON(needs.wake_colab.outputs.runs_on) }}
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install minimal T2V runtime
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q --upgrade pip
+          python3 -m pip install -q diffusers transformers accelerate imageio imageio-ffmpeg safetensors
+      - name: Generate short MP4 on Colab T4
+        env:
+          PROMPT: ${{ inputs.prompt }}
+          MODEL_ID: ${{ inputs.model_id }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import os, torch
+          from diffusers import DiffusionPipeline
+          from diffusers.utils import export_to_video
+
+          model_id = os.environ["MODEL_ID"]
+          prompt = os.environ["PROMPT"]
+          dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+          print("Loading:", model_id, "device:", "cuda" if torch.cuda.is_available() else "cpu")
+          pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+          if hasattr(pipe, "enable_model_cpu_offload") and torch.cuda.is_available():
+              pipe.enable_model_cpu_offload()
+          elif torch.cuda.is_available():
+              pipe.to("cuda")
+          frames = pipe(prompt=prompt, num_frames=33, num_inference_steps=20, guidance_scale=5.0).frames[0]
+          os.makedirs("lite_out", exist_ok=True)
+          export_to_video(frames, "lite_out/demo_lite.mp4", fps=12)
+          print("Saved lite_out/demo_lite.mp4")
+          PY
+          python3 -m pip cache purge || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: colab-t4-lite-video
+          path: lite_out
+          retention-days: 3
+      - name: Request node self-shutdown
+        if: always()
+        run: touch "${GPU_SHUTDOWN_FLAG:-/tmp/gpu_shutdown_requested}"
