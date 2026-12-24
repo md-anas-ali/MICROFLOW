@@ -15,6 +15,9 @@ on:
       language:
         description: "Language code"
         default: "bn"
+      image_model:
+        description: "Image model (flux or zimage)"
+        default: "flux"
 
 concurrency:
   group: gpu-t2v-${{ github.ref }}
@@ -193,7 +196,7 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      IMAGE_MODEL: zimage    # or "flux" for FLUX.1 schnell
+      IMAGE_MODEL: ${{ inputs.image_model || vars.IMAGE_MODEL || 'flux' }}
       WAN_VARIANT: ${{ vars.WAN_VARIANT || '5b' }}
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
@@ -208,9 +211,11 @@ jobs:
           name: state-script
           path: state
       - name: Restore cached models
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$T2V_MODEL_DIR"
-          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR"
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" || echo "::warning::Release model restore incomplete; models.py will fetch missing weights"
       - name: Detect VRAM and choose a profile (no GPU names)
         run: |
           MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -nr | head -1 | tr -d ' ' || true)
@@ -274,12 +279,18 @@ jobs:
           python3 -m engine.stages video --state state
           python3 -m pip cache purge || true
       - name: Save new model weights
-        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           rm -rf "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" "$RUNNER_TEMP/apt-cache-gpu/partial" || true
-          python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"
+          for attempt in 1 2 3; do
+            if python3 gpu_infra/release_sync.py push-models --tag "$MODEL_TAG" --src "$T2V_MODEL_DIR"; then
+              break
+            fi
+            echo "::warning::push-models attempt $attempt failed; retrying..."
+            sleep $((attempt * 10))
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: state-video
