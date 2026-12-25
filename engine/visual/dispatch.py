@@ -111,7 +111,7 @@ class VisualStudio:
                         for k in range(n):
                             motion_prompt = prompts[i]["motion_prompt"] + ("" if k == 0 else ", continuing the same shot")
                             if direct_t2v:
-                                clip = comfy.wan_t2v_clip(motion_prompt, 9000 + 10 * i + k, self.work / f"clip_{i}_{k}.mp4", plan, dry_run)
+                                clip = comfy.wan_t2v_clip(comfy.t2v_prompt(prompts[i]["keyframe_prompt"], motion_prompt), 9000 + 10 * i + k, self.work / f"clip_{i}_{k}.mp4", plan, dry_run)
                             else:
                                 prev = keys[i] if k == 0 else comfy.last_frame(clips[-1], self.work / f"last_{i}_{k - 1}.png")
                                 clip = comfy.wan_clip(prev, motion_prompt, 9000 + 10 * i + k, self.work / f"clip_{i}_{k}.mp4", plan, dry_run)

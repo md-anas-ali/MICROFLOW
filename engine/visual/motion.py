@@ -92,7 +92,12 @@ def render_ai3d(clips: list[Path], i: int, dur: float, fps: int, w: int, h: int,
     (never looped: a visible loop point is worse than a 0.5 s hold); a long one is trimmed."""
     joined = join_clips(clips, work / f"ai3d_{i}.mp4")
     out_dir.mkdir(parents=True, exist_ok=True)
-    vf = f"tpad=stop_mode=clone:stop_duration={max(0.0, dur):.3f},fps={fps},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=yuvj420p"
+    smooth = os.environ.get("ENGINE_SMOOTH", "1") != "0"
+    rate = f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:vsbmc=1" if smooth else f"fps={fps}"     # 16 fps clips -> real in-between frames
+    sharp = ",unsharp=5:5:0.5:5:5:0.0" if smooth else ""
+    # interpolate BEFORE the hold, so the held frame is a plain copy
+    vf = (f"{rate},tpad=stop_mode=clone:stop_duration={max(0.0, dur):.3f},"
+          f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}{sharp},format=yuvj420p")
     r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(joined), "-vf", vf, "-t", f"{dur:.3f}", "-q:v", "3", "-start_number", "0", str(out_dir / "f_%04d.jpg")],
                        capture_output=True, text=True, timeout=600)
     n = len(list(out_dir.glob("f_*.jpg")))

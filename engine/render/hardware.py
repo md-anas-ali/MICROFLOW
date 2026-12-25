@@ -139,6 +139,8 @@ def plan_models(hw: dict, *, dry_run: bool = False) -> dict:
     flux = "none"
     # Stage 3 video: Wan 2.1 T2V 1.3B GGUF Q4_K_M on Colab T4 (12-24 GB VRAM)
     wan = env("WAN_VARIANT").lower() or ("1.3b_gguf" if gpu else "none")
+    if wan == "5b" and env("IMAGE_MODEL").lower() == "flux":           # "best" quality: keyframe first, then image-to-video
+        flux = "gguf"
     # Stage 4 voice
     qwen3 = "0.6B"
     # Stage 6 captions
@@ -146,7 +148,7 @@ def plan_models(hw: dict, *, dry_run: bool = False) -> dict:
     dev = "cuda" if gpu else "cpu"
     vae_tiling = env("T2V_LOW_VRAM", "1") in ("1", "true", "yes", "on")
     plan = {"tier": tier, "llm": llm, "flux": flux, "wan": wan, "qwen3_size": qwen3, "device": dev,
-            "geometry": {"w": 480, "h": 832, "frames": 25 if dry_run else 33, "fps": 16, "steps": 20},
+            "geometry": {"w": 480, "h": 832, "frames": 25 if dry_run else 81, "fps": 16, "steps": 20},
             "vae_tiling": vae_tiling, "low_vram_offload": vae_tiling,
             "whisper": {"model": whisper, "device": dev if gpu else "cpu", "compute_type": "float16" if gpu else "int8"},
             "wan_capable": wan != "none", "note": ""}
@@ -157,4 +159,8 @@ def plan_models(hw: dict, *, dry_run: bool = False) -> dict:
 
 def bundles_for(plan: dict) -> list[str]:
     """modelcatalog bundles that the plan needs on disk."""
-    return ["wan_13b_gguf"] if plan.get("wan") == "1.3b_gguf" else []
+    if plan.get("wan") == "1.3b_gguf":
+        return ["wan_13b_gguf"]
+    if plan.get("wan") == "5b" and plan.get("flux") == "gguf":
+        return ["flux_schnell_gguf", "wan_5b_gguf"]
+    return []

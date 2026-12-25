@@ -35,6 +35,12 @@ FILES: dict[str, tuple[str, str, str, str, float]] = {
     "wan_t2v_low_fp8": (WAN_REPACK, "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors", "diffusion_models", "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors", 14.3),
     "wan_t2v_lightning_high": (WAN_REPACK, "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", "loras", "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", 1.2),
     "wan_t2v_lightning_low": (WAN_REPACK, "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", "loras", "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", 1.2),
+    # ---- "best" quality: FLUX.1 schnell keyframe -> Wan 2.2 TI2V-5B image-to-video (both Apache-2.0)
+    "flux_schnell_q4": ("city96/FLUX.1-schnell-gguf", "flux1-schnell-Q4_K_S.gguf", "unet", "flux1-schnell-Q4_K_S.gguf", 6.8),
+    "flux_t5_fp8": ("comfyanonymous/flux_text_encoders", "t5xxl_fp8_e4m3fn.safetensors", "text_encoders", "t5xxl_fp8_e4m3fn.safetensors", 4.9),
+    "flux_clip_l": ("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "text_encoders", "clip_l.safetensors", 0.25),
+    "flux_ae": ("Comfy-Org/Lumina_Image_2.0_Repackaged", "split_files/vae/ae.safetensors", "vae", "ae.safetensors", 0.34),
+    "wan_5b_gguf_q4": (QS_5B, "Wan2.2-TI2V-5B-Q4_K_M.gguf", "unet", "Wan2.2-TI2V-5B-Q4_K_M.gguf", 3.4),
     # ---- Wan 2.1 T2V 1.3B GGUF Q4_K_M (free Colab T4 16GB VRAM)
     "wan_13b_unet_gguf": ("samuelchristlie/Wan2.1-T2V-1.3B-GGUF", "Wan2.1-T2V-1.3B-Q4_K_M.gguf", "unet", "Wan2.1-T2V-1.3B-Q4_K_M.gguf", 1.0),
     "wan_13b_umt5_gguf": ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors", 6.7),
@@ -55,6 +61,8 @@ def is_wan_13b_t2v(name: str) -> bool:
 
 # bundles = what one pipeline stage needs on disk
 BUNDLES: dict[str, list[str]] = {
+    "flux_schnell_gguf": ["flux_schnell_q4", "flux_t5_fp8", "flux_clip_l", "flux_ae"],
+    "wan_5b_gguf": ["wan_5b_gguf_q4", "wan_umt5_fp8", "wan_vae_22"],
     "wan_13b_gguf": ["wan_13b_unet_gguf", "wan_13b_umt5_gguf", "wan_13b_vae"],
 }
 

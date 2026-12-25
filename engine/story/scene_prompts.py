@@ -10,7 +10,7 @@ from ..audio import sfx
 
 CAMERA = ("slow dolly in", "slow dolly out", "orbit left", "orbit right", "push-in with rack focus", "tilt up", "macro zoom into the detail")
 LOOK = {
-    "zack_3d": "dark studio, translucent X-ray shell with glowing edges, anatomical cross-section, cut-away interior, rim light, Pixar-quality 3D render, subsurface scattering, macro detail",
+    "zack_3d": "dark studio, translucent X-ray shell with glowing edges, cut-away interior, rim light, Pixar-quality 3D render, macro detail",
     "tech": "dark studio, exploded view of glossy machined parts, glowing accents, Pixar-quality 3D render",
     "nature": "photoreal daylight, rich colour, shallow depth of field, 3D animated film look",
     "data": "clean 3D infographic stage, glossy bars and rings, soft gradient backdrop, 3D render",
@@ -26,10 +26,10 @@ def prompt(topic: str, script: dict, style: str, durations: list[float], clip_s:
     user = f"""Topic: "{topic}". Look: {LOOK.get(style, LOOK['zack_3d'])}.
 For EACH of the {len(scenes)} scenes write the prompts for an image model (FLUX.1) and an image-to-video model (Wan 2.2, clips of about {clip_s:.0f} s):
 {brief}
-Return JSON: {{"scenes": [{{"n": 1, "keyframe_prompt": "ENGLISH, concrete: subject, 3D Pixar-style render or cut-away / X-ray anatomy, light, lens, vertical 9:16, NO text, NO logos, no real people",
+Return JSON: {{"scenes": [{{"n": 1, "keyframe_prompt": "ENGLISH, concrete: subject, 3D Pixar-style render or cut-away / X-ray view, light, lens, vertical 9:16, NO text, NO logos, no real people",
  "motion_prompt": "ENGLISH, one sentence: what moves + ONE camera move (e.g. {CAMERA[0]})",
  "sfx": [{{"cue": "one of {'|'.join(SFX_NAMES)}", "at": 0.4, "description": "6-12 words, the sound to synthesise"}}]}}]}}
-Rules: exactly {len(scenes)} entries in order; max 3 sfx per scene, `at` in seconds inside the scene; the keyframe must show the START of the motion; keep the same subject and colour palette across scenes."""
+Rules: exactly {len(scenes)} entries in order; max 3 sfx per scene, `at` in seconds inside the scene; the keyframe must show the START of the motion; keep the same subject and colour palette across scenes. Every keyframe_prompt names the real object from the topic (e.g. "metro train driver cab"), never just "the pedal" or "the core". Do not show a human body, organs or anatomy unless the topic is about the body."""
     return system, user
 
 

@@ -77,6 +77,8 @@ def script_validator(n: int, wmin: int, wmax: int, lang: Language, hook_max: int
             t = str(s.get("narration", "")).strip()
             if not t or not lang.matches(t):
                 raise ValueError(f"scene {i + 1}: narration missing or not written in {lang.name}")
+            if not t.rstrip("\"'”’)»").endswith(("।", "?", "!", ".", "…", "؟", "۔", "。", "？", "！")):
+                raise ValueError(f"scene {i + 1}: the narration stops mid-sentence; finish the sentence and end it with punctuation")
             if re.search(r"\d", t):
                 raise ValueError(f"scene {i + 1}: digits in spoken text (write numbers as {lang.name} words)")
             s["narration"], s["show"] = t, str(s.get("show") or "")[:400]
