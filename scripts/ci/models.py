@@ -74,14 +74,19 @@ def fetch_wan_13b_gguf(root: Path) -> None:
     from huggingface_hub import HfApi, hf_hub_download
     unet_dir = root / "unet"
     unet_dir.mkdir(parents=True, exist_ok=True)
-    if any(f.stat().st_size > 10_000_000 for f in unet_dir.glob("*.gguf")):
-        print("  have  wan2.1-t2v-1.3b-q4_k_m.gguf")
+    for f in unet_dir.glob("*.gguf"):
+        if not mc.is_wan_13b_t2v(f.name):
+            print(f"  remove wrong file from unet/: {f.name}")     # e.g. the umt5 text encoder fetched by an older version
+            f.unlink()
+    have = next((f for f in unet_dir.glob("*.gguf") if f.stat().st_size > 10_000_000), None)
+    if have:
+        print(f"  have  {have.name}")
         return
     api = HfApi(token=os.environ.get("HF_TOKEN") or None)
     for repo_id in mc.WAN_13B_GGUF_REPOS:
         try:
             files = api.list_repo_files(repo_id)
-            match = next((f for f in files if f.lower().endswith(".gguf") and "q4_k_m" in f.lower()), None)
+            match = next((f for f in files if mc.is_wan_13b_t2v(f)), None)
             if match:
                 print(f"  fetch {repo_id}/{match}")
                 hf_hub_download(repo_id=repo_id, filename=match, local_dir=str(unet_dir), token=os.environ.get("HF_TOKEN") or None)
