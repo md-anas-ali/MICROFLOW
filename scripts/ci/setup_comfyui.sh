@@ -17,6 +17,8 @@ if [ ! -f "$DIR/main.py" ]; then
 fi
 if [ ! -d "$DIR/custom_nodes/ComfyUI-GGUF" ]; then
   git clone --depth 1 https://github.com/city96/ComfyUI-GGUF "$DIR/custom_nodes/ComfyUI-GGUF"
+else
+  git -C "$DIR/custom_nodes/ComfyUI-GGUF" pull --ff-only 2>/dev/null || true
 fi
 python3 -m pip install --progress-bar off --prefer-binary --only-binary=sentencepiece -r "$DIR/requirements.txt" -r "$DIR/custom_nodes/ComfyUI-GGUF/requirements.txt"
 test -d "$DIR/custom_nodes/ComfyUI-GGUF" || { echo "ERROR: ComfyUI-GGUF missing in custom_nodes/"; exit 1; }
