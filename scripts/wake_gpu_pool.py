@@ -455,7 +455,7 @@ def _colab_http_json(method: str, url: str, headers: dict, body: dict | None = N
     return (json.loads(raw) if raw.strip() else {}), resp_hdrs
 
 
-def _colab_mcp_execute(access_token: str, runtime_name: str, code: str) -> dict:
+def _colab_mcp_execute(access_token: str, runtime_name: str, code: str, timeout: int = 120) -> dict:
     """Run Python code on a Colab runtime via Google's official hosted MCP endpoint."""
     url = "https://colaboratory.googleapis.com/mcp"
     base_hdr = {
@@ -481,7 +481,7 @@ def _colab_mcp_execute(access_token: str, runtime_name: str, code: str) -> dict:
         "id": 2,
         "method": "tools/call",
         "params": {"name": "execute_code", "arguments": {"runtime": runtime_name, "code": code}},
-    }, timeout=120)
+    }, timeout=timeout)
     return res if isinstance(res, dict) else {}
 
 
