@@ -37,7 +37,7 @@ FILES: dict[str, tuple[str, str, str, str, float]] = {
     "wan_t2v_lightning_low": (WAN_REPACK, "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", "loras", "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", 1.2),
     # ---- Wan 2.1 T2V 1.3B GGUF Q4_K_M (free Colab T4 16GB VRAM)
     "wan_13b_unet_gguf": ("calcuis/wan-1.3b-gguf", "wan2.1-t2v-1.3b-q4_k_m.gguf", "unet", "wan2.1-t2v-1.3b-q4_k_m.gguf", 1.1),
-    "wan_13b_umt5_gguf": ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf", "clip", "umt5-xxl-encoder-Q4_K_M.gguf", 3.2),
+    "wan_13b_umt5_gguf": ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors", 6.7),
     "wan_13b_vae": ("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", "vae", "wan_2.1_vae.safetensors", 0.25),
 }
 
