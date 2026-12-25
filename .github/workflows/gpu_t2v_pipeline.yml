@@ -256,8 +256,24 @@ jobs:
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
           python3 scripts/ci/models.py fetch --bundles wan_13b_gguf --snapshots whisper_tiny --root "$T2V_MODEL_DIR"
           mkdir -p "$T2V_MODEL_DIR/clip" "$T2V_MODEL_DIR/text_encoders"
-          for f in "$T2V_MODEL_DIR/text_encoders/"*.gguf; do [ -e "$f" ] && ln -sf "$f" "$T2V_MODEL_DIR/clip/$(basename "$f")"; done
-          for f in "$T2V_MODEL_DIR/clip/"*.gguf; do [ -e "$f" ] && ln -sf "$f" "$T2V_MODEL_DIR/text_encoders/$(basename "$f")"; done
+          python3 - <<'PY'
+import os
+from huggingface_hub import hf_hub_download
+base = os.environ["T2V_MODEL_DIR"]
+dst = os.path.join(base, "text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors")
+if not (os.path.exists(dst) and os.path.getsize(dst) > 10_000_000):
+    hf_hub_download(
+        repo_id="Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+        filename="split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        local_dir=os.path.join(base, ".dl_clip"),
+        token=os.environ.get("HF_TOKEN") or None,
+    )
+    import shutil
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.move(os.path.join(base, ".dl_clip", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"), dst)
+    shutil.rmtree(os.path.join(base, ".dl_clip"), ignore_errors=True)
+print("CLIP ready:", dst)
+PY
           test -f "$RUNNER_TEMP/ComfyUI/main.py"
       - name: Generate AI video clips (Wan 2.1 T2V 1.3B Q4_K_M)
         run: |
