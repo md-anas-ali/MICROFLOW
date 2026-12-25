@@ -13,9 +13,16 @@ on:
       language:
         description: "Language code"
         default: "bn"
-      image_model:
-        description: "Image model (disabled for Wan 2.1 T2V 1.3B)"
-        default: "none"
+      quality:
+        description: "fast = Wan 1.3B text-to-video | best = FLUX image, then Wan 2.2 5B (much slower, experimental)"
+        type: choice
+        options: [fast, best]
+        default: fast
+      style:
+        description: "Look of the video"
+        type: choice
+        options: [auto, zack_3d, tech, nature, data, story]
+        default: auto
 
 concurrency:
   group: gpu-t2v-${{ github.ref }}
@@ -29,6 +36,7 @@ env:
   CPU_CACHE_TAG: deps-cache-cpu-v1
   GPU_CACHE_TAG: deps-cache-gpu-v1
   OUTPUT_TAG: t2v-outputs-latest
+  ENGINE_STYLE: ${{ inputs.style != 'auto' && inputs.style || '' }}
 
 jobs:
   check:
@@ -194,12 +202,13 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      IMAGE_MODEL: "none"
-      WAN_VARIANT: "1.3b_gguf"
+      IMAGE_MODEL: ${{ inputs.quality == 'best' && 'flux' || 'none' }}
+      WAN_VARIANT: ${{ inputs.quality == 'best' && '5b' || '1.3b_gguf' }}
+      MODEL_BUNDLES: ${{ inputs.quality == 'best' && 'flux_schnell_gguf,wan_5b_gguf' || 'wan_13b_gguf' }}
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
       ENABLE_BLENDER: "0"
-      AI3D_MAX_CLIPS: "1"
+      AI3D_MAX_CLIPS: "3"
       T2V_LOW_VRAM: "1"
       COMFYUI_LOW_VRAM: "1"
       MALLOC_MMAP_THRESHOLD_: "131072"
@@ -255,7 +264,7 @@ jobs:
           uv pip install --system --no-cache -r engine/requirements.txt -r engine/requirements-gpu.txt
           uv pip install --system --no-cache --upgrade 'protobuf>=7.36.1,<8' || python3 -m pip install -q --upgrade 'protobuf>=7.36.1,<8' || true
           bash scripts/ci/setup_comfyui.sh "$RUNNER_TEMP/ComfyUI"
-          python3 scripts/ci/models.py fetch --bundles wan_13b_gguf --snapshots whisper_tiny --root "$T2V_MODEL_DIR"
+          python3 scripts/ci/models.py fetch --bundles "$MODEL_BUNDLES" --snapshots whisper_tiny --root "$T2V_MODEL_DIR"
           mkdir -p "$T2V_MODEL_DIR/clip" "$T2V_MODEL_DIR/text_encoders"
                     python3 - <<'PY'
           import os

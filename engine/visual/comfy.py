@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import re
 import subprocess
 import sys
 import time
@@ -387,7 +388,9 @@ def flux_keyframe(prompt: str, seed: int, out: Path, w: int, h: int, plan: dict)
 def video_geometry(plan: dict, dry_run: bool = False) -> dict:
     """Resolution / frame count / fps per Wan variant (all portrait 9:16)."""
     if plan.get("wan") == "1.3b_gguf":
-        return {"w": 480, "h": 832, "fps": 16, "frames": 25 if dry_run else 33}
+        return {"w": 480, "h": 832, "fps": 16, "frames": 25 if dry_run else 81}
+    if plan.get("wan") == "5b" and plan.get("flux") == "gguf":       # 5B is native 24 fps; sized for a 16 GB T4
+        return {"w": 576, "h": 1024, "fps": 24, "frames": 17 if dry_run else 81}
     big = plan["tier"] in ("gpu_hi", "gpu_xl")
     return {"w": 576 if big else 480, "h": 1024 if big else 832, "fps": 16, "frames": 17 if dry_run else 81}
 
@@ -405,6 +408,13 @@ def wan_clip(image: Path, prompt: str, seed: int, out: Path, plan: dict, dry_run
         raise PipelineError("ComfyUI is missing nodes: " + ", ".join(miss) + " (install ComfyUI-GGUF / update ComfyUI)")
     fetch(run_graph(g, env_int("COMFYUI_WAN_TIMEOUT", 2400))[0], out)
     return {"path": out, "fps": geo["fps"], "frames": geo["frames"]}
+
+
+def t2v_prompt(picture: str, motion: str) -> str:
+    """Text-to-video sees no keyframe, so the subject description has to travel with the motion. "NO text" style
+    phrases are dropped: in a positive prompt they tend to draw the thing they forbid (the negative prompt covers it)."""
+    picture = re.sub(r"(?i)[,.]?\s*\bno (?:text|logos?|real people)\b", "", picture).strip(" ,.")
+    return f"{picture}. {motion.strip()}"
 
 
 def wan_t2v_clip(prompt: str, seed: int, out: Path, plan: dict, dry_run: bool = False) -> dict:
