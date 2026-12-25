@@ -183,7 +183,7 @@ def wana14b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, gg
 
 
 
-def _resolve_model_file(subdir: str, preferred: str, exts: tuple[str, ...]) -> str:
+def _resolve_model_file(subdir: str, preferred: str, exts: tuple[str, ...], accept=None) -> str:
     """Resolve exact filename in $T2V_MODEL_DIR/<subdir> (or models root) so ComfyUI validation matches disk."""
     roots = [Path(p) for p in (os.environ.get("T2V_MODEL_DIR"), os.environ.get("ENGINE_MODELS_DIR")) if p]
     roots.append(runtime.models_root())
@@ -197,7 +197,7 @@ def _resolve_model_file(subdir: str, preferred: str, exts: tuple[str, ...]) -> s
         if exact.is_file():
             return exact.name
         candidates = sorted(
-            (f for f in d.iterdir() if f.is_file() and f.suffix.lower() in exts and f.stat().st_size > 1_000_000),
+            (f for f in d.iterdir() if f.is_file() and f.suffix.lower() in exts and f.stat().st_size > 1_000_000 and (accept is None or accept(f.name))),
             key=lambda f: (0 if "q4_k_m" in f.name.lower() else 1, f.name),
         )
         if candidates:
@@ -205,11 +205,12 @@ def _resolve_model_file(subdir: str, preferred: str, exts: tuple[str, ...]) -> s
     return preferred
 
 
-def wan13b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, unet: str = "wan2.1-t2v-1.3b-q4_k_m.gguf",
+def wan13b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, unet: str = "Wan2.1-T2V-1.3B-Q4_K_M.gguf",
                      clip: str = "umt5_xxl_fp8_e4m3fn_scaled.safetensors", vae: str = "wan_2.1_vae.safetensors",
                      steps: int = 20, fps: int = 16, prefix: str = "mf_clip", negative: str = NEG_VIDEO) -> dict:
     """Wan 2.1 T2V 1.3B GGUF Q4_K_M text -> video for free Colab T4 (16 GB VRAM)."""
-    unet_name = _resolve_model_file("unet", unet, (".gguf",))
+    from .. import modelcatalog as mc
+    unet_name = _resolve_model_file("unet", unet, (".gguf",), accept=mc.is_wan_13b_t2v)
     clip_name = _resolve_model_file("text_encoders", clip, (".safetensors", ".gguf"))
     vae_name = _resolve_model_file("vae", vae, (".safetensors", ".pt"))
     return {
@@ -435,7 +436,7 @@ def have_models(plan: dict, root: Path | None = None) -> list[str]:
     for b in hardware.bundles_for(plan):
         for k in mc.BUNDLES.get(b, []):
             dest, name = mc.FILES[k][2], mc.FILES[k][3]
-            if k == "wan_13b_unet_gguf" and list((root / dest).glob("*.gguf")):
+            if k == "wan_13b_unet_gguf" and any(mc.is_wan_13b_t2v(f.name) for f in (root / dest).glob("*.gguf")):
                 continue
             if not (root / dest / name).is_file():
                 missing.append(name)
