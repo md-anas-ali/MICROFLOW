@@ -214,7 +214,7 @@ def wan13b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, une
     vae_name = _resolve_model_file("vae", vae, (".safetensors", ".pt"))
     return {
         "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet_name}},
-        "2": {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": clip_name, "type": "wan"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "wan", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
         "4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 5.0}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
