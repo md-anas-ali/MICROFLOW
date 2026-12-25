@@ -248,7 +248,11 @@ def cmd_restore(a):
     dest = Path(a.dest)
     manifest = load_manifest(gh, rel, assets)
     ok = 0
+    skip = tuple(s.strip() for s in a.skip.split(",") if s.strip())
     for key, m in manifest["files"].items():
+        if skip and key.startswith(skip):
+            log(f"skip {key} (excluded)")
+            continue
         out = dest / key
         if out.exists() and out.stat().st_size == m["size"]:
             ok += 1
@@ -378,7 +382,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)
     r = s.add_parser("restore"); r.add_argument("--tag", default="model-cache-v1")
-    r.add_argument("--dest", default=os.environ.get("T2V_MODEL_DIR", "models")); r.set_defaults(fn=cmd_restore)
+    r.add_argument("--dest", default=os.environ.get("T2V_MODEL_DIR", "models")); r.add_argument("--skip", default="", help="comma list of path prefixes not to restore"); r.set_defaults(fn=cmd_restore)
     m = s.add_parser("push-models"); m.add_argument("--tag", default="model-cache-v1")
     m.add_argument("--src", default=os.environ.get("T2V_MODEL_DIR", "models")); m.set_defaults(fn=cmd_push_models)
     o = s.add_parser("push-outputs"); o.add_argument("--tag", default="t2v-outputs-latest")
