@@ -68,6 +68,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       runs_on: ${{ steps.wake.outputs.runs_on }}
+      woke: ${{ steps.wake.outputs.woke }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -226,8 +227,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$T2V_MODEL_DIR"
-          SKIP="hf/xet/logs,hf/hub/.locks,diffusion_models/z_image_turbo_bf16.safetensors,text_encoders/qwen_3_4b_fp8_mixed.safetensors,vae/ae.safetensors,hf/hub/models--hexgrad--Kokoro-82M"
-          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" || echo "::warning::Release restore incomplete; downloading missing Wan 2.1 1.3B Q4_K_M files"
+          SKIP="clip/,unet/umt5,hf/xet/logs,hf/hub/.locks,diffusion_models/z_image_turbo_bf16.safetensors,text_encoders/qwen_3_4b_fp8_mixed.safetensors,vae/ae.safetensors,hf/hub/models--hexgrad--Kokoro-82M"
+          python3 gpu_infra/release_sync.py restore --tag "$MODEL_TAG" --dest "$T2V_MODEL_DIR" --skip "$SKIP" || echo "::warning::Release restore incomplete; downloading missing Wan 2.1 1.3B Q4_K_M files"
           rm -rf "$T2V_MODEL_DIR/hf/xet/logs" "$T2V_MODEL_DIR/.dl" "$T2V_MODEL_DIR/hf/hub/.locks" 2>/dev/null || true
       - name: Detect VRAM and choose profile
         run: |
@@ -288,6 +289,25 @@ jobs:
       - name: Request node self-shutdown
         if: always()
         run: touch "${GPU_SHUTDOWN_FLAG:-/tmp/gpu_shutdown_requested}"
+
+  # Colab reclaims a runtime whose kernel is idle, and the runner is only a background process there.
+  keepalive:
+    name: Keep Colab runtime busy
+    needs: script
+    if: startsWith(needs.script.outputs.woke, 'colab')
+    runs-on: ubuntu-latest
+    timeout-minutes: 310
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COLAB_CLIENT_ID: ${{ secrets.COLAB_CLIENT_ID }}
+          COLAB_CLIENT_SECRET: ${{ secrets.COLAB_CLIENT_SECRET }}
+          COLAB_REFRESH_TOKEN: ${{ secrets.COLAB_REFRESH_TOKEN }}
+        run: python3 scripts/colab_keepalive.py
 
   finish:
     name: 4. Finish and publish
