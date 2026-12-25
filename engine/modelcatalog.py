@@ -36,16 +36,22 @@ FILES: dict[str, tuple[str, str, str, str, float]] = {
     "wan_t2v_lightning_high": (WAN_REPACK, "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", "loras", "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", 1.2),
     "wan_t2v_lightning_low": (WAN_REPACK, "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", "loras", "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", 1.2),
     # ---- Wan 2.1 T2V 1.3B GGUF Q4_K_M (free Colab T4 16GB VRAM)
-    "wan_13b_unet_gguf": ("calcuis/wan-1.3b-gguf", "wan2.1-t2v-1.3b-q4_k_m.gguf", "unet", "wan2.1-t2v-1.3b-q4_k_m.gguf", 1.1),
+    "wan_13b_unet_gguf": ("samuelchristlie/Wan2.1-T2V-1.3B-GGUF", "Wan2.1-T2V-1.3B-Q4_K_M.gguf", "unet", "Wan2.1-T2V-1.3B-Q4_K_M.gguf", 1.0),
     "wan_13b_umt5_gguf": ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors", 6.7),
     "wan_13b_vae": ("Comfy-Org/Wan-2.1", "split_files/vae/wan_2.1_vae.safetensors", "vae", "wan_2.1_vae.safetensors", 0.25),
 }
 
 WAN_13B_GGUF_REPOS: list[str] = [
-    "calcuis/wan-1.3b-gguf",
     "samuelchristlie/Wan2.1-T2V-1.3B-GGUF",
+    "calcuis/wan-1.3b-gguf",
     "off-grid-ai/Wan2.1-T2V-1.3B-GGUF",
 ]
+
+def is_wan_13b_t2v(name: str) -> bool:
+    """True only for the Wan 1.3B text-to-video diffusion GGUF (never the umt5 text encoder, VACE or Fun variants)."""
+    n = name.rsplit("/", 1)[-1].lower()
+    return n.endswith(".gguf") and all(k in n for k in ("wan", "t2v", "1.3b", "q4_k_m"))
+
 
 # bundles = what one pipeline stage needs on disk
 BUNDLES: dict[str, list[str]] = {
