@@ -206,11 +206,11 @@ def _resolve_model_file(subdir: str, preferred: str, exts: tuple[str, ...]) -> s
 
 
 def wan13b_t2v_graph(prompt: str, seed: int, w: int, h: int, length: int, *, unet: str = "wan2.1-t2v-1.3b-q4_k_m.gguf",
-                     clip: str = "umt5-xxl-encoder-Q4_K_M.gguf", vae: str = "wan_2.1_vae.safetensors",
+                     clip: str = "umt5_xxl_fp8_e4m3fn_scaled.safetensors", vae: str = "wan_2.1_vae.safetensors",
                      steps: int = 20, fps: int = 16, prefix: str = "mf_clip", negative: str = NEG_VIDEO) -> dict:
     """Wan 2.1 T2V 1.3B GGUF Q4_K_M text -> video for free Colab T4 (16 GB VRAM)."""
     unet_name = _resolve_model_file("unet", unet, (".gguf",))
-    clip_name = _resolve_model_file("clip", clip, (".gguf", ".safetensors"))
+    clip_name = _resolve_model_file("text_encoders", clip, (".safetensors", ".gguf"))
     vae_name = _resolve_model_file("vae", vae, (".safetensors", ".pt"))
     return {
         "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet_name}},
